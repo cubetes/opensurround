@@ -45,6 +45,7 @@ How AI agents build this, and where a person is needed.
 | 15 tone matching | opus | opus | filter design and measurement maths |
 | 16 scenes | opus (engine) / sonnet (app) | opus | dynamics processing is easy to get audibly wrong |
 | 17 interface | opus design, sonnet build | opus visual review from snapshots | quality bar set by the owner |
+| 18 performance | opus | opus | optimising realtime code without changing its output |
 
 **What each agent receives:** this header through "File Structure", its own task, and the spec path. Nothing else. It works only in the files its task lists.
 
@@ -612,4 +613,18 @@ Added 2026-12-12 at the owner's request ("an amazing UI UX interface … quality
 - [ ] **Step 3: Visual review loop** (at most 3 rounds): a design reviewer reads the PNGs against the design doc and reports defects by file; the builder fixes; snapshots are regenerated.
 - [ ] **Step 4:** Accessibility audit (labels, order, contrast from the snapshots) and a lean review. **Step 5: 👂/👀 owner:** first-run flow from a clean install to hearing sound in under two minutes without reading anything.
 - [ ] **Step 6:** Commit "app: interface redesign".
+
+### Task 18: Performance pass
+
+Added 2026-12-12 at the owner's request ("as performant as possible. No mistakes"). Runs after Task 17, before the final review. Rule of the task: measure, change one thing, prove the output is unchanged, measure again. No change lands without a number and a guard.
+
+**Files:** Create `engine/benches.rs` as a test module or `engine/src/bench.rs` (std only: `std::time::Instant`, run with `cargo test --release -- --ignored bench`), `engine/tests/golden.rs`; modify what the measurements point at.
+
+- [ ] **Step 1: Golden guard.** `golden.rs` renders a fixed 10 s scenario per mode (Off, Ambience, Spatial; with EQ, night and dialogue on and off; two slots at 44,100 and 48,000 Hz; a mode switch, a starvation gap and a delay change inside) from deterministic input and compares every output sample with a stored reference: bit-exact for paths that are not touched, ≤ 1e-6 absolute for paths whose arithmetic order changes (state which, per change). References are generated once from the commit before this task and committed.
+- [ ] **Step 2: Baseline.** Benchmarks, each reporting ns per frame and % of one core at 48 kHz: `push_stereo` in each mode; `render` for 1, 4 and 8 slots; `Upmix3d::process`; `Eq::process`; `NightMode::process`; `Resampler::read`; the FFT alone. App: `--run-seconds 300` on three speakers at volume 0.05 in Release, sampling `ps -o %cpu,rss` every 30 s; idle CPU with the app on and nothing playing; energy impact from `top -l 2 -stats pid,command,cpu,power` if available. Record all in the report as the "before" table.
+- [ ] **Step 3: Engine build settings** (`Cargo.toml` `[profile.release]`): `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"` (also removes unwinding across the C boundary), `debug = 1`. Re-measure; keep only if not slower.
+- [ ] **Step 4: Targeted changes, in order of measured cost, each its own commit with before/after numbers:** run `Upmix3d` only in Spatial mode or during a switch to it (pre-roll one window before the crossfade starts so the switch stays seamless); real-input FFT (half-size complex) or skipping the mirrored half; precomputed window products; inner loops over `chunks_exact` with fixed-size arrays so they vectorise; steering mix skipping zero gains; EQ skipping bands at 0 dB and slots with a flat curve; night mode bypass at 0; denormal handling without per-sample branches; Swift callbacks without per-call retain/release (`Unmanaged` pointer held, `_withUnsafeGuaranteedRef` or a struct context). No `unsafe` in Rust unless a measured ≥ 20% gain on a hot path needs it, and then with a safety comment and a test under Miri-like reasoning stated in the report. No SIMD intrinsics, no new dependencies.
+- [ ] **Step 5: App side.** Level meters and dropout counters update from one 30 Hz timer and redraw only their own views (verify with `Self._printChanges()` during development, removed before commit); no work on the main thread while nothing changes; timers stop when the windows are closed and when the app is off; settings saves stay debounced; the menu bar icon does not animate continuously; confirm App Nap does not stall audio threads (they are HAL threads) and that the app is idle at ≈0% CPU when nothing plays.
+- [ ] **Step 6: Results.** "After" table beside the "before" table; total CPU for three speakers in 3D mode with tone matching on; memory; what was tried and reverted because it did not help. Full test suites green in release and debug; golden guard green; a 20-minute soak with 0 underruns.
+- [ ] **Step 7:** Independent review (opus) of every commit of this task against the golden guard and the realtime rules.
 
