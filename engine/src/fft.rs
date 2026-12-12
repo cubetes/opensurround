@@ -1,8 +1,10 @@
 /// In-place radix-2 complex FFT. Tables are built in `new`; `forward` and `inverse` never allocate.
 pub struct Fft {
     n: usize,
-    cos: Vec<f32>, // cos(2πk/n), k < n/2
-    sin: Vec<f32>, // sin(2πk/n)
+    // Twiddles stage by stage, contiguous: the stage of half-length h holds cos and sin(2πk/(2h)),
+    // k < h, at h − 1.., so a stage's butterflies read them in order and vectorise.
+    cos: Vec<f32>,
+    sin: Vec<f32>,
     rev: Vec<usize>,
 }
 
@@ -11,10 +13,12 @@ impl Fft {
         assert!(size.is_power_of_two(), "fft size {size}");
         let bits = size.trailing_zeros();
         let angle = |k: usize| std::f64::consts::TAU * k as f64 / size as f64;
+        // (h, k) → the full table's index k·stride, stride = size/(2h): the same values as before.
+        let at = || (0..bits).flat_map(|b| (0..1usize << b).map(move |k| k * (size >> (b + 1))));
         Fft {
             n: size,
-            cos: (0..size / 2).map(|k| angle(k).cos() as f32).collect(),
-            sin: (0..size / 2).map(|k| angle(k).sin() as f32).collect(),
+            cos: at().map(|i| angle(i).cos() as f32).collect(),
+            sin: at().map(|i| angle(i).sin() as f32).collect(),
             rev: (0..size).map(|i| if bits == 0 { 0 } else { i.reverse_bits() >> (usize::BITS - bits) }).collect(),
         }
     }
@@ -40,22 +44,22 @@ impl Fft {
                 im.swap(i, j);
             }
         }
-        let mut len = 2;
-        while len <= n {
-            let (half, stride) = (len / 2, n / len);
-            for start in (0..n).step_by(len) {
-                for k in 0..half {
-                    let (wr, wi) = (self.cos[k * stride], sign * self.sin[k * stride]);
-                    let (a, b) = (start + k, start + k + half);
-                    let tr = re[b] * wr - im[b] * wi;
-                    let ti = re[b] * wi + im[b] * wr;
-                    re[b] = re[a] - tr;
-                    im[b] = im[a] - ti;
-                    re[a] += tr;
-                    im[a] += ti;
+        let mut half = 1;
+        while half < n {
+            let (wc, ws) = (&self.cos[half - 1..2 * half - 1], &self.sin[half - 1..2 * half - 1]);
+            for (re, im) in re.chunks_exact_mut(2 * half).zip(im.chunks_exact_mut(2 * half)) {
+                let ((ra, rb), (ia, ib)) = (re.split_at_mut(half), im.split_at_mut(half));
+                for (((ra, rb), (ia, ib)), (wr, s)) in ra.iter_mut().zip(rb).zip(ia.iter_mut().zip(ib)).zip(wc.iter().zip(ws)) {
+                    let wi = sign * s;
+                    let tr = *rb * wr - *ib * wi;
+                    let ti = *rb * wi + *ib * wr;
+                    *rb = *ra - tr;
+                    *ib = *ia - ti;
+                    *ra += tr;
+                    *ia += ti;
                 }
             }
-            len *= 2;
+            half *= 2;
         }
     }
 }
