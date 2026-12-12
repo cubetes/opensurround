@@ -162,13 +162,6 @@ struct LineUpPanel: View {
         }
     }
 
-    private func tip(_ symbol: String, _ text: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: symbol).foregroundStyle(Style.helper).frame(width: 20).accessibilityHidden(true)
-            Text(text).fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
     private var micPicker: some View {
         Picker("Microphone", selection: Binding(get: { model.microphone?.uid }, set: { model.settings.micUID = $0 })) {
             ForEach(model.inputs) { Text($0.name).tag(Optional($0.uid)) }
@@ -185,8 +178,8 @@ struct LineUpPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             micPicker
-            tip("iphone", "For the best result, put your iPhone where you sit and choose it here.")
-            tip("ear", "Keep the room quiet. It takes about \(LineUp.seconds(speakers: model.playing.count)) seconds. Music pauses while it runs.")
+            Tip("iphone", "For the best result, put your iPhone where you sit and choose it here.")
+            Tip("ear", "Keep the room quiet. It takes about \(LineUp.seconds(speakers: model.playing.count)) seconds. Music pauses while it runs.")
             if let refusal { Text(refusal).textStyle(.callout).fixedSize(horizontal: false, vertical: true) }
         }
     }
@@ -273,7 +266,7 @@ struct LineUpPanel: View {
         let c = failure.copy
         return VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top, spacing: 8) {
-                Image(systemName: c.symbol).symbolRenderingMode(.multicolor).font(.system(size: 20)).frame(width: 24).accessibilityHidden(true)
+                Image(systemName: c.symbol).symbolRenderingMode(c.symbol.hasPrefix("mic") ? .hierarchical : .multicolor).font(.system(size: 20)).frame(width: 24).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     if embedded { Text(c.title).textStyle(.headline) } else { title(c.title) }
                     Text(c.body).fixedSize(horizontal: false, vertical: true)

@@ -53,6 +53,7 @@ final class AppModel {
     private(set) var noSurroundBehind = false     // running, and no speaker is behind the listener
     private(set) var player: PlayerState?          // the open file; nil = none
     private(set) var openError: OpenError?         // the last file that could not be opened, for the Player window; nil = none
+    private(set) var endedFile: EndedFile?         // the file that just played to its end, for the Player window's Ended page; nil = none
     private(set) var picture: AVPlayer?            // the open file's muted picture; nil for sound-only files
     private(set) var audibleApps: [AudibleApp] = []   // apps with an audio process now, for the chooser
     private(set) var playing: Set<String> = []        // device UIDs with a running output
@@ -126,6 +127,7 @@ final class AppModel {
     @ObservationIgnored private var toneAtCalibrationStart = true
     @ObservationIgnored private var appliedUpmix: Int?   // last mode sent to this engine; nil = none yet
     @ObservationIgnored private var filePlayer: FilePlayer?    // the file feeding the engine
+    @ObservationIgnored private var playingURL: URL?           // where the open file came from, for Play Again
     @ObservationIgnored private var pendingFile: FilePlayer?   // opened, waiting for the source switch
     @ObservationIgnored private var fileSource = false         // capture is off for a file (playing, starting or ending)
     @ObservationIgnored private var levelPeaks: [String: Float] = [:]   // held peaks behind `levels`
@@ -190,6 +192,7 @@ final class AppModel {
         var syncFailure: CalibrationFailure?
         var player: PlayerState?
         var openError: OpenError?
+        var endedFile: EndedFile?
         var audibleApps: [AudibleApp] = []
     }
 
@@ -203,7 +206,7 @@ final class AppModel {
         noSurroundBehind = s.noSurroundBehind; roles = s.roles; lostDuringPlay = s.lostDuringPlay
         hasHeardSound = s.hasHeardSound; calibrating = s.calibrating; calibrationStatus = s.calibrationStatus
         calibrationPhase = s.calibrationPhase; calibrationOrder = s.calibrationOrder; lineUpOutcome = s.lineUpOutcome
-        checkingSync = s.checkingSync; syncCheck = s.syncCheck; syncFailure = s.syncFailure; player = s.player; openError = s.openError; audibleApps = s.audibleApps
+        checkingSync = s.checkingSync; syncCheck = s.syncCheck; syncFailure = s.syncFailure; player = s.player; openError = s.openError; endedFile = s.endedFile; audibleApps = s.audibleApps
     }
 
     /// Whether capture and outputs are live.
@@ -644,6 +647,22 @@ final class AppModel {
         }
     }
 
+    /// A file that played to its end (design §3.6, Ended): the Player window keeps its size and offers Play Again from `url`.
+    struct EndedFile: Equatable {
+        var url: URL
+        var state: PlayerState
+    }
+
+    /// The Ended page's state: the position is the total and nothing plays. Nil when the reader failed (that is a message, not an ending).
+    nonisolated static func ended(_ p: PlayerState, url: URL, failed: Bool) -> EndedFile? {
+        guard !failed else { return nil }
+        var s = p
+        s.position = s.duration; s.isPlaying = false; s.isStarting = false
+        return EndedFile(url: url, state: s)
+    }
+
+    nonisolated static func finishedText(_ fileName: String) -> String { "Finished playing \(fileName)" }
+
     nonisolated static let readFailedMessage = "Surround stopped the file: part of it could not be read."
 
     /// Asks for a film or music file and plays it. Returns whether the Player window has something to show (a file opening, or why it would not open).
@@ -668,16 +687,11 @@ final class AppModel {
         }
         let file: FilePlayer
         openError = nil
-        do { file = try FilePlayer(url: url, engineRate: engineRate) } catch {
-            if let failure = error as? FilePlayerError, player == nil {   // the Player window says why (a file already playing keeps playing)
-                openError = OpenError(fileName: url.lastPathComponent, error: failure)
-                return true
-            }
-            message = error.localizedDescription
-            return false
-        }
+        endedFile = nil
+        do { file = try FilePlayer(url: url, engineRate: engineRate) } catch { return openFailed(error, url: url) }
         dropFile()
         pendingFile = file
+        playingURL = url
         let name = url.lastPathComponent
         player = PlayerState(fileName: name, sourceChannels: file.sourceChannels, channels: file.channels,
                              hasVideo: file.hasVideo, isPlaying: true, position: 0, duration: file.duration, isStarting: true)
@@ -688,6 +702,16 @@ final class AppModel {
             player?.title = meta.title; player?.artist = meta.artist; player?.artwork = meta.artwork
         }
         return true
+    }
+
+    /// A file that would not open: the Player window says why, unless a file already plays (it keeps playing and the menu says why).
+    func openFailed(_ error: Error, url: URL) -> Bool {
+        if let failure = error as? FilePlayerError, player == nil {
+            openError = OpenError(fileName: url.lastPathComponent, error: failure)
+            return true
+        }
+        message = error.localizedDescription
+        return false
     }
 
     /// The Player window closed or a new file was chosen: forget why the last one failed.
@@ -711,6 +735,7 @@ final class AppModel {
 
     /// Back to the Mac's sound.
     func stopFile() {
+        endedFile = nil
         guard player != nil || fileSource else { return }
         dropFile()
         queueSwitch { await $0.endFile() }
@@ -809,7 +834,12 @@ final class AppModel {
     private func fileEnded(_ file: FilePlayer) {
         guard file === filePlayer else { return }
         // lean: no playlist; the next file would be opened here.
+        let state = player, url = playingURL
         dropFile()
+        if let state {
+            endedFile = url.flatMap { Self.ended(state, url: $0, failed: file.failed) }
+            if !file.failed { Self.announce(Self.finishedText(state.fileName)) }
+        }
         queueSwitch { await $0.endFile(message: file.failed ? Self.readFailedMessage : nil) }
     }
 

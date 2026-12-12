@@ -99,6 +99,20 @@ extension View {
     func hitTarget() -> some View { frame(minHeight: 19) }
 }
 
+/// A glyph and a sentence beside it: the line-up and set-up tips.
+struct Tip: View {
+    let symbol: String
+    let text: String
+    init(_ symbol: String, _ text: String) { self.symbol = symbol; self.text = text }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: symbol).foregroundStyle(Style.helper).frame(width: 20).accessibilityHidden(true)
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 /// A device's glyph, in the helper colour (design §4.6).
 struct DeviceGlyph: View {
     var transport: UInt32

@@ -197,6 +197,20 @@ extension AppModel {
     }
 }
 
+/// A room size in metres as a text field: the Room inspector's, and set-up step 3's.
+struct RoomSizeField: View {
+    let model: AppModel
+    let name: String   // "Width" or "Depth"
+    let key: WritableKeyPath<Settings, Float>
+
+    var body: some View {
+        TextField(name, value: model.roomBinding(key), format: .number.precision(.fractionLength(0...1)))
+            .labelsHidden().multilineTextAlignment(.trailing).frame(width: 56)
+            .accessibilityLabel("Room \(name.lowercased())")
+            .accessibilityValue(InspectorText.metresSpoken(model.settings[keyPath: key]))
+    }
+}
+
 /// What is shown when nothing, or the listener, is selected (design §3.3.6).
 struct RoomInspector: View {
     @Bindable var model: AppModel
@@ -205,10 +219,7 @@ struct RoomInspector: View {
     private func sizeRow(_ name: String, _ key: WritableKeyPath<Settings, Float>) -> some View {
         LabeledContent(name) {
             HStack(spacing: 4) {
-                TextField(name, value: model.roomBinding(key), format: .number.precision(.fractionLength(0...1)))
-                    .labelsHidden().multilineTextAlignment(.trailing).frame(width: 56)
-                    .accessibilityLabel("Room \(name.lowercased())")
-                    .accessibilityValue(InspectorText.metresSpoken(model.settings[keyPath: key]))
+                RoomSizeField(model: model, name: name, key: key)
                 Stepper("", value: model.roomBinding(key), in: 1...20, step: 0.5).labelsHidden()
                     .accessibilityLabel("Room \(name.lowercased()) steps")
                 Text("m").foregroundStyle(Style.helper).accessibilityHidden(true)

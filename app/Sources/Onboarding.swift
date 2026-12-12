@@ -57,16 +57,25 @@ enum SetUp {
 
     static func stepSpoken(_ step: Step) -> String { "Step \(step.rawValue) of \(stepCount)" }
 
-    /// Only the speakers step can hold you back: it needs one ticked.
-    static func canContinue(_ step: Step, ticked: Int) -> Bool { step != .speakers || ticked >= 1 }
+    /// Only the speakers step and the place step can hold you back: both need one ticked (the plan can untick one).
+    static func canContinue(_ step: Step, ticked: Int) -> Bool { (step != .speakers && step != .place) || ticked >= 1 }
 
-    /// Rows of the speaker list shown before it scrolls: six, fewer at the larger text sizes so the step still fits its window.
-    static func visibleRows(textScale: Double) -> Int { textScale >= 1.4 ? 4 : 6 }
+    /// Why Continue is off, or nil.
+    static func holdBackHelp(_ step: Step, ticked: Int) -> String? {
+        canContinue(step, ticked: ticked) ? nil : step == .speakers ? tickOneHelp : placeNeedsOneHelp
+    }
+
+    /// Height of the speaker list: up to six rows, each as tall as the text size needs. The page scrolls if that is too much.
+    static func listHeight(devices: Int, textScale: Double) -> Double { Double(min(max(devices, 1), 6)) * 36 * textScale + 8 }
+
+    /// The speaker list's one sentence when no output device is found.
+    static let noSpeakers = "No speakers found yet."
 
     /// Height of the room plan on the place step: 330 pt, less at the larger text sizes.
     static func planHeight(textScale: Double) -> Double { 330 - (textScale - 1) * 250 }
 
     static let tickOneHelp = "Tick at least one speaker."
+    static let placeNeedsOneHelp = "Go back and tick at least one speaker."
     static let silentTimingHelp = "Without lining up, timing is the Mac’s guess and you may hear an echo."
 
     /// The primary button. On the line-up step it follows the panel's page.
@@ -126,6 +135,9 @@ enum SetUp {
         if somePlaying, let uid = uids.first(where: { (levels[$0] ?? 0) <= 0 && (quiet[$0] ?? 0) >= silentAfter }) { return .silent(uid) }
         return .coming
     }
+
+    /// Sound counts as heard when the tap delivered some, or a file plays (the tap is off while a file plays, so its flag is stale).
+    @MainActor static func heard(_ model: AppModel) -> Bool { model.hasHeardSound || model.player?.isPlaying == true }
 
     static func silentText(_ name: String) -> String { "No sound from \(name) yet. Check it’s switched on and turned up." }
 
@@ -195,7 +207,9 @@ struct Onboarding: View {
         VStack(spacing: 0) {
             dots
             ZStack(alignment: .top) {
-                page.id(step).transition(reduceMotion ? .opacity : .push(from: forward ? .trailing : .leading))
+                ScrollView { page.frame(maxWidth: .infinity) }   // a long step (many rows, large text) scrolls instead of being cut off
+                    .scrollBounceBehavior(.basedOnSize)
+                    .id(step).transition(reduceMotion ? .opacity : .push(from: forward ? .trailing : .leading))
             }
             .frame(maxHeight: .infinity, alignment: .top).clipped()
             footer
@@ -258,23 +272,16 @@ struct Onboarding: View {
         case .lineUp: lineUp
         case .done:
             VStack(alignment: .leading, spacing: 12) {
-                tip("hifispeaker.2", "Open Surround any time from the menu bar.")
-                tip("film", "Pick Film, Music, Game or Night for one-click settings.")
+                Tip("hifispeaker.2", "Open Surround any time from the menu bar.")
+                Tip("film", "Pick Film, Music, Game or Night for one-click settings.")
             }
-        }
-    }
-
-    private func tip(_ symbol: String, _ text: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: symbol).frame(width: 24).accessibilityHidden(true)
-            Text(text).fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private var welcome: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
-                Image(systemName: "waveform").font(.system(size: 20)).accessibilityHidden(true)
+                Image(systemName: "waveform").font(.system(size: 20 * scale)).accessibilityHidden(true)
                 Text("First, Surround needs permission to hear what your Mac plays. macOS will ask you. The sound never leaves this Mac.")
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -290,13 +297,14 @@ struct Onboarding: View {
                 Text(SetUp.silentTimingHelp).textStyle(.callout).foregroundStyle(Style.helper)
             }
         }
+        .onDisappear { model.lineUpSheetClosed() }   // the window closed here: do not start a line-up still waiting on the microphone question
     }
 
     // MARK: footer
 
     private var footer: some View {
         let primaryEnabled: Bool = switch step {
-        case .speakers: SetUp.canContinue(.speakers, ticked: ticked)
+        case .speakers, .place: SetUp.canContinue(step, ticked: ticked)
         case .welcome: !asking
         case .lineUp:
             switch lineUpStep {
@@ -320,7 +328,8 @@ struct Onboarding: View {
             }
             Button(SetUp.primary(step, lineUp: lineUpStep)) { primary() }
                 .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!primaryEnabled)
-                .help(step == .speakers && !primaryEnabled ? SetUp.tickOneHelp : "")
+                .help(SetUp.holdBackHelp(step, ticked: ticked) ?? "")
+                .accessibilityHint(SetUp.holdBackHelp(step, ticked: ticked) ?? "")
         }
         .controlSize(.large)   // 28 pt tall: above the 24 pt minimum
         .frame(width: 600).frame(maxWidth: .infinity)
@@ -371,32 +380,40 @@ private struct SpeakersStep: View {
 
     private var devices: [AudioDevice] { model.devices.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending } }
 
+    private func list(ticked: Int) -> some View {
+        List {
+            ForEach(devices) { d in
+                let on = model.settings.speakers[d.uid]?.enabled == true
+                let canTick = SidebarRows.canTick(isOn: on, ticked: ticked)
+                HStack(spacing: 8) {
+                    Toggle("Use \(d.name)", isOn: Binding(get: { on }, set: { model.setUsed(d.uid, $0) }))
+                        .toggleStyle(.checkbox).labelsHidden().disabled(!canTick)
+                        .help(canTick ? "" : "Surround can play on up to 8 speakers. Untick one to add another.")
+                        .accessibilityLabel("Use \(d.name)")
+                        .accessibilityValue(on ? "on" : "off")
+                    DeviceGlyph(transport: d.transport).frame(width: 20)
+                    Text(d.name).textStyle(.body).lineLimit(1).truncationMode(.tail).help(d.name).accessibilityHidden(true)   // the checkbox says it
+                    Spacer(minLength: 8)
+                    Text(InspectorText.connection(transport: d.transport, connected: true)).textStyle(.callout).foregroundStyle(Style.helper)
+                }
+                .frame(minHeight: 36 * model.settings.textScale)
+                .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8))
+                .accessibilityElement(children: .contain)
+            }
+        }
+        .listStyle(.bordered)
+        .environment(\.defaultMinListRowHeight, 36 * model.settings.textScale)
+        .frame(height: SetUp.listHeight(devices: devices.count, textScale: model.settings.textScale))
+    }
+
     var body: some View {
         let ticked = model.settings.speakers.values.filter(\.enabled).count
         VStack(alignment: .leading, spacing: 12) {
-            List {
-                ForEach(devices) { d in
-                    let on = model.settings.speakers[d.uid]?.enabled == true
-                    let canTick = SidebarRows.canTick(isOn: on, ticked: ticked)
-                    HStack(spacing: 8) {
-                        Toggle("Use \(d.name)", isOn: Binding(get: { on }, set: { model.setUsed(d.uid, $0) }))
-                            .toggleStyle(.checkbox).labelsHidden().disabled(!canTick)
-                            .help(canTick ? "" : "Surround can play on up to 8 speakers. Untick one to add another.")
-                            .accessibilityLabel("Use \(d.name)")
-                            .accessibilityValue(on ? "on" : "off")
-                        DeviceGlyph(transport: d.transport).frame(width: 20)
-                        Text(d.name).lineLimit(1).truncationMode(.tail).help(d.name)
-                        Spacer(minLength: 8)
-                        Text(InspectorText.connection(transport: d.transport, connected: true)).textStyle(.callout).foregroundStyle(Style.helper)
-                    }
-                    .frame(minHeight: 36)
-                    .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8))
-                    .accessibilityElement(children: .contain)
-                }
+            if devices.isEmpty {
+                Text(SetUp.noSpeakers).foregroundStyle(Style.helper).frame(maxWidth: .infinity, minHeight: 36 * model.settings.textScale)
+            } else {
+                list(ticked: ticked)
             }
-            .listStyle(.bordered)
-            .environment(\.defaultMinListRowHeight, 36)
-            .frame(height: CGFloat(min(max(devices.count, 1), SetUp.visibleRows(textScale: model.settings.textScale))) * 36 + 8)
             HStack(spacing: 8) {
                 Image(systemName: "info.circle").accessibilityHidden(true)
                 Text("Not listed? Connect it in Control Centre › Bluetooth and it appears here.").textStyle(.callout).foregroundStyle(Style.helper)
@@ -417,24 +434,20 @@ private struct PlaceStep: View {
     @Bindable var model: AppModel
     @State private var selection: String?
 
-    private func field(_ name: String, _ key: WritableKeyPath<Settings, Float>) -> some View {
-        TextField(name, value: model.roomBinding(key), format: .number.precision(.fractionLength(0...1)))
-            .labelsHidden().multilineTextAlignment(.trailing).frame(width: 56)
-            .accessibilityLabel("Room \(name.lowercased())")
-            .accessibilityValue(InspectorText.metresSpoken(model.settings[keyPath: key]))
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             RoomPlanView(model: model, selection: $selection, compact: true).frame(width: 600, height: SetUp.planHeight(textScale: model.settings.textScale))
             HStack(spacing: 8) {
                 Text("Room size")
-                field("Width", \.roomWidth)
+                RoomSizeField(model: model, name: "Width", key: \.roomWidth)
                 Text("m wide  ×")
-                field("Depth", \.roomDepth)
+                RoomSizeField(model: model, name: "Depth", key: \.roomDepth)
                 Text("m deep")
             }
             .frame(minHeight: 24)
+            if let help = SetUp.holdBackHelp(.place, ticked: model.settings.speakers.values.filter(\.enabled).count) {
+                Text(help).textStyle(.callout).foregroundStyle(Style.helper)
+            }
         }
     }
 }
@@ -456,7 +469,7 @@ private struct ListenStep: View {
 
     var body: some View {
         let uids = rows.map(\.uid)
-        let status = SetUp.listen(heard: model.hasHeardSound, captureHint: model.showsCaptureHint, uids: uids, levels: model.levels, quiet: quiet)
+        let status = SetUp.listen(heard: SetUp.heard(model), captureHint: model.showsCaptureHint, uids: uids, levels: model.levels, quiet: quiet)
         VStack(alignment: .leading, spacing: 12) {
             VStack(spacing: 0) { ForEach(rows) { row($0) } }
             switch status {
@@ -509,7 +522,7 @@ private struct ListenStep: View {
     /// The card that replaces the status line when nothing reaches Surround.
     private var blocked: some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "exclamationmark.octagon.fill").symbolRenderingMode(.multicolor).font(.system(size: 16)).accessibilityHidden(true)
+            Image(systemName: "exclamationmark.octagon.fill").symbolRenderingMode(.multicolor).font(.system(size: 16 * model.settings.textScale)).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(SetUp.capture.title).textStyle(.headline)
                 Text(SetUp.capture.body).textStyle(.callout).fixedSize(horizontal: false, vertical: true)

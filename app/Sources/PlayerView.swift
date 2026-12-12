@@ -30,7 +30,7 @@ struct ChannelBadge: View {
     var body: some View {
         Text(PlayerView.badgeWords(channels: channels)).textStyle(.captionSemibold)
             .padding(.horizontal, 6).padding(.vertical, 2)
-            .overlay(Capsule().strokeBorder(contrast == .increased ? Color.primary : Style.outline, lineWidth: contrast == .increased ? 2 : 1))
+            .background(Capsule().strokeBorder(contrast == .increased ? Color.primary : Style.outline, lineWidth: contrast == .increased ? 2 : 1))
             .fixedSize()
             .help(PlayerView.badgeHelp(channels: channels))
             .accessibilityElement(children: .ignore)
@@ -44,18 +44,23 @@ struct ChannelBadge: View {
 struct PlayerView: View {
     let model: AppModel
     @Environment(\.dismissWindow) private var dismissWindow
+    private enum Control { case play, stop, choose }
+    @FocusState private var focus: Control?
+
+    /// The file that just ended, while nothing else is open: the window keeps its size and offers Play Again.
+    private var ended: AppModel.EndedFile? { model.player == nil && model.openError == nil ? model.endedFile : nil }
 
     var body: some View {
         let scale = model.settings.textScale
         Group {
-            if let p = model.player {
+            if let p = model.player ?? ended?.state {
                 if p.hasVideo { video(p) } else { album(p) }
             } else if let e = model.openError {
                 failure(e)
             } else {
                 VStack(spacing: 8) {
                     Text("No file is playing.")
-                    Button("Open file…") { model.openFile() }.accessibilityLabel("Open a film or music file")
+                    Button("Open file…") { model.openFile() }.accessibilityLabel("Open file").accessibilityHint("Opens a film or music file.")
                 }
                 .padding(24).frame(minWidth: 360, minHeight: 200)
             }
@@ -63,14 +68,16 @@ struct PlayerView: View {
         .textStyle(.body)
         .environment(\.textScale, scale)
         .background { shortcuts }
-        .navigationTitle(model.player?.fileName ?? model.openError?.fileName ?? "Player")
+        .navigationTitle(model.player?.fileName ?? model.openError?.fileName ?? model.endedFile?.state.fileName ?? "Player")
         .onDisappear { model.stopFile(); model.clearOpenError() }
     }
 
-    /// Space plays and pauses from anywhere in the window, ⌘. stops, ⌘W closes (an `LSUIElement` app has no menu bar).
+    /// Space plays and pauses from anywhere in the window except on a focused control (it presses that one), ⌘. stops,
+    /// ⌘W closes (an `LSUIElement` app has no menu bar).
     private var shortcuts: some View {
         Group {
-            Button("") { if model.player != nil { model.playPause() } }.keyboardShortcut(.space, modifiers: [])
+            Button("") { play() }.keyboardShortcut(.space, modifiers: [])
+                .disabled(focus != nil || model.player?.isStarting == true || (model.player == nil && ended == nil))
             Button("") { model.stopFile() }.keyboardShortcut(".")
             Button("") { dismissWindow(id: "player") }.keyboardShortcut("w")
         }
@@ -86,7 +93,7 @@ struct PlayerView: View {
                     // lean: no subtitles; an AVPlayerItemLegibleOutput on the picture would attach here.
                     PictureView(player: picture)
                 } else {
-                    Color(white: 0.12)   // before the picture is made (and in snapshots): a dark frame
+                    isUnitTestHost ? Color(white: 0.12) : Color.black   // before the picture is made (and at its end); pictures show it dark grey
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -131,35 +138,41 @@ struct PlayerView: View {
                 position(p)
                 Text(Self.time(p.duration)).textStyle(.callout).monospacedDigit().accessibilityHidden(true)
             }
-            HStack(spacing: 16) {
-                playButton(p)
-                stopButton
-                ChannelBadge(channels: p.channels)
-            }
+            HStack(spacing: 16) { playButton(p); stopButton }
+                .frame(maxWidth: .infinity)   // the transport is centred under the artwork, the badge sits at the trailing edge
+                .overlay(alignment: .trailing) { ChannelBadge(channels: p.channels) }
         }
         .padding(24)
-        .frame(width: 420, height: 520)
+        .frame(width: 420).frame(minHeight: 520)   // grows with the text size and a long title
     }
 
     // MARK: parts
 
-    private func elapsed(_ p: AppModel.PlayerState) -> String { p.isStarting ? "Starting…" : Self.time(p.position) }
+    private func elapsed(_ p: AppModel.PlayerState) -> String { p.isStarting ? "Starting…" : Self.time(p.position, total: p.duration) }
+
+    /// Play or pause, or play the ended file again.
+    private func play() {
+        if let ended { model.open(ended.url) } else if model.player != nil { model.playPause() }
+    }
 
     private func playButton(_ p: AppModel.PlayerState) -> some View {
-        Button { model.playPause() } label: {
+        Button { play() } label: {
             Group {
-                if p.isStarting { ProgressView().controlSize(.small) } else { Image(systemName: p.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 17)) }
+                if p.isStarting { ProgressView().controlSize(.small) }
+                else { Image(systemName: ended != nil ? "arrow.counterclockwise" : p.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 17)).foregroundStyle(.primary) }
             }
             .frame(width: 32, height: 32).contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
+        .focused($focus, equals: .play)
         .disabled(p.isStarting)
-        .accessibilityLabel(p.isPlaying ? "Pause" : "Play")
+        .accessibilityLabel(Self.playLabel(starting: p.isStarting, playing: p.isPlaying, ended: ended != nil))
     }
 
     private var stopButton: some View {
-        Button { model.stopFile() } label: { Image(systemName: "stop.fill").frame(width: 28, height: 28).contentShape(Rectangle()) }
+        Button { model.stopFile() } label: { Image(systemName: "stop.fill").foregroundStyle(.primary).frame(width: 28, height: 28).contentShape(Rectangle()) }
             .buttonStyle(.borderless)
+            .focused($focus, equals: .stop)
             .accessibilityLabel("Stop")
     }
 
@@ -178,18 +191,19 @@ struct PlayerView: View {
             Text(copy.title).textStyle(.title2).multilineTextAlignment(.center)
             Text(copy.body).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             Button("Choose Another File…") { model.openFile() }.buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction).focused($focus, equals: .choose)
         }
         .frame(width: 360)
         .accessibilityElement(children: .contain)
-        .frame(width: 420, height: 300)
+        .padding(24).frame(minWidth: 420, minHeight: 300)   // grows with the text size and a long file name
     }
 
     // MARK: words (pure)
 
-    /// m:ss under an hour, else h:mm:ss.
-    static func time(_ seconds: Double) -> String {
+    /// m:ss under an hour, else h:mm:ss. Give the total so the elapsed time takes the total's form ("0:12:04" of 1:48:30).
+    static func time(_ seconds: Double, total: Double = 0) -> String {
         let s = seconds.isFinite ? max(Int(seconds), 0) : 0
-        return s < 3600 ? String(format: "%d:%02d", s / 60, s % 60) : String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
+        return max(s, total.isFinite ? Int(total) : 0) < 3600 ? String(format: "%d:%02d", s / 60, s % 60) : String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
     }
 
     /// "12 minutes 4 seconds": the parts that are not zero. `dropSeconds` leaves the seconds out of a long time.
@@ -203,6 +217,11 @@ struct PlayerView: View {
     /// The progress bar's VoiceOver value (design §5.6): "12 minutes 4 seconds of 1 hour 48 minutes".
     static func positionSpoken(position: Double, duration: Double) -> String {
         "\(spoken(position)) of \(spoken(duration, dropSeconds: true))"
+    }
+
+    /// The play button's VoiceOver label: not "Pause" while the file is still starting.
+    static func playLabel(starting: Bool, playing: Bool, ended: Bool) -> String {
+        ended ? "Play Again" : starting ? "Starting" : playing ? "Pause" : "Play"
     }
 
     static func badgeWords(channels: Int) -> String { channels == 6 ? "5.1" : "Stereo" }

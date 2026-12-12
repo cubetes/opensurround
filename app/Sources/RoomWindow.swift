@@ -123,6 +123,7 @@ struct RoomWindow: View {
                 Onboarding(model: model).transition(.opacity)
             }
         }
+        .background { windowShortcuts }   // set-up needs ⌘W and ⌘Z too
         .animation(.easeInOut(duration: reduceMotion ? 0.2 : 0.3), value: model.settings.onboarded)
         .textStyle(.body)
         .environment(\.textScale, scale)
@@ -168,7 +169,7 @@ struct RoomWindow: View {
         .navigationSubtitle(model.statusLine.replacingOccurrences(of: "Timing is the Mac’s guess", with: "Mac’s guess"))   // the long form is cut by the scene picker (design review m2)
         .toolbar { toolbar }
         .background {
-            shortcuts
+            SceneShortcuts(model: model)
             WindowVisibility { model.watchLevels($0) }   // meters poll only while the window is open
         }
         .sheet(isPresented: $showLineUp, onDismiss: { model.lineUpSheetClosed() }) { LineUpPanel(model: model) }
@@ -223,9 +224,8 @@ struct RoomWindow: View {
     }
 
     /// Hidden buttons: an `LSUIElement` app has no menu bar, so every shortcut sits on a button.
-    private var shortcuts: some View {
+    private var windowShortcuts: some View {
         Group {
-            SceneShortcuts(model: model)
             Button("") { dismissWindow(id: "room") }.keyboardShortcut("w")
             Button("") { undoManager?.undo() }.keyboardShortcut("z")
             Button("") { undoManager?.redo() }.keyboardShortcut("z", modifiers: [.command, .shift])

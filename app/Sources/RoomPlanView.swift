@@ -135,10 +135,10 @@ struct RoomPlanView: View {
     // MARK: plan <-> metres (the only place screen and room coordinates meet)
 
     /// Space kept free round the room, for the marker names at its edges.
-    nonisolated static let margin: CGFloat = 56
+    nonisolated static let margin: CGFloat = 56, compactMargin: CGFloat = 28   // set-up's plan is small: its names may sit inside the floor
 
     /// Pixels per metre for a room of `room` metres (width, depth) drawn in `size`.
-    nonisolated static func scale(_ size: CGSize, room: (w: Float, d: Float)) -> CGFloat {
+    nonisolated static func scale(_ size: CGSize, room: (w: Float, d: Float), margin: CGFloat = margin) -> CGFloat {
         max(1, min((size.width - 2 * margin) / CGFloat(room.w), (size.height - 2 * margin) / CGFloat(room.d)))
     }
 
@@ -147,19 +147,20 @@ struct RoomPlanView: View {
     nonisolated static let puckBox = CGSize(width: 120, height: 72)
 
     /// Metres (x right, y ahead) to a point in the view; the view's centre is the room's centre and screen y points down.
-    nonisolated static func screen(_ x: Float, _ y: Float, _ size: CGSize, room: (w: Float, d: Float)) -> CGPoint {
-        let k = scale(size, room: room)
+    nonisolated static func screen(_ x: Float, _ y: Float, _ size: CGSize, room: (w: Float, d: Float), margin: CGFloat = margin) -> CGPoint {
+        let k = scale(size, room: room, margin: margin)
         return CGPoint(x: size.width / 2 + CGFloat(x) * k, y: size.height / 2 - CGFloat(y) * k)
     }
 
     /// The inverse of `screen`.
-    nonisolated static func metres(_ p: CGPoint, _ size: CGSize, room: (w: Float, d: Float)) -> (x: Float, y: Float) {
-        let k = scale(size, room: room)
+    nonisolated static func metres(_ p: CGPoint, _ size: CGSize, room: (w: Float, d: Float), margin: CGFloat = margin) -> (x: Float, y: Float) {
+        let k = scale(size, room: room, margin: margin)
         return (Float((p.x - size.width / 2) / k), Float((size.height / 2 - p.y) / k))
     }
 
-    private func scale(_ size: CGSize) -> CGFloat { Self.scale(size, room: room) }
-    private func screen(_ spot: PlanSpot, _ size: CGSize) -> CGPoint { Self.screen(spot.x, spot.y, size, room: room) }
+    private var edge: CGFloat { compact ? Self.compactMargin : Self.margin }
+    private func scale(_ size: CGSize) -> CGFloat { Self.scale(size, room: room, margin: edge) }
+    private func screen(_ spot: PlanSpot, _ size: CGSize) -> CGPoint { Self.screen(spot.x, spot.y, size, room: room, margin: edge) }
 
     // MARK: edits (each one registers its own undo step)
 

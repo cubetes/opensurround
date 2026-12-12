@@ -30,10 +30,13 @@ struct SetUpPlayerTests {
         for step in SetUp.Step.allCases where step != .done { #expect(!step.body.isEmpty) }
     }
 
-    @Test func onlyTheSpeakersStepCanBeHeldBack() {
+    @Test func onlyTheSpeakersAndPlaceStepsCanBeHeldBack() {
         #expect(!SetUp.canContinue(.speakers, ticked: 0) && SetUp.canContinue(.speakers, ticked: 1))
-        for step in SetUp.Step.allCases where step != .speakers { #expect(SetUp.canContinue(step, ticked: 0)) }
+        #expect(!SetUp.canContinue(.place, ticked: 0) && SetUp.canContinue(.place, ticked: 2))   // the plan can untick the last speaker
+        for step in SetUp.Step.allCases where step != .speakers && step != .place { #expect(SetUp.canContinue(step, ticked: 0)) }
         #expect(SetUp.tickOneHelp == "Tick at least one speaker.")
+        #expect(SetUp.holdBackHelp(.speakers, ticked: 0) == SetUp.tickOneHelp && SetUp.holdBackHelp(.place, ticked: 0) == "Go back and tick at least one speaker.")
+        #expect(SetUp.holdBackHelp(.place, ticked: 1) == nil && SetUp.holdBackHelp(.listen, ticked: 0) == nil)
     }
 
     @Test func thePrimaryButtonSaysWhatItDoes() {
@@ -51,9 +54,32 @@ struct SetUpPlayerTests {
         #expect(SetUp.doneBody(speakers: 2, linedUp: true, lateMs: nil) == "2 speakers · Lined up.")
     }
 
-    @Test func theListAndThePlanShrinkAtTheLargerTextSizes() {
-        #expect(SetUp.visibleRows(textScale: 1.0) == 6 && SetUp.visibleRows(textScale: 1.2) == 6 && SetUp.visibleRows(textScale: 1.4) == 4)
+    @Test func theListHoldsSixRowsAtTheirScaledHeightAndThePlanShrinksAtTheLargerTextSizes() {
+        #expect(SetUp.listHeight(devices: 4, textScale: 1.0) == 152 && SetUp.listHeight(devices: 9, textScale: 1.0) == 224)   // six rows, then it scrolls
+        #expect(abs(SetUp.listHeight(devices: 6, textScale: 1.4) - 310.4) < 1e-9 && SetUp.listHeight(devices: 0, textScale: 1.0) == 44)
         #expect(SetUp.planHeight(textScale: 1.0) == 330 && abs(SetUp.planHeight(textScale: 1.4) - 230) < 1e-9)
+        #expect(SetUp.noSpeakers == "No speakers found yet.")
+    }
+
+    @Test func theSetUpPlanKeepsASmallerMarginSoTheRoomIsBigger() {
+        let size = CGSize(width: 600, height: 330), room: (w: Float, d: Float) = (4.5, 4)
+        #expect(RoomPlanView.compactMargin == 28 && RoomPlanView.margin == 56)
+        #expect(RoomPlanView.scale(size, room: room, margin: RoomPlanView.compactMargin) > RoomPlanView.scale(size, room: room) * 1.2)
+        let p = RoomPlanView.screen(1, 1, size, room: room, margin: 28)
+        let back = RoomPlanView.metres(p, size, room: room, margin: 28)
+        #expect(abs(back.x - 1) < 1e-4 && abs(back.y - 1) < 1e-4)
+    }
+
+    @Test func aPlayingFileCountsAsSoundHeardWhileTheTapIsOff() {
+        var s = UISnapshots.sample()
+        s.hasHeardSound = false; s.player = nil
+        #expect(!SetUp.heard(AppModel(sample: s)))
+        s.player = UISnapshots.nightDrive
+        #expect(SetUp.heard(AppModel(sample: s)))
+        s.player?.isPlaying = false
+        #expect(!SetUp.heard(AppModel(sample: s)))
+        s.hasHeardSound = true
+        #expect(SetUp.heard(AppModel(sample: s)))
     }
 
     @Test func theMacsOwnOutputIsOfferedOnlyWhenNothingIsTicked() {
@@ -106,6 +132,18 @@ struct SetUpPlayerTests {
         #expect(PlayerView.time(.nan) == "0:00" && PlayerView.time(-5) == "0:00")
     }
 
+    @Test func theElapsedTimeTakesTheTotalsForm() {
+        #expect(PlayerView.time(724, total: 6510) == "0:12:04" && PlayerView.time(6510, total: 6510) == "1:48:30")
+        #expect(PlayerView.time(42, total: 238) == "0:42" && PlayerView.time(5, total: .nan) == "0:05" && PlayerView.time(0, total: 3600) == "0:00:00")
+    }
+
+    @Test func thePlayButtonIsNotCalledPauseWhileStarting() {
+        #expect(PlayerView.playLabel(starting: true, playing: true, ended: false) == "Starting")
+        #expect(PlayerView.playLabel(starting: false, playing: true, ended: false) == "Pause")
+        #expect(PlayerView.playLabel(starting: false, playing: false, ended: false) == "Play")
+        #expect(PlayerView.playLabel(starting: false, playing: false, ended: true) == "Play Again")
+    }
+
     @Test func thePositionIsSpokenInWords() {
         #expect(PlayerView.positionSpoken(position: 724, duration: 6510) == "12 minutes 4 seconds of 1 hour 48 minutes")
         #expect(PlayerView.positionSpoken(position: 42, duration: 238) == "42 seconds of 3 minutes 58 seconds")
@@ -128,6 +166,38 @@ struct SetUpPlayerTests {
         #expect(locked.title == "“Film.m4v” is copy-protected" && locked.body == "Surround can’t play protected films or music.")
         let mute = PlayerView.errorCopy(E(fileName: "Clip.mov", kind: .noSound))
         #expect(mute.title == "“Clip.mov” has no sound" && mute.body == "Choose a file with sound.")
+    }
+
+    // MARK: the Ended page
+
+    private let url = URL(fileURLWithPath: "/tmp/The Long Night.mp4")
+
+    @Test func aFileThatPlayedToItsEndIsKeptAtTheEndOfItsLengthAndTheAnnouncementNamesIt() {
+        let e = AppModel.ended(UISnapshots.longNight, url: url, failed: false)
+        #expect(e?.url == url && e?.state.position == e?.state.duration && e?.state.isPlaying == false && e?.state.isStarting == false)
+        #expect(e?.state.hasVideo == true && e?.state.channels == 6 && e?.state.fileName == "The Long Night.mp4")   // the window keeps the film's size
+        #expect(AppModel.ended(UISnapshots.longNight, url: url, failed: true) == nil)   // a read failure is a message, not an ending
+        #expect(AppModel.finishedText("The Long Night.mp4") == "Finished playing The Long Night.mp4")
+    }
+
+    @Test func stoppingOrClosingThePlayerForgetsTheEndedFile() {
+        var s = UISnapshots.sample()
+        s.endedFile = AppModel.ended(UISnapshots.nightDrive, url: url, failed: false)
+        let m = AppModel(sample: s)
+        #expect(m.endedFile != nil && m.player == nil)
+        m.stopFile()   // what closing the window does too
+        #expect(m.endedFile == nil)
+    }
+
+    @Test func aFileThatWillNotOpenLeavesItsReasonOnlyWhenNothingPlays() {
+        let m = AppModel(sample: UISnapshots.sample())
+        #expect(m.openFailed(FilePlayerError.protected, url: URL(fileURLWithPath: "/tmp/Film.m4v")) == true)
+        #expect(m.openError == .init(fileName: "Film.m4v", kind: .protected) && m.player == nil)
+        var s = UISnapshots.sample()
+        s.player = UISnapshots.nightDrive
+        let playing = AppModel(sample: s)
+        #expect(playing.openFailed(FilePlayerError.noAudioTrack, url: URL(fileURLWithPath: "/tmp/Clip.mov")) == false)
+        #expect(playing.openError == nil && playing.player == UISnapshots.nightDrive && playing.message != nil)   // it keeps playing; the menu says why
     }
 
     // MARK: snapshot rows 36 to 48
@@ -175,5 +245,13 @@ struct SetUpPlayerTests {
         let m = AppModel(sample: UISnapshots.sample())
         await m.askForCapture()   // would start a tap and mute the Mac if it ran
         #expect(isUnitTestHost && m.isRunning == m.settings.running)
+    }
+
+    @Test func askingForCaptureChangesNothingTheScreensShow() async {
+        let m = AppModel(sample: UISnapshots.sample())
+        let before = (m.message, m.hasHeardSound, m.showsCaptureHint, m.devices, m.playing, m.levels, m.settings)
+        await m.askForCapture()
+        #expect(m.message == before.0 && m.hasHeardSound == before.1 && m.showsCaptureHint == before.2)
+        #expect(m.devices == before.3 && m.playing == before.4 && m.levels == before.5 && m.settings == before.6)
     }
 }
