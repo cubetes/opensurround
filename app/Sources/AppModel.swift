@@ -10,6 +10,10 @@ final class AppModel {
         didSet {
             placeNewSpeakers()
             scheduleSave()
+            // A scene's value changed by hand: the scene becomes custom, the values stay. (Picking a scene changes `scene` itself.)
+            if settings.scene != .custom, settings.scene == oldValue.scene, settings.sceneValues != oldValue.sceneValues {
+                settings.scene = .custom
+            }
             if calibrating {   // the run's end applies whatever changed meanwhile
                 if !settings.running { calibrationTask?.cancel() }
                 return
@@ -21,7 +25,8 @@ final class AppModel {
                 if trimmed != settings { settings = trimmed; return }
             }
             // Slider drags (volume, nudge) only retune running speakers; ticks and running rebuild.
-            if settings.running == oldValue.running, enabledUIDs(settings) == enabledUIDs(oldValue) {
+            if settings.running == oldValue.running, enabledUIDs(settings) == enabledUIDs(oldValue),
+               settings.wiredOnly == oldValue.wiredOnly {   // a wired-only change starts or stops speakers
                 syncMixing()
                 if settings.captureApps != oldValue.captureApps { processesSettling() }   // only the tap restarts
             } else {
@@ -56,10 +61,13 @@ final class AppModel {
 
     nonisolated static let noSpeakerMessage = "Tick at least one speaker in the room window."
     nonisolated static let disconnectedMessage = "Your speakers are disconnected."
+    nonisolated static let wiredNeededMessage = "Game needs a wired speaker. Tick one, or choose another scene."
 
-    /// Nothing to play on: the ticked speakers are all absent, or none is ticked.
-    nonisolated static func noSpeakerText(ticked: Set<String>, present: Set<String>) -> String {
-        !ticked.isEmpty && ticked.isDisjoint(with: present) ? disconnectedMessage : noSpeakerMessage
+    /// Nothing to play on: the ticked speakers are all absent, all paused by the scene, or none is ticked.
+    nonisolated static func noSpeakerText(ticked: Set<String>, present: Set<String>, paused: Set<String> = []) -> String {
+        if !ticked.isEmpty && ticked.isDisjoint(with: present) { return disconnectedMessage }
+        let there = ticked.intersection(present)
+        return !there.isEmpty && there.isSubset(of: paused) ? wiredNeededMessage : noSpeakerMessage
     }
 
     nonisolated static func waitingText(_ names: [String]) -> String { "Waiting for \(names.joined(separator: " or ")) to play." }
@@ -169,6 +177,8 @@ final class AppModel {
         silenceWatch?.cancel()
         silenceWatch = nil
         engine_set_master(engine, 0)
+        engine_set_night(engine, 0)      // the sweep must not be compressed or cut
+        engine_set_dialogue(engine, 0)
         try? await Task.sleep(for: .milliseconds(50))   // a few capture blocks carry the fade before capture stops
         tap?.stop()
         tap = nil
@@ -207,6 +217,14 @@ final class AppModel {
         if settings.running, !outputs.isEmpty { _ = startCapture(engine: engine) }
         masterHeld = false
         engine_set_master(engine, Self.clampedVolume(settings.master))
+        syncScene(engine: engine)
+    }
+
+    /// Night and dialogue lift, from settings. The calibration's start path sets both to 0; its end path comes here.
+    private func syncScene(engine: OpaquePointer) {
+        engine_set_night(engine, Self.clampedVolume(settings.night))
+        engine_set_dialogue(engine, Self.effectiveDialogue(amount: settings.dialogue, mode: settings.upmixMode,
+                                                           sourceIsSurround: player?.channels == 6))
     }
 
     /// Heard speakers get their latency, levels, tone and trim; the others keep their old values.
@@ -420,6 +438,7 @@ final class AppModel {
         refreshTotalDelay()
         masterHeld = false
         engine_set_master(engine, Self.clampedVolume(settings.master))
+        syncScene(engine: engine)   // a 5.1 file has a centre
         file.play(engine: engine, startHostNs: hostNanos(mach_absolute_time()) + FilePlayer.startLeadNs) { [weak self] in
             Task { @MainActor in self?.fileEnded(file) }
         }
@@ -637,7 +656,7 @@ final class AppModel {
         guard settings.running, !isUnitTestHost else {
             clearFailure()
             stopAll()
-            if message == Self.noSpeakerMessage || message == Self.disconnectedMessage { message = nil }
+            if let m = message, [Self.noSpeakerMessage, Self.disconnectedMessage, Self.wiredNeededMessage].contains(m) { message = nil }
             return
         }
         guard engine != nil else {
@@ -656,7 +675,7 @@ final class AppModel {
     }
 
     private var noSpeakerText: String {
-        Self.noSpeakerText(ticked: enabledUIDs(settings), present: Set(devices.map(\.uid)))
+        Self.noSpeakerText(ticked: enabledUIDs(settings), present: Set(devices.map(\.uid)), paused: pausedByScene)
     }
 
     private func clearFailure() {
@@ -774,11 +793,30 @@ final class AppModel {
         if showsCaptureHint { message = nil; showsCaptureHint = false }
     }
 
-    /// Enabled speakers that are present, by UID.
+    /// Enabled speakers that are present and not paused by the scene, by UID. Pausing is a stop in the hot-plug decision, resuming a start.
     private var wantedDevices: [String: AudioDevice] {
-        Dictionary(devices.filter { settings.speakers[$0.uid]?.enabled == true }.map { ($0.uid, $0) },
-                   uniquingKeysWith: { first, _ in first })
+        let paused = pausedByScene
+        return Dictionary(devices.filter { settings.speakers[$0.uid]?.enabled == true && !paused.contains($0.uid) }.map { ($0.uid, $0) },
+                          uniquingKeysWith: { first, _ in first })
     }
+
+    /// Ticked speakers the scene keeps off: wireless ones while "wired only" is on. They stay ticked.
+    var pausedByScene: Set<String> { Self.paused(devices: devices, enabled: enabledUIDs(settings), wiredOnly: settings.wiredOnly) }
+
+    nonisolated static func paused(devices: [AudioDevice], enabled: Set<String>, wiredOnly: Bool) -> Set<String> {
+        wiredOnly ? Set(devices.filter { enabled.contains($0.uid) && $0.isWireless }.map(\.uid)) : []
+    }
+
+    /// The dialogue lift only helps when the 5.1 bed has a centre: a 5.1 file, or stereo in 3D mode.
+    nonisolated static func hasCentre(mode: Int, sourceIsSurround: Bool) -> Bool { sourceIsSurround || mode == 2 }
+
+    /// What is sent to the engine: the amount, or 0 when the centre is empty (the lift would only make everything quieter).
+    nonisolated static func effectiveDialogue(amount: Float, mode: Int, sourceIsSurround: Bool) -> Float {
+        hasCentre(mode: mode, sourceIsSurround: sourceIsSurround) ? clampedVolume(amount) : 0
+    }
+
+    /// Whether "Clearer voices" does anything now.
+    var dialogueWorks: Bool { Self.hasCentre(mode: settings.upmixMode, sourceIsSurround: player?.channels == 6) }
 
     /// What an output's device looks like to hot-plug: a new id or rate means a new output.
     struct OutputSpec: Equatable {
@@ -834,6 +872,7 @@ final class AppModel {
         engine_set_master(engine, masterHeld ? 0 : Self.clampedVolume(settings.master))
         // Surround (or 3D strength) is off when nothing is behind the listener.
         engine_set_surround_level(engine, mix.behind ? Self.clampedVolume(settings.surroundLevel) : 0)
+        syncScene(engine: engine)
         noSurroundBehind = !mix.behind
         mixTotalMs = result.totalMs   // the picture follows a change within a poll (watchPlayer)
         totalDelayMs = pictureDelayMs   // the Mac's sound counts as stereo

@@ -1,3 +1,4 @@
+import CoreAudio
 import Foundation
 import Testing
 @testable import Surround
@@ -719,5 +720,72 @@ struct ToneMatchingTests {
         #expect(SpeakerListView.toneSummary([-1, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == "largest cut 1 decibel at 31.5 hertz")
         #expect(SpeakerListView.toneSummary([0, 0, 0, 0, 0, 0, 0, 0, 0, -0.3]) == "none")
         #expect(SpeakerListView.toneSummary([-3]) == "none")
+    }
+}
+
+@MainActor
+struct SceneModelTests {
+    private func device(_ uid: String, transport: UInt32) -> AudioDevice {
+        AudioDevice(id: 1, uid: uid, name: uid, outputChannels: 2, inputChannels: 0, sampleRate: 48000, transport: transport,
+                    reportedLatencyMs: 0, inputLatencyMs: 0)
+    }
+
+    @Test func handEditsSwitchToCustomWithoutChangingValues() {
+        let model = AppModel()
+        var s = model.settings
+        s.choose(.film)
+        model.settings = s
+        #expect(model.settings.scene == .film)
+        model.settings.dialogue = 0.1
+        #expect(model.settings.scene == .custom && model.settings.dialogue == 0.1 && model.settings.surroundLevel == 0.8)
+        let edits: [(inout Settings) -> Void] = [{ $0.upmixMode = 0 }, { $0.surroundLevel = 0.2 }, { $0.night = 0.5 }, { $0.wiredOnly = true }]
+        for edit in edits {
+            var s = model.settings
+            s.choose(.music)
+            model.settings = s
+            #expect(model.settings.scene == .music)
+            edit(&model.settings)
+            #expect(model.settings.scene == .custom)
+        }
+        var other = model.settings
+        other.master = 0.3   // not a scene value
+        other.choose(.night)
+        model.settings = other
+        model.settings.master = 0.9
+        #expect(model.settings.scene == .night)
+    }
+
+    @Test func dialogueNeedsACentre() {
+        #expect(AppModel.effectiveDialogue(amount: 0.7, mode: 2, sourceIsSurround: false) == 0.7)
+        #expect(AppModel.effectiveDialogue(amount: 0.7, mode: 0, sourceIsSurround: true) == 0.7)
+        #expect(AppModel.effectiveDialogue(amount: 0.7, mode: 1, sourceIsSurround: true) == 0.7)
+        #expect(AppModel.effectiveDialogue(amount: 0.7, mode: 0, sourceIsSurround: false) == 0)
+        #expect(AppModel.effectiveDialogue(amount: 0.7, mode: 1, sourceIsSurround: false) == 0)
+        #expect(AppModel.effectiveDialogue(amount: 5, mode: 2, sourceIsSurround: false) == 1)
+        #expect(AppModel.effectiveDialogue(amount: .nan, mode: 2, sourceIsSurround: false) == 0)
+    }
+
+    @Test func wiredOnlyPausesBluetoothAndAirPlay() {
+        let all = [device("bt", transport: kAudioDeviceTransportTypeBluetooth), device("ble", transport: kAudioDeviceTransportTypeBluetoothLE),
+                   device("air", transport: kAudioDeviceTransportTypeAirPlay), device("builtin", transport: kAudioDeviceTransportTypeBuiltIn),
+                   device("dp", transport: kAudioDeviceTransportTypeDisplayPort), device("hdmi", transport: kAudioDeviceTransportTypeHDMI),
+                   device("usb", transport: kAudioDeviceTransportTypeUSB), device("unknown", transport: 0)]
+        let enabled = Set(all.map(\.uid))
+        #expect(AppModel.paused(devices: all, enabled: enabled, wiredOnly: true) == ["bt", "ble", "air"])
+        #expect(AppModel.paused(devices: all, enabled: enabled, wiredOnly: false).isEmpty)
+        #expect(AppModel.paused(devices: all, enabled: ["bt", "usb"], wiredOnly: true) == ["bt"])   // unticked ones are not "paused"
+    }
+
+    @Test func pausedSpeakersAreAStopInTheHotPlugDecision() {
+        // wiredOnly on: the Bluetooth speaker leaves the wanted set, so it stops; off again, it starts.
+        #expect(AppModel.hotPlug(running: ["dell": 1, "bt": 1], wanted: ["dell": 1]) == (stop: ["bt"], start: [], keep: ["dell"]))
+        #expect(AppModel.hotPlug(running: ["dell": 1], wanted: ["dell": 1, "bt": 1]) == (stop: [], start: ["bt"], keep: ["dell"]))
+    }
+
+    @Test func nothingLeftToPlayExplainsWhy() {
+        #expect(AppModel.noSpeakerText(ticked: ["bt"], present: ["bt"], paused: ["bt"]) == AppModel.wiredNeededMessage)
+        #expect(AppModel.wiredNeededMessage == "Game needs a wired speaker. Tick one, or choose another scene.")
+        #expect(AppModel.noSpeakerText(ticked: ["bt", "dell"], present: ["bt", "dell"], paused: ["bt"]) == AppModel.noSpeakerMessage)
+        #expect(AppModel.noSpeakerText(ticked: ["bt"], present: [], paused: []) == AppModel.disconnectedMessage)
     }
 }

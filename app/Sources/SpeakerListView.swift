@@ -11,6 +11,7 @@ struct SpeakerListView: View {
             VStack(alignment: .leading, spacing: 8) {
                 calibration.padding([.horizontal, .top])
                 source.padding(.horizontal)
+                sceneControls.padding(.horizontal)
                 mixControls.padding(.horizontal)
                 toneControls.padding(.horizontal)
                 List(model.devices) { device in row(device) }
@@ -18,6 +19,28 @@ struct SpeakerListView: View {
             .frame(minWidth: 420)
         }
         .frame(minHeight: 320)
+    }
+
+    private var sceneControls: some View {
+        func percent(_ v: Float) -> String { "\(Int((v * 100).rounded())) percent" }
+        return VStack(alignment: .leading, spacing: 4) {
+            ScenePicker(model: model)
+            HStack {
+                Text("Clearer voices")
+                Slider(value: $model.settings.dialogue, in: 0...1)
+                    .accessibilityLabel("Clearer voices")
+                    .accessibilityValue(percent(model.settings.dialogue))
+            }
+            .disabled(!model.dialogueWorks)
+            if !model.dialogueWorks { Text("Works with 5.1 files and in 3D mode.").font(.caption).foregroundStyle(.secondary) }
+            HStack {
+                Text("Night")
+                Slider(value: $model.settings.night, in: 0...1)
+                    .accessibilityLabel("Night")
+                    .accessibilityValue(percent(model.settings.night))
+            }
+            Text("Tames loud moments and trims bass. Turn the volume up to taste.").font(.caption).foregroundStyle(.secondary)
+        }
     }
 
     private var mixControls: some View {
@@ -184,11 +207,32 @@ struct SpeakerListView: View {
             } ?? "not calibrated — using the Mac's guess")
                 .font(.caption).foregroundStyle(.secondary)
             if speaker.hasTone { toneBars(device, speaker) }
+            if model.pausedByScene.contains(uid) {
+                Text("Paused for Game: wireless adds delay.").font(.caption).foregroundStyle(.orange)
+            }
             if model.notHeard.contains(uid) {
                 Text("Could not hear \(device.name) — turn it up or move the microphone closer")
                     .font(.caption).foregroundStyle(.orange)
             }
         }
         .padding(.vertical, 4)
+    }
+}
+
+/// Film / Music / Game / Night; "Custom" appears only while the values have been changed by hand.
+struct ScenePicker: View {
+    @Bindable var model: AppModel
+
+    var body: some View {
+        let scene = Binding(get: { model.settings.scene }, set: { new in
+            var copy = model.settings
+            copy.choose(new)
+            model.settings = copy   // one write: one save, one engine sync
+        })
+        Picker("Scene", selection: scene) {
+            ForEach(Scene.allCases.filter { $0 != .custom || model.settings.scene == .custom }, id: \.self) { Text($0.title).tag($0) }
+        }
+        .pickerStyle(.segmented)
+        .accessibilityLabel("Scene")
     }
 }

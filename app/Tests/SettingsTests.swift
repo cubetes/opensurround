@@ -157,3 +157,42 @@ struct SettingsTests {
         #expect(SpeakerSettings.parseEq("no equals sign") == nil)
     }
 }
+
+struct SceneSettingsTests {
+    private func decode(_ json: String) throws -> Settings { try JSONDecoder().decode(Settings.self, from: Data(json.utf8)) }
+
+    @Test func sceneTable() throws {
+        let film = try #require(Scene.film.values), music = try #require(Scene.music.values)
+        let game = try #require(Scene.game.values), night = try #require(Scene.night.values)
+        #expect(film == SceneValues(upmixMode: 2, surroundLevel: 0.8, dialogue: 0.5, night: 0, wiredOnly: false))
+        #expect(music == SceneValues(upmixMode: 2, surroundLevel: 0.5, dialogue: 0, night: 0, wiredOnly: false))
+        #expect(game == SceneValues(upmixMode: 1, surroundLevel: 0.6, dialogue: 0, night: 0, wiredOnly: true))   // no centre in Ambience
+        #expect(night == SceneValues(upmixMode: 2, surroundLevel: 0.6, dialogue: 0.7, night: 1, wiredOnly: false))
+        #expect(Scene.custom.values == nil)
+    }
+
+    @Test func choosingWritesTheWholeSetAndCustomIsNotAChoice() {
+        var s = Settings()
+        s.choose(.game)
+        #expect(s.scene == .game && s.sceneValues == Scene.game.values)
+        s.choose(.custom)
+        #expect(s.scene == .game && s.sceneValues == Scene.game.values)
+    }
+
+    @Test func roundTripKeepsTheScene() throws {
+        var s = Settings()
+        s.choose(.night)
+        #expect(try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(s)) == s)
+    }
+
+    @Test func decodingIsTolerantAndBounded() throws {
+        #expect(try decode("{}").scene == .custom)
+        #expect(try decode(#"{"scene":"film"}"#).scene == .film)
+        #expect(try decode(#"{"scene":"party"}"#).scene == .custom)
+        let wrong = try decode(#"{"master":0.4,"scene":7,"dialogue":"x","night":[1],"wiredOnly":"yes"}"#)
+        #expect(wrong.master == 0.4 && wrong.scene == .custom && wrong.dialogue == 0 && wrong.night == 0 && !wrong.wiredOnly)
+        let wild = try decode(#"{"dialogue":5,"night":-2,"wiredOnly":true}"#)
+        #expect(wild.dialogue == 1 && wild.night == 0 && wild.wiredOnly)
+        #expect(try decode(#"{"dialogue":1e999,"night":1e999}"#).night == 0)   // not finite: the default
+    }
+}

@@ -13,7 +13,7 @@ enum Launcher {
         if let i = args.firstIndex(of: "--play-file") { exit(playFile(args, at: i)) }
         if let i = args.firstIndex(of: "--run-seconds") {
             guard i + 1 < args.count, let seconds = Double(args[i + 1]), seconds > 0 else {
-                FileHandle.standardError.write(Data("usage: Surround --run-seconds N [--speaker <uid>]... [--capture-app <bundle id>]... [--nudge <uid>=<ms>]... [--volume <uid>=<0..1>]... [--eq <uid>=g0,...,g9]...\n".utf8))
+                FileHandle.standardError.write(Data("usage: Surround --run-seconds N [--speaker <uid>]... [--capture-app <bundle id>]... [--nudge <uid>=<ms>]... [--volume <uid>=<0..1>]... [--eq <uid>=g0,...,g9]... [--scene film|music|game|night]\n".utf8))
                 exit(1)
             }
             let eqArgs = args.indices.dropLast().filter { args[$0] == "--eq" }.map { SpeakerSettings.parseEq(args[$0 + 1]) }
@@ -32,9 +32,10 @@ enum Launcher {
                 FileHandle.standardError.write(Data("Surround: --nudge and --volume take <uid>=<finite number>.\n".utf8))
                 exit(1)
             }
+            let scene = sceneFlag(args)
             let sources = onStopSignals { CFRunLoopStop(CFRunLoopGetMain()) }
             let apps = Settings.cleanedApps(args.indices.dropLast().filter { args[$0] == "--capture-app" }.map { args[$0 + 1] })
-            withExtendedLifetime(sources) { exit(run(seconds: seconds, uids: uids, apps: apps, nudges: nudges, volumes: volumes, eqs: eqs)) }
+            withExtendedLifetime(sources) { exit(run(seconds: seconds, uids: uids, apps: apps, nudges: nudges, volumes: volumes, eqs: eqs, scene: scene)) }
         }
         if args.contains("--calibrate") || args.contains("--selftest") {
             let task = Task { exit(await measure(args)) }
@@ -171,6 +172,7 @@ enum Launcher {
         guard index + 1 < args.count, !uids.isEmpty, seconds.map({ $0 > 0 && $0.isFinite }) ?? true, let volumes = pairs("--volume", in: args) else {
             return fail("usage: Surround --play-file <path> [--seconds N] [--plan] --speaker <uid>... [--volume <uid>=<0..1>]...")
         }
+        let scene = sceneFlag(args)
         let devices = AudioDevices().outputs()
         let rate = devices.first { $0.id == defaultOutputDevice() }?.sampleRate ?? 48000   // the rate the tap would deliver
         let file: FilePlayer
@@ -178,18 +180,24 @@ enum Launcher {
             return fail(error.localizedDescription)
         }
         guard let engine = engine_new(rate) else { return fail("the engine rejected the rate \(rate) Hz.") }
-        engine_set_upmix_mode(engine, UInt32(Settings().upmixMode))
+        let upmixMode = scene?.values?.upmixMode ?? Settings().upmixMode
+        engine_set_upmix_mode(engine, UInt32(upmixMode))
+        let dialogue = applyScene(scene, to: engine, sourceIsSurround: file.channels == 6)
         var outputs: [SpeakerOutput] = []
         defer {   // feeder, then outputs, then the engine they use
             file.stop()
             for o in outputs { o.stop() }
             engine_free(engine)
         }
+        var paused: Set<String> = []
         do {
-            for uid in uids {
+            let wanted = try uids.map { uid in
                 guard let d = devices.first(where: { $0.uid == uid }) else { throw AudioError.deviceGone(uid) }
-                outputs.append(try startOutput(engine: engine, device: d))
+                return d
             }
+            paused = AppModel.paused(devices: wanted, enabled: Set(uids), wiredOnly: scene?.values?.wiredOnly == true)
+            guard paused.count < Set(uids).count else { return fail(AppModel.wiredNeededMessage) }
+            for d in wanted where !paused.contains(d.uid) { outputs.append(try startOutput(engine: engine, device: d)) }
         } catch { return fail(error.localizedDescription) }
         let volume = { (i: Int) in Float(volumes[outputs[i].device.uid] ?? 1) }
         let matrices = args.contains("--plan") ? AppModel.steered(listenerX: 0, listenerY: 0, speakers: outputs.indices.map {
@@ -200,7 +208,7 @@ enum Launcher {
             (slot: outputs[$0].slot, latencyMs: outputs[$0].device.reportedLatencyMs, nudgeMs: 0, matrix: matrices[$0])
         })
         let start = hostNanos(mach_absolute_time()) + FilePlayer.startLeadNs
-        let upmixMs = FilePlayer.pictureDelayMs(mixTotalMs: 0, channels: file.channels, upmixMode: Settings().upmixMode, rate: rate)
+        let upmixMs = FilePlayer.pictureDelayMs(mixTotalMs: 0, channels: file.channels, upmixMode: upmixMode, rate: rate)
         for (o, added) in zip(outputs, mix.addedMs) {   // each speaker plays second 0 at stamp + base + its added delay (+ 3D upmix)
             o.context.peakOriginNs.store(start + UInt64(((engine_base_ms() + added + upmixMs) * 1e6).rounded()), ordering: .relaxed)
         }
@@ -221,7 +229,8 @@ enum Launcher {
         func r(_ v: Float) -> NSDecimalNumber { NSDecimalNumber(string: String(format: "%.4f", v)) }   // prints as 0.0125, not 0.012500000000000001
         let report: [String: Any] = [
             "sourceChannels": file.sourceChannels, "channels": file.channels, "duration": (file.duration * 1000).rounded() / 1000,
-            "stalls": file.stalls,
+            "stalls": file.stalls, "scene": scene?.rawValue ?? "none", "night": scene?.values?.night ?? 0, "dialogue": dialogue,
+            "pausedByScene": paused.sorted(),
             "speakers": zip(outputs, underruns).map { o, u in
                 ["uid": o.device.uid, "peakOut": r(o.context.stats.pointee.peak), "underruns": u,
                  "peakPerSecond": (0..<played).map { r(o.context.secondPeaks[$0]) }] as [String: Any]
@@ -230,6 +239,28 @@ enum Launcher {
         guard let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) else { return fail("no report.") }
         print(String(decoding: data, as: UTF8.self))
         return file.failed ? fail(AppModel.readFailedMessage) : 0
+    }
+
+    /// The `--scene` name (film, music, game or night), nil when absent. Anything else exits 1 with a line on stderr.
+    private static func sceneFlag(_ args: [String]) -> Scene? {
+        guard let i = args.lastIndex(of: "--scene") else { return nil }
+        guard i + 1 < args.count, let scene = Scene(rawValue: args[i + 1]), scene.values != nil else {
+            FileHandle.standardError.write(Data("Surround: --scene takes film, music, game or night.\n".utf8))
+            exit(1)
+        }
+        return scene
+    }
+
+    /// Sends a scene's surround level, night and (effective) dialogue to the engine; returns the dialogue sent.
+    @discardableResult
+    private static func applyScene(_ scene: Scene?, to engine: OpaquePointer, sourceIsSurround: Bool) -> Float {
+        guard let v = scene?.values else { return 0 }
+        engine_set_upmix_mode(engine, UInt32(v.upmixMode))
+        engine_set_surround_level(engine, AppModel.clampedVolume(v.surroundLevel))
+        engine_set_night(engine, AppModel.clampedVolume(v.night))
+        let dialogue = AppModel.effectiveDialogue(amount: v.dialogue, mode: v.upmixMode, sourceIsSurround: sourceIsSurround)
+        engine_set_dialogue(engine, dialogue)
+        return dialogue
     }
 
     /// Every `flag <uid>=<number>` pair; nil if one is malformed.
@@ -256,7 +287,7 @@ enum Launcher {
 
     /// Agent check: capture to the given speakers for `seconds`, print one JSON line. No UI, no saved settings.
     private static func run(seconds: Double, uids: [String], apps: [String], nudges: [String: Double], volumes: [String: Double],
-                            eqs: [String: [Float]]) -> Int32 {
+                            eqs: [String: [Float]], scene: Scene?) -> Int32 {
         guard !uids.isEmpty else {
             FileHandle.standardError.write(Data("Surround: give at least one --speaker <uid>.\n".utf8))
             return 1
@@ -268,6 +299,8 @@ enum Launcher {
         var mix: (addedMs: [Double], totalMs: Double) = ([], 0)
         var matched = 0
         var rate = 0.0
+        var paused: Set<String> = []
+        var dialogue: Float = 0
         func stopAll() {   // capture, then outputs, then the engine
             tap?.stop()
             for o in outputs { o.stop() }
@@ -279,6 +312,11 @@ enum Launcher {
                 guard let d = devices.first(where: { $0.uid == uid }) else { throw AudioError.deviceGone(uid) }
                 return d
             }
+            paused = AppModel.paused(devices: wanted, enabled: Set(uids), wiredOnly: scene?.values?.wiredOnly == true)
+            guard paused.count < Set(uids).count else {   // nothing is started yet
+                FileHandle.standardError.write(Data("Surround: \(AppModel.wiredNeededMessage)\n".utf8))
+                return 1
+            }
             // Chosen apps that are not playing: no tap at all (so nothing is muted), the speakers stay silent.
             // lean: the process list is read once; the app rebuilds on changes, this check does not.
             matched = SystemTap.select(SystemTap.audioProcesses(), chosen: apps, ownPID: getpid()).count
@@ -288,7 +326,8 @@ enum Launcher {
                 throw AudioError.osStatus(0, "The engine rejected the capture rate \(rate) Hz")
             }
             engine = e
-            for d in wanted { outputs.append(try startOutput(engine: e, device: d)) }
+            dialogue = applyScene(scene, to: e, sourceIsSurround: false)   // the Mac's sound is stereo
+            for d in wanted where !paused.contains(d.uid) { outputs.append(try startOutput(engine: e, device: d)) }
             mix = applyMixing(engine: e, speakers: outputs.map {
                 (slot: $0.slot, latencyMs: $0.device.reportedLatencyMs, nudgeMs: nudges[$0.device.uid] ?? 0,
                  matrix: AppModel.passThrough(volume: Float(volumes[$0.device.uid] ?? 1)))
@@ -314,7 +353,9 @@ enum Launcher {
         }
         let report = Report(captureRate: rate, blocks: c.blocks,
                             stepJitterMs: .init(min: c.minStepErrorNs / 1e6, max: c.maxStepErrorNs / 1e6, rms: rms / 1e6),
-                            peakIn: c.peak, totalDelayMs: mix.totalMs, captureApps: apps, matchedProcesses: matched, speakers: speakers)
+                            peakIn: c.peak, totalDelayMs: mix.totalMs, captureApps: apps, matchedProcesses: matched, speakers: speakers,
+                            scene: scene?.rawValue ?? "none", night: scene?.values?.night ?? 0, dialogue: dialogue,
+                            pausedByScene: paused.sorted())
         guard let json = try? JSONEncoder().encode(report) else { return 1 }
         print(String(decoding: json, as: UTF8.self))
         return 0
@@ -343,6 +384,10 @@ enum Launcher {
         let captureApps: [String]
         let matchedProcesses: Int
         let speakers: [Speaker]
+        let scene: String
+        let night: Float
+        let dialogue: Float
+        let pausedByScene: [String]
     }
 
     private static func listDevices() {
@@ -359,7 +404,7 @@ struct SurroundApp: App {
     @State private var model = AppModel()
     @Environment(\.openWindow) private var openWindow
 
-    var body: some Scene {
+    var body: some SwiftUI.Scene {
         MenuBarExtra("Surround", systemImage: "hifispeaker.2") {
             // lean: window style, because a Slider does not render reliably in a plain menu.
             VStack(alignment: .leading, spacing: 8) {
@@ -370,6 +415,10 @@ struct SurroundApp: App {
                     Slider(value: $model.settings.master, in: 0...1)
                         .accessibilityLabel("Master volume")
                         .accessibilityValue("\(Int((model.settings.master * 100).rounded())) percent")
+                }
+                ScenePicker(model: model)
+                if model.settings.scene == .night {
+                    Text("Tames loud moments and trims bass. Turn the volume up to taste.").font(.caption).foregroundStyle(.secondary)
                 }
                 if let total = model.totalDelayMs {
                     let text = "\(Int(total.rounded())) ms"
@@ -411,13 +460,13 @@ struct SurroundApp: App {
         playerWindow
     }
 
-    @SceneBuilder private var playerWindow: some Scene {
+    @SceneBuilder private var playerWindow: some SwiftUI.Scene {
         Window("Player", id: "player") { PlayerView(model: model) }
             .defaultLaunchBehavior(.suppressed)
     }
 
     // Unique window, never opened at launch; "Open room…" is the only way in.
-    @SceneBuilder private var roomWindow: some Scene {
+    @SceneBuilder private var roomWindow: some SwiftUI.Scene {
         Window("Room", id: "room") { SpeakerListView(model: model) }
             .defaultLaunchBehavior(.suppressed)
     }

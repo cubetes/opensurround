@@ -8,9 +8,13 @@ struct AudioDevice: Identifiable, Hashable, Sendable {
     let outputChannels: Int
     let inputChannels: Int
     let sampleRate: Double
-    let isBluetooth: Bool
+    let transport: UInt32   // kAudioDeviceTransportType...; 0 = unknown
     let reportedLatencyMs: Double
     let inputLatencyMs: Double   // the same properties on the input scope
+
+    var isBluetooth: Bool { transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE }
+    /// Bluetooth and AirPlay add delay; an unknown transport counts as wired.
+    var isWireless: Bool { isBluetooth || transport == kAudioDeviceTransportTypeAirPlay }
 }
 
 final class AudioDevices {
@@ -97,7 +101,7 @@ final class AudioDevices {
             outputChannels: channels(id, kAudioObjectPropertyScopeOutput),
             inputChannels: channels(id, kAudioObjectPropertyScopeInput),
             sampleRate: rate,
-            isBluetooth: transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE,
+            transport: transport,
             reportedLatencyMs: latencyMs(id, rate, kAudioObjectPropertyScopeOutput),
             inputLatencyMs: latencyMs(id, rate, kAudioObjectPropertyScopeInput))
     }

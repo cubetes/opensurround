@@ -85,6 +85,22 @@ struct Settings: Codable, Equatable {
     var running = false
     var captureApps: [String] = []   // bundle ids whose sound is played; empty = everything
     var matchTone = true             // apply each speaker's tone correction from the last calibration
+    var scene = Scene.custom         // the scene last chosen; custom once any of its values is changed by hand
+    var dialogue: Float = 0          // "Clearer voices", 0...1
+    var night: Float = 0             // Night mode amount, 0...1
+    var wiredOnly = false            // Bluetooth and AirPlay speakers are paused
+
+    /// The five values a scene sets.
+    var sceneValues: SceneValues {
+        SceneValues(upmixMode: upmixMode, surroundLevel: surroundLevel, dialogue: dialogue, night: night, wiredOnly: wiredOnly)
+    }
+
+    /// Picking a scene writes its whole value set at once. `custom` is a label, not a choice.
+    mutating func choose(_ scene: Scene) {
+        guard let v = scene.values else { return }
+        upmixMode = v.upmixMode; surroundLevel = v.surroundLevel; dialogue = v.dialogue; night = v.night; wiredOnly = v.wiredOnly
+        self.scene = scene
+    }
 
     init() {}
 
@@ -121,6 +137,11 @@ struct Settings: Codable, Equatable {
         // A wrong-typed list, or entry, must not wipe the file.
         captureApps = Self.cleanedApps(((try? c.decodeIfPresent([LossyString].self, forKey: .captureApps)) ?? nil)?.map(\.value) ?? [])
         matchTone = (try? c.decodeIfPresent(Bool.self, forKey: .matchTone)) ?? true
+        // Scene fields: a wrong type or an unknown name loses only that field.
+        scene = ((try? c.decodeIfPresent(String.self, forKey: .scene)) ?? nil).flatMap(Scene.init(rawValue:)) ?? .custom
+        dialogue = SpeakerSettings.bounded((try? c.decodeIfPresent(Float.self, forKey: .dialogue)) ?? nil, 0...1, default: 0) ?? 0
+        night = SpeakerSettings.bounded((try? c.decodeIfPresent(Float.self, forKey: .night)) ?? nil, 0...1, default: 0) ?? 0
+        wiredOnly = (try? c.decodeIfPresent(Bool.self, forKey: .wiredOnly)) ?? false
         fitToRoom()
     }
 
