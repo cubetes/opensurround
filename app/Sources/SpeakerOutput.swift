@@ -82,6 +82,8 @@ final class SpeakerOutput: @unchecked Sendable {
     private var procID: AudioDeviceIOProcID?
     private var retained: Unmanaged<OutputContext>?
     private var stopped = false
+    /// nil: the device has no input streams. false: turning them off for our IOProc failed, so they run.
+    private(set) var inputDisabled: Bool?
 
     init(engine: OpaquePointer, device: AudioDevice) throws {
         try Self.checkFloatOutput(device)
@@ -100,7 +102,8 @@ final class SpeakerOutput: @unchecked Sendable {
         let unmanaged = Unmanaged.passRetained(context)
         retained = unmanaged
         var status = AudioDeviceCreateIOProcID(device.id, outputProc, unmanaged.toOpaque(), &procID)
-        guard status == noErr else { stop(); throw AudioError.osStatus(status, "Could not open \(device.name)") }
+        guard status == noErr, let procID else { stop(); throw AudioError.osStatus(status, "Could not open \(device.name)") }
+        inputDisabled = disableInputs(procID)
         status = AudioDeviceStart(device.id, procID)
         guard status == noErr else { stop(); throw AudioError.osStatus(status, "Could not start \(device.name)") }
     }
@@ -110,16 +113,40 @@ final class SpeakerOutput: @unchecked Sendable {
         guard !stopped else { return }
         stopped = true
         if let procID {
-            AudioDeviceStop(device.id, procID)
-            AudioDeviceDestroyIOProcID(device.id, procID)
+            let stopStatus = AudioDeviceStop(device.id, procID)
+            let destroyStatus = AudioDeviceDestroyIOProcID(device.id, procID)
             self.procID = nil
+            // lean: a failed stop/destroy leaks the context, as the IOProc may live on; revisit if such failures are ever seen.
+            if stopStatus != noErr || destroyStatus != noErr { retained = nil }
         }
         retained?.release()
         retained = nil
         engine_remove_speaker(engine, slot)
     }
 
+    /// Turns the device's input streams off for our IOProc, so an output never opens a microphone
+    /// (on Bluetooth that would also switch to the call profile). Returns nil if there are no inputs.
+    private func disableInputs(_ procID: AudioDeviceIOProcID) -> Bool? {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioObjectPropertyScopeInput,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(device.id, &address, 0, nil, &size) == noErr else { return false }
+        let count = Int(size) / MemoryLayout<AudioStreamID>.size
+        guard count > 0 else { return nil }
+        // AudioHardwareIOProcStreamUsage: void* mIOProc, UInt32 mNumberStreams, UInt32 mStreamIsOn[count].
+        let isOnOffset = MemoryLayout<UnsafeMutableRawPointer>.size + MemoryLayout<UInt32>.size
+        let byteCount = isOnOffset + count * MemoryLayout<UInt32>.size
+        let usage = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: MemoryLayout<UnsafeMutableRawPointer>.alignment)
+        defer { usage.deallocate() }
+        usage.storeBytes(of: unsafeBitCast(procID, to: UnsafeMutableRawPointer.self), as: UnsafeMutableRawPointer.self)
+        usage.storeBytes(of: UInt32(count), toByteOffset: MemoryLayout<UnsafeMutableRawPointer>.size, as: UInt32.self)
+        for i in 0..<count { usage.storeBytes(of: 0, toByteOffset: isOnOffset + i * 4, as: UInt32.self) }
+        address.mSelector = kAudioDevicePropertyIOProcStreamUsage
+        return AudioObjectSetPropertyData(device.id, &address, 0, nil, UInt32(byteCount), usage) == noErr
+    }
+
     /// The callback writes Float32; refuse a device whose output streams take anything else.
+    // lean: float-only devices; add integer conversion if a real speaker reports an integer virtual format.
     private static func checkFloatOutput(_ device: AudioDevice) throws {
         var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioObjectPropertyScopeOutput,
                                                  mElement: kAudioObjectPropertyElementMain)

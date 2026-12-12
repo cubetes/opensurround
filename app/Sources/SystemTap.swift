@@ -15,6 +15,7 @@ enum AudioError: LocalizedError {
 }
 
 /// Largest block either callback handles; bigger blocks are skipped (output gets silence).
+// lean: 8,192-frame cap; raise it if a device ever asks for bigger IO buffers (none does at default settings).
 let maxCallbackFrames = 8192
 
 /// Reads one fixed-size Core Audio property. Control thread only.
@@ -84,7 +85,7 @@ private func captureProc(_: AudioObjectID, _: UnsafePointer<AudioTimeStamp>, inD
         }
         stereo = UnsafePointer(s)
     } else {
-        return noErr
+        return noErr   // lean: other layouts are skipped; the tap is created stereo, so only add one if a tap reports it.
     }
     guard frames > 0 else { return noErr }
 
@@ -167,9 +168,11 @@ final class SystemTap: @unchecked Sendable {
     /// Stops and destroys the IOProc, then the aggregate, then the tap. Safe to call more than once.
     func stop() {
         if let procID {
-            AudioDeviceStop(aggregateID, procID)
-            AudioDeviceDestroyIOProcID(aggregateID, procID)
+            let stopStatus = AudioDeviceStop(aggregateID, procID)
+            let destroyStatus = AudioDeviceDestroyIOProcID(aggregateID, procID)
             self.procID = nil
+            // lean: a failed stop/destroy leaks the context, as the IOProc may live on; revisit if such failures are ever seen.
+            if stopStatus != noErr || destroyStatus != noErr { retained = nil }
         }
         retained?.release()
         retained = nil

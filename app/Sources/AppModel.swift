@@ -5,11 +5,14 @@ import Observation
 
 @MainActor @Observable
 final class AppModel {
-    var settings = Settings.load() { didSet { settings.save(); apply() } }
+    var settings = isUnitTestHost ? Settings() : Settings.load() {
+        didSet { if !isUnitTestHost { settings.save() }; apply() }
+    }
     var devices: [AudioDevice] = []
     var message: String?
     private(set) var showsCaptureHint = false   // `message` is the capture-permission hint
 
+    static let noSpeakerMessage = "Tick at least one speaker in the room window."
     static let captureHint = "No sound is reaching Surround yet. Play something. If it stays silent, allow audio capture in System Settings."
 
     @ObservationIgnored private let audio = AudioDevices()
@@ -26,11 +29,14 @@ final class AppModel {
             MainActor.assumeIsolated { self?.devicesChanged() }   // onChange fires on the main queue
         }
         _ = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
-                                                   queue: .main) { [weak self] _ in
+                                                   queue: nil) { [weak self] _ in   // nil: runs before terminate returns
             MainActor.assumeIsolated { self?.stopAll() }
         }
         apply()
     }
+
+    /// Whether capture and outputs are live.
+    var isRunning: Bool { engine != nil }
 
     func openCaptureSettings() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture")!)
@@ -43,14 +49,21 @@ final class AppModel {
     }
 
     /// Bring the running audio in line with `settings` and `devices`.
+    /// The tap mutes the Mac while it runs, so it runs only while at least one output plays.
     private func apply() {
-        guard settings.running else { stopAll(); return }
-        if engine == nil { start() } else { syncOutputs() }
+        guard settings.running, !isUnitTestHost else { stopAll(); return }
+        guard engine != nil else { start(); return }
+        let failure = syncOutputs()
+        if outputs.isEmpty {
+            stopAll()
+            message = failure ?? Self.noSpeakerMessage
+        }
     }
 
     private func start() {
         message = nil
         showsCaptureHint = false
+        guard !wantedDevices.isEmpty else { message = Self.noSpeakerMessage; return }
         do {
             let tap = try SystemTap()
             guard let engine = engine_new(tap.sampleRate) else {
@@ -59,10 +72,16 @@ final class AppModel {
                 return
             }
             self.engine = engine
+            ProcessInfo.processInfo.disableSuddenTermination()   // balanced in stopAll
             self.tap = tap
             engineRate = tap.sampleRate
             defaultOutput = defaultOutputDevice()
-            syncOutputs()
+            let failure = syncOutputs()
+            guard !outputs.isEmpty else {
+                stopAll()
+                message = failure ?? Self.noSpeakerMessage
+                return
+            }
             try tap.start(engine: engine)
             watchSilence()
         } catch {
@@ -79,24 +98,36 @@ final class AppModel {
         tap = nil
         for output in outputs.values { output.stop() }
         outputs = [:]
-        if let engine { engine_free(engine) }
+        if let engine {
+            engine_free(engine)
+            ProcessInfo.processInfo.enableSuddenTermination()
+        }
         engine = nil
         if showsCaptureHint { message = nil; showsCaptureHint = false }
     }
 
-    /// One output per enabled speaker that is present; a changed or vanished device loses its output.
-    private func syncOutputs() {
-        guard let engine else { return }
-        let wanted = Dictionary(devices.filter { settings.speakers[$0.uid]?.enabled == true }.map { ($0.uid, $0) },
-                                uniquingKeysWith: { first, _ in first })
-        for (uid, output) in outputs where wanted[uid] != output.device {
+    /// Enabled speakers that are present, by UID.
+    private var wantedDevices: [String: AudioDevice] {
+        Dictionary(devices.filter { settings.speakers[$0.uid]?.enabled == true }.map { ($0.uid, $0) },
+                   uniquingKeysWith: { first, _ in first })
+    }
+
+    /// One output per wanted speaker; a vanished device, or one with a new id or rate, loses its output.
+    /// Returns the last start error, if any.
+    @discardableResult private func syncOutputs() -> String? {
+        guard let engine else { return nil }
+        let wanted = wantedDevices
+        for (uid, output) in outputs
+        where wanted[uid]?.id != output.device.id || wanted[uid]?.sampleRate != output.device.sampleRate {
             output.stop()
             outputs[uid] = nil
         }
+        var failure: String?
         for (uid, device) in wanted where outputs[uid] == nil {
             do { outputs[uid] = try startStereoOutput(engine: engine, device: device) }
-            catch { message = "\(device.name): \(error.localizedDescription)" }
+            catch { failure = "\(device.name): \(error.localizedDescription)"; message = failure }
         }
+        return failure
     }
 
     private func watchSilence() {
@@ -116,6 +147,9 @@ final class AppModel {
         }
     }
 }
+
+/// True inside the unit-test host: no saved settings are read or written and no audio starts.
+let isUnitTestHost = ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil
 
 /// Starts `device` on its own slot with L→left driver, R→right driver at gain 1 and no added delay.
 func startStereoOutput(engine: OpaquePointer, device: AudioDevice) throws -> SpeakerOutput {

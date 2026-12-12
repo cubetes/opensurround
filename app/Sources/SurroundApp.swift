@@ -36,6 +36,10 @@ enum Launcher {
 
     /// Agent check: capture to the given speakers for `seconds`, print one JSON line. No UI, no saved settings.
     private static func run(seconds: Double, uids: [String]) -> Int32 {
+        guard !uids.isEmpty else {
+            FileHandle.standardError.write(Data("Surround: give at least one --speaker <uid>.\n".utf8))
+            return 1
+        }
         let devices = AudioDevices().outputs()
         var tap: SystemTap?
         var engine: OpaquePointer?
@@ -46,16 +50,18 @@ enum Launcher {
             if let engine { engine_free(engine) }
         }
         do {
+            // The tap mutes the Mac, so it is made only when every speaker is there, and run only once they play.
+            let wanted = try uids.map { uid in
+                guard let d = devices.first(where: { $0.uid == uid }) else { throw AudioError.deviceGone(uid) }
+                return d
+            }
             let t = try SystemTap()
             tap = t
             guard let e = engine_new(t.sampleRate) else {
                 throw AudioError.osStatus(0, "The engine rejected the capture rate \(t.sampleRate) Hz")
             }
             engine = e
-            for uid in uids {
-                guard let d = devices.first(where: { $0.uid == uid }) else { throw AudioError.deviceGone(uid) }
-                outputs.append(try startStereoOutput(engine: e, device: d))
-            }
+            for d in wanted { outputs.append(try startStereoOutput(engine: e, device: d)) }
             try t.start(engine: e)
         } catch {
             stopAll()
@@ -72,7 +78,7 @@ enum Launcher {
         let rms = c.steps > 0 ? (c.sumSqStepErrorNs / Double(c.steps)).squareRoot() : 0
         let speakers = zip(outputs, underruns).map { o, u in
             Report.Speaker(uid: o.device.uid, underruns: u, callbacks: o.context.stats.pointee.callbacks,
-                           peakOut: o.context.stats.pointee.peak)
+                           peakOut: o.context.stats.pointee.peak, inputDisabled: o.inputDisabled)
         }
         let report = Report(captureRate: rate, blocks: c.blocks,
                             stepJitterMs: .init(min: c.minStepErrorNs / 1e6, max: c.maxStepErrorNs / 1e6, rms: rms / 1e6),
@@ -84,7 +90,18 @@ enum Launcher {
 
     private struct Report: Encodable {
         struct Jitter: Encodable { let min, max, rms: Double }
-        struct Speaker: Encodable { let uid: String; let underruns: UInt64; let callbacks: Int; let peakOut: Float }
+        struct Speaker: Encodable {
+            let uid: String, underruns: UInt64, callbacks: Int, peakOut: Float, inputDisabled: Bool?
+            enum CodingKeys: CodingKey { case uid, underruns, callbacks, peakOut, inputDisabled }
+            func encode(to encoder: Encoder) throws {   // written out so a nil inputDisabled prints as null
+                var c = encoder.container(keyedBy: CodingKeys.self)
+                try c.encode(uid, forKey: .uid)
+                try c.encode(underruns, forKey: .underruns)
+                try c.encode(callbacks, forKey: .callbacks)
+                try c.encode(peakOut, forKey: .peakOut)
+                try c.encode(inputDisabled, forKey: .inputDisabled)
+            }
+        }
         let captureRate: Double
         let blocks: Int
         let stepJitterMs: Jitter
