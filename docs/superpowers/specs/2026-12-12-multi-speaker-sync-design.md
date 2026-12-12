@@ -19,6 +19,7 @@ Speakers on day one:
 | Dell U2724DE monitor speakers | DisplayPort | 2 |
 | Harman Kardon Onyx Studio | Bluetooth | 2 |
 | Creative sound bar 2.1 | Bluetooth | 2 |
+| TV over HDMI (added 2026-12-12) | HDMI | 2, or more if the TV reports it |
 
 ## Goals
 
@@ -269,3 +270,17 @@ An independent reviewer attacked the plan. These decisions replace earlier text 
   the microphone. The owner's ears are needed at four sittings.
 - **Sync target:** speakers within 5 ms of each other at the microphone (a click starts to
   sound double at about 5 ms). Whether Bluetooth can hold this is measured in Task 10.
+
+## TV over HDMI (added 2026-12-12 at Adrián's request)
+
+- A TV on HDMI shows up as an ordinary output device, like the Dell monitor. The app lists every
+  output device the Mac sees, so no special code is needed to include it.
+- TVs process sound before playing it, often adding 50–150 ms. Calibration measures this like
+  any other speaker. Tip for the owner: the TV's "game" or "PC" sound mode usually shortens it.
+- If the TV (or a receiver behind it) reports more than two channels, the app still feeds its
+  first two. Using those extra channels as separate speakers is not in this version.
+- The TV may help real 5.1: a device that reports six channels lets players send true 5.1 to
+  the Mac. The plan's Task 12 experiment tries this route first when the TV is connected.
+- When the TV is also the screen, the picture stays ahead of the sound by the system's total
+  delay, exactly as on any other screen. Same limit, same workaround (a player with audio offset).
+- Not connected at the time of writing, so nothing about this TV is verified yet.

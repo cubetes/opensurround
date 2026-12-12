@@ -368,6 +368,7 @@ Callbacks are `@convention(c)` free functions; the context pointer is an unmanag
   2. Dell + MacBook: nudge until a metronome click is single; 10 minutes; still single; 0 underruns. Quit and relaunch: **still single without touching the nudge** (this proves timestamp alignment survives a restart).
   3. Dell + Onyx: same.
   4. Dell + Onyx + Creative bar: same.
+  4b. If the TV is connected over HDMI: add it and repeat. Note its latency and whether its sound mode changes it.
   5. Note what the system volume keys do now.
 - [ ] **Step 3:** If 3 or 4 fails: stop, do not start Task 10, report what was heard with the underrun counts. Otherwise commit "app: multi-speaker playback with manual delay".
 
@@ -406,7 +407,7 @@ Procedure. The model stops the tap first (the engine and outputs keep running) a
 
 **Files:** Modify `SystemTap.swift`, `AppModel.swift`, `SurroundApp.swift`
 
-- [ ] **Step 1: Real 5.1 experiment (half a day at most).** Try the spec's route: a public aggregate of the enabled devices, set as output and configured as 5.1 by the owner in Audio MIDI Setup; a non-mixdown tap; a 5.1 channel-identification file in IINA. Success = six separate channels in the tap. If it works, add a "5.1 source" switch using `engine_push_bed`. If not, delete the experiment code and report; the owner decides about a virtual sound device.
+- [ ] **Step 1: Real 5.1 experiment (half a day at most).** If the TV is connected over HDMI, first check how many output channels it reports; if six or more, try it as the Mac's output configured as 5.1 with a non-mixdown tap on it — the simplest route. Otherwise try the spec's route: a public aggregate of the enabled devices, set as output and configured as 5.1 by the owner in Audio MIDI Setup; a non-mixdown tap; a 5.1 channel-identification file in IINA. Success = six separate channels in the tap. If it works, add a "5.1 source" switch using `engine_push_bed`. If not, delete the experiment code and report; the owner decides about a virtual sound device.
 - [ ] **Step 2:** Hot-plug: on `AudioDevices.onChange`, stop outputs whose device is gone or changed rate, start outputs for enabled devices that appeared, recompute alignment and matrices. Settings save on every change (debounced 0.5 s), load at launch, and `running` is restored.
 - [ ] **Step 3:** Menu bar: on/off, master volume (0–1), "Total delay: N ms" with a Copy button, "Open room…", Quit.
 - [ ] **Step 4: Agent checks:** all tests green; `--selftest` exits 0; a one-hour `--run-seconds 3600` soak with looping music ends with 0 underruns and `--selftest` still 0 afterwards.
