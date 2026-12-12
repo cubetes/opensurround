@@ -1,0 +1,78 @@
+import Foundation
+
+struct SpeakerSettings: Codable, Equatable {
+    var enabled = false
+    var volume: Float = 1
+    var nudgeMs: Float = 0
+    var x: Float = 0
+    var y: Float = 2
+    var width: Float = 0.3
+    var hasBass = false
+    var measuredLatencyMs: Float? = nil
+    var trimDb: Float? = nil
+
+    init(enabled: Bool = false, volume: Float = 1, nudgeMs: Float = 0, x: Float = 0, y: Float = 2,
+         width: Float = 0.3, hasBass: Bool = false, measuredLatencyMs: Float? = nil, trimDb: Float? = nil) {
+        self.enabled = enabled; self.volume = volume; self.nudgeMs = nudgeMs; self.x = x; self.y = y
+        self.width = width; self.hasBass = hasBass; self.measuredLatencyMs = measuredLatencyMs; self.trimDb = trimDb
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        volume = try c.decodeIfPresent(Float.self, forKey: .volume) ?? 1
+        nudgeMs = try c.decodeIfPresent(Float.self, forKey: .nudgeMs) ?? 0
+        x = try c.decodeIfPresent(Float.self, forKey: .x) ?? 0
+        y = try c.decodeIfPresent(Float.self, forKey: .y) ?? 2
+        width = try c.decodeIfPresent(Float.self, forKey: .width) ?? 0.3
+        hasBass = try c.decodeIfPresent(Bool.self, forKey: .hasBass) ?? false
+        measuredLatencyMs = try c.decodeIfPresent(Float.self, forKey: .measuredLatencyMs)
+        trimDb = try c.decodeIfPresent(Float.self, forKey: .trimDb)
+    }
+}
+
+struct Settings: Codable, Equatable {
+    var speakers: [String: SpeakerSettings] = [:]   // key: device UID
+    var listenerX: Float = 0
+    var listenerY: Float = 0
+    var roomWidth: Float = 4
+    var roomDepth: Float = 4
+    var master: Float = 1
+    var surroundLevel: Float = 0.7
+    var micUID: String? = nil
+    var running = false
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        speakers = try c.decodeIfPresent([String: SpeakerSettings].self, forKey: .speakers) ?? [:]
+        listenerX = try c.decodeIfPresent(Float.self, forKey: .listenerX) ?? 0
+        listenerY = try c.decodeIfPresent(Float.self, forKey: .listenerY) ?? 0
+        roomWidth = try c.decodeIfPresent(Float.self, forKey: .roomWidth) ?? 4
+        roomDepth = try c.decodeIfPresent(Float.self, forKey: .roomDepth) ?? 4
+        master = try c.decodeIfPresent(Float.self, forKey: .master) ?? 1
+        surroundLevel = try c.decodeIfPresent(Float.self, forKey: .surroundLevel) ?? 0.7
+        micUID = try c.decodeIfPresent(String.self, forKey: .micUID)
+        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+    }
+
+    private static let key = "settings"
+
+    static func load(from defaults: UserDefaults = .standard) -> Settings {
+        guard let data = defaults.data(forKey: key),
+              let s = try? JSONDecoder().decode(Settings.self, from: data) else { return Settings() }
+        return s
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self) { defaults.set(data, forKey: Settings.key) }
+    }
+}
+
+/// Mach ticks to nanoseconds.
+func hostNanos(_ hostTime: UInt64) -> UInt64 {
+    var tb = mach_timebase_info_data_t()
+    mach_timebase_info(&tb)
+    return UInt64(Double(hostTime) * Double(tb.numer) / Double(tb.denom))
+}

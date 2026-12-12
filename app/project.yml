@@ -1,0 +1,52 @@
+name: Surround
+options:
+  bundleIdPrefix: local
+  deploymentTarget:
+    macOS: "14.2"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    DEVELOPMENT_TEAM: F529M7U37T  # the certificate OU; 5MLR8GXVDZ in the cert name is a personal id
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: CA82834BA7EB0713F2280DD5CB4F97895A206D73  # certificate hash; name-based lookup fails
+    ENABLE_HARDENED_RUNTIME: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  Surround:
+    type: application
+    platform: macOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.surround
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Surround-Bridging-Header.h
+        LIBRARY_SEARCH_PATHS: ["\"$(SRCROOT)/../engine/target/release\""]
+        OTHER_LDFLAGS: ["-lengine"]
+        CODE_SIGN_ENTITLEMENTS: Surround.entitlements
+        ENABLE_APP_SANDBOX: NO
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_LSUIElement: YES
+        INFOPLIST_KEY_NSAudioCaptureUsageDescription: "Surround reads the Mac's sound to send it to your speakers."
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Surround listens to test sounds to line up your speakers."
+    preBuildScripts:
+      - name: Build engine
+        basedOnDependencyAnalysis: false
+        script: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --release -j 2 --manifest-path "$SRCROOT/../engine/Cargo.toml"
+  SurroundTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests]
+    dependencies:
+      - target: Surround
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Surround:
+    build:
+      targets:
+        Surround: all
+    test:
+      targets: [SurroundTests]
