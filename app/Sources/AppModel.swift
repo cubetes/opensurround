@@ -1157,6 +1157,7 @@ final class AppModel {
             copy.speakers[uid]!.hasBass = devices.first { $0.uid == uid }?.name.contains("Creative") == true
             copy.speakers[uid]!.placed = true
         }
+        copy.fitToRoom()   // the default circle is 2 m out: a smaller room pulls the new spots back inside
         for d in devices where copy.speakers[d.uid] != nil && copy.speakers[d.uid]?.name != d.name {
             copy.speakers[d.uid]?.name = SpeakerSettings.cleanedName(d.name)   // for its row while it is unplugged
         }

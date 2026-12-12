@@ -92,12 +92,19 @@ enum UISnapshots {
         s.underruns = ["onyx": 7]
         s.totalDelayMs = 309
         s.hasHeardSound = true
-        s.roles = Dictionary(uniqueKeysWithValues: zip(s.playing.sorted(), AppModel.roleChannels(
-            listenerX: 0, listenerY: -0.2, speakers: s.playing.sorted().map {
+        for d in s.devices where s.settings.speakers[d.uid] != nil { s.settings.speakers[d.uid]?.name = d.name }   // for a row that is unplugged
+        s.roles = roles(of: s)
+        return s
+    }
+
+    /// Each playing speaker's roles from where it sits.
+    private static func roles(of s: AppModel.SampleState) -> [String: [Int]] {
+        let uids = s.playing.sorted()
+        return Dictionary(uniqueKeysWithValues: zip(uids, AppModel.roleChannels(
+            listenerX: s.settings.listenerX, listenerY: s.settings.listenerY, speakers: uids.map {
                 let p = s.settings.speakers[$0]!
                 return AppModel.MixInput(x: p.x, y: p.y, width: p.width, hasBass: p.hasBass, volume: 1, trimDb: nil)
             })))
-        return s
     }
 
     /// The two files of design §7.2.
@@ -138,6 +145,44 @@ enum UISnapshots {
         s.totalDelayMs = 92
     }
 
+    /// Creative Stage unplugged while playing.
+    private static func lost(_ s: inout AppModel.SampleState) {
+        s.devices.removeAll { $0.uid == "stage" }
+        s.lostDuringPlay = ["stage"]; s.playing.remove("stage"); s.levels["stage"] = nil; s.roles["stage"] = nil
+    }
+
+    /// Nobody is behind the listener.
+    private static func noRear(_ s: inout AppModel.SampleState) {
+        s.settings.speakers["onyx"]?.x = 1.4; s.settings.speakers["onyx"]?.y = 1.0
+        s.settings.speakers["stage"]?.x = -1.6; s.settings.speakers["stage"]?.y = 0.9
+        s.noSurroundBehind = true
+        s.roles = roles(of: s)
+    }
+
+    /// Onyx moved 1 m since the line-up.
+    private static func moved(_ s: inout AppModel.SampleState) {
+        s.settings.speakers["onyx"]?.x = 0.5
+        s.roles = roles(of: s)
+    }
+
+    private static func notHeard(_ s: inout AppModel.SampleState) { s.notHeard = ["stage"] }
+
+    /// No speaker has been lined up: delays are the Mac's guess and no tone is known.
+    private static func unmeasured(_ s: inout AppModel.SampleState) {
+        for uid in s.settings.speakers.keys {
+            s.settings.speakers[uid]?.measuredLatencyMs = nil; s.settings.speakers[uid]?.calibratedAt = nil
+            s.settings.speakers[uid]?.calibratedDistance = nil; s.settings.speakers[uid]?.eqDb = SpeakerSettings.flatEq
+        }
+    }
+
+    /// The TV, with its long name, ticked and playing at the front.
+    private static func longName(_ s: inout AppModel.SampleState) {
+        s.settings.speakers["tv"] = SpeakerSettings(enabled: true, x: 0, y: 1.8, width: 0.3, placed: true,
+                                                    name: s.devices.first { $0.uid == "tv" }?.name)
+        s.playing.insert("tv"); s.levels["tv"] = 0.4
+        s.roles = roles(of: s)
+    }
+
     // MARK: the table
 
     /// One picture: its place in the list, what it shows, how it is drawn.
@@ -170,7 +215,16 @@ enum UISnapshots {
              titled: false, sample: { AppModel.SampleState() }, view: { _ in AnyView(MenuBarIcons(dark: appearance == "dark")) })
     }
 
-    /// Design §7.3, rows 01 to 12 so far.
+    /// The Room window, 1120 x 720 (1280 x 800 at Largest). `selected` is the speaker open in the inspector, `dragging` one shown mid-drag.
+    private static func room(_ n: Int, _ state: String, _ appearance: String, _ textSize: String = "std", selected: String? = nil,
+                             dragging: String? = nil, edits: [Edit] = []) -> Shot {
+        Shot(number: n, screen: "room", state: state, appearance: appearance, textSize: textSize,
+             size: textSize == "largest" ? CGSize(width: 1280, height: 800) : CGSize(width: 1120, height: 720),
+             sample: { var s = sample(); for e in edits { e(&s) }; return s },
+             view: { AnyView(RoomWindow(model: $0, selection: selected, dragging: dragging)) })
+    }
+
+    /// Design §7.3, rows 01 to 26 so far.
     static let table: [Shot] = [
         icons(1, "light"),
         icons(2, "dark"),
@@ -184,6 +238,20 @@ enum UISnapshots {
         popover(10, "file", "light", edits: [healthy, { $0.player = longNight }]),
         popover(11, "game", "dark", edits: [game]),
         popover(12, "on", "light", "largest"),
+        room(13, "healthy", "light", edits: [healthy]),
+        room(14, "healthy", "dark", edits: [healthy]),
+        room(15, "speaker", "light", selected: "onyx"),
+        room(16, "speaker", "dark", "largest", selected: "dell", edits: [healthy]),
+        room(17, "guess", "light", selected: "dell", edits: [healthy, unmeasured]),
+        room(18, "lost", "light", edits: [healthy, lost]),
+        room(19, "norear", "light", edits: [healthy, noRear]),
+        room(20, "moved", "dark", edits: [healthy, moved]),
+        room(21, "notheard", "light", selected: "stage", edits: [healthy, notHeard]),
+        room(22, "longname", "light", selected: "tv", edits: [healthy, longName]),
+        room(23, "empty", "light", edits: [healthy, nobodyTicked]),
+        room(24, "healthy", "light", "largest", edits: [healthy]),
+        room(25, "healthy", "contrast", edits: [healthy]),
+        room(26, "dragging", "light", dragging: "stage", edits: [healthy]),
     ]
 
     /// The shot a `--show-ui` argument names: its number ("04"), its `screen-state` ("popover-on", the first), or its file name.

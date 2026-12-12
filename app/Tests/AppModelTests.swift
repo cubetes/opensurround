@@ -489,16 +489,17 @@ struct PlanFixTests {
     }
 
     @Test func geometryMapsScreenToMetresWithYUp() {
-        let size = CGSize(width: 440, height: 440), room = (w: Float(4), d: Float(4))   // 100 px per metre
-        let m = RoomPlanView.metres(CGPoint(x: 150, y: 150), size, room: room)   // left of and above the centre
+        // 100 px per metre: the plan keeps a 56 pt margin on each side (design §3.3.3), so 512 = 4 m x 100 + 2 x 56.
+        let size = CGSize(width: 512, height: 512), room = (w: Float(4), d: Float(4))
+        let m = RoomPlanView.metres(CGPoint(x: 186, y: 186), size, room: room)   // left of and above the centre
         #expect(abs(m.x + 0.7) < 1e-4 && abs(m.y - 0.7) < 1e-4)
-        for p in [CGPoint(x: 10, y: 400), CGPoint(x: 300, y: 80), CGPoint(x: 220, y: 220)] {
+        for p in [CGPoint(x: 10, y: 400), CGPoint(x: 300, y: 80), CGPoint(x: 256, y: 256)] {
             let back = RoomPlanView.screen(RoomPlanView.metres(p, size, room: room).x, RoomPlanView.metres(p, size, room: room).y, size, room: room)
             #expect(abs(back.x - p.x) < 0.5 && abs(back.y - p.y) < 0.5)
         }
         let up = RoomPlanView.screen(0, 1, size, room: room)
-        #expect(up.y < 220 && abs(up.x - 220) < 0.5)   // +y is toward the top
-        #expect(RoomPlanView.screen(1, 0, size, room: room).x > 220)   // +x is to the right
+        #expect(up.y < 256 && abs(up.x - 256) < 0.5)   // +y is toward the top
+        #expect(RoomPlanView.screen(1, 0, size, room: room).x > 256)   // +x is to the right
     }
 
     @Test func wrongTypedNewFieldsDoNotWipeSettings() throws {
@@ -715,11 +716,11 @@ struct ToneMatchingTests {
     }
 
     @Test func toneSummaryReadsTheLargestCut() {
-        #expect(SpeakerListView.toneSummary(SpeakerSettings.flatEq) == "none")
-        #expect(SpeakerListView.toneSummary([0, 0, 0, 0, 0, 0, -5, -1, 0, 0]) == "largest cut 5 decibels at 2 kilohertz")
-        #expect(SpeakerListView.toneSummary([-1, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == "largest cut 1 decibel at 31.5 hertz")
-        #expect(SpeakerListView.toneSummary([0, 0, 0, 0, 0, 0, 0, 0, 0, -0.3]) == "none")
-        #expect(SpeakerListView.toneSummary([-3]) == "none")
+        #expect(ToneBars.toneSummary(SpeakerSettings.flatEq) == "none")
+        #expect(ToneBars.toneSummary([0, 0, 0, 0, 0, 0, -5, -1, 0, 0]) == "largest cut 5 decibels at 2 kilohertz")
+        #expect(ToneBars.toneSummary([-1, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == "largest cut 1 decibel at 31.5 hertz")
+        #expect(ToneBars.toneSummary([0, 0, 0, 0, 0, 0, 0, 0, 0, -0.3]) == "none")
+        #expect(ToneBars.toneSummary([-3]) == "none")
     }
 }
 

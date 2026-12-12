@@ -360,6 +360,11 @@ enum Problems {
         return ([first.prefix(1).uppercased() + first.dropFirst()] + names.dropFirst()).joined(separator: ", ")
     }
 
+    /// A marker's one role line: the strongest role, first letter capitalised ("Front left"); nil when it has none.
+    static func mainRole(_ channels: [Int], stereo: Bool) -> String? {
+        roleNames(channels, stereo: stereo).first.map { $0.prefix(1).uppercased() + $0.dropFirst() }
+    }
+
     // MARK: a speaker's state, in words
 
     enum SpeakerState: Equatable {

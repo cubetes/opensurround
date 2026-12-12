@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Calls `onChange` with true when the hosting window becomes visible and false when it is hidden or the view goes away.
 /// A `MenuBarExtra` window is only hidden when it closes, so `onAppear`/`onDisappear` alone would leave the meters polling.
-private struct WindowVisibility: NSViewRepresentable {
+struct WindowVisibility: NSViewRepresentable {
     var onChange: (Bool) -> Void
 
     func makeNSView(context: Context) -> Watcher { Watcher(onChange) }
@@ -43,6 +43,7 @@ private struct WindowVisibility: NSViewRepresentable {
 struct MenuPopover: View {
     @Bindable var model: AppModel
     @Environment(\.openWindow) private var openWindow
+    @Environment(RoomRouter.self) private var router: RoomRouter?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var sourcesOpen: Bool
     @State private var copied = false
@@ -86,7 +87,9 @@ struct MenuPopover: View {
 
     private var divider: some View { Divider().padding(.vertical, 12) }
 
-    private func openRoom() {
+    /// Opens the Room window, with a speaker selected or the line-up sheet asked for.
+    private func openRoom(_ request: RoomRouter.Request? = nil) {
+        router?.request = request
         NSApp.activate()
         openWindow(id: "room")
     }
@@ -117,8 +120,8 @@ struct MenuPopover: View {
             case .openCaptureSettings: model.openCaptureSettings()
             case .openMicSettings: model.openMicrophoneSettings()
             case .dismiss: model.dismiss(p)
-            // lean: line-up is in the Room window; its sheet arrives with that window, so these only open it
-            case .openRoom, .lineUp, .lineUpAgain: openRoom()
+            case .openRoom: openRoom()
+            case .lineUp, .lineUpAgain: openRoom(.lineUp)
             }
         }, onClose: p.severity == .info ? { model.dismiss(p) } : nil)
     }
@@ -181,13 +184,10 @@ struct MenuPopover: View {
 
     private var rows: [Row] {
         let s = model.settings
-        return s.speakers.filter(\.value.enabled).map { uid, speaker in
+        return s.speakers.filter(\.value.enabled).map { uid, _ in
             let device = model.devices.first { $0.uid == uid }
             let paused = model.pausedByScene.contains(uid)
-            let state = Problems.state(connected: device != nil, paused: paused, scene: s.scene, stuttering: model.stuttering[uid],
-                                       notHeard: model.notHeard.contains(uid),
-                                       moved: speaker.isStale(listenerX: s.listenerX, listenerY: s.listenerY),
-                                       measured: speaker.measuredLatencyMs != nil)
+            let state = model.speakerState(uid)
             return Row(uid: uid, name: model.speakerName(uid), transport: device?.transport ?? 0, connected: device != nil, state: state,
                        level: model.levels[uid] ?? 0, playing: model.playing.contains(uid),
                        showsMeter: s.running && device != nil && !paused)
@@ -205,7 +205,7 @@ struct MenuPopover: View {
                 Text("No speakers chosen yet.").textStyle(.callout).foregroundStyle(Style.helper).frame(minHeight: 28, alignment: .leading)
             }
             ForEach(rows) { r in
-                Button(action: openRoom) {   // lean: opens the Room window only; selecting this speaker there comes with that window
+                Button { openRoom(.speaker(r.uid)) } label: {
                     HStack(spacing: 8) {
                         DeviceGlyph(transport: r.transport, connected: r.connected).frame(width: 24)
                         Text(r.name).lineLimit(1).truncationMode(.tail).help(r.name)
@@ -385,7 +385,7 @@ struct MenuPopover: View {
                 .keyboardShortcut("o")
                 .accessibilityLabel("Play a file")
                 .accessibilityHint("Opens a film or music file in Surround’s player.")
-            Button(action: openRoom) { Text("Open Room…").hitTarget() }
+            Button { openRoom() } label: { Text("Open Room…").hitTarget() }
                 .keyboardShortcut("r")
                 .accessibilityLabel("Open Room window")
             Spacer()

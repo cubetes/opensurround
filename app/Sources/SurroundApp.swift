@@ -417,11 +417,12 @@ enum Launcher {
 
 struct SurroundApp: App {
     @State private var model = AppModel()
+    @State private var router = RoomRouter()   // how the popover asks the Room window for a speaker or the line-up sheet
 
     var body: some SwiftUI.Scene {
         // lean: window style, because a Slider does not render reliably in a plain menu.
         MenuBarExtra {
-            MenuPopover(model: model)
+            MenuPopover(model: model).environment(router)
         } label: {
             Image(systemName: model.menuBarSymbol).accessibilityLabel(model.menuBarLabel)
         }
@@ -435,9 +436,10 @@ struct SurroundApp: App {
             .defaultLaunchBehavior(.suppressed)
     }
 
-    // Unique window, never opened at launch; "Open room…" is the only way in.
+    // Unique window. Only the very first launch (set-up not done) opens it; "Open Room…" is the way in after that.
     @SceneBuilder private var roomWindow: some SwiftUI.Scene {
-        Window("Room", id: "room") { SpeakerListView(model: model) }
-            .defaultLaunchBehavior(.suppressed)
+        Window("Room", id: "room") { RoomWindow(model: model).environment(router) }
+            .defaultSize(width: 1120, height: 720)
+            .defaultLaunchBehavior(model.settings.onboarded ? SceneLaunchBehavior.suppressed : .presented)
     }
 }
