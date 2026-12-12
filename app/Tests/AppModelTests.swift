@@ -620,6 +620,29 @@ struct ToneMatchingTests {
         #expect(AppModel.retrimmed(s, among: ["a"]).speakers["a"]?.trimDb == 0)
     }
 
+    @Test func loudnessIsBalancedOnlyOnUserActions() {
+        #expect(AppModel.balanceSet(running: ["a", "b", "c"], notHeard: ["c"]) == ["a", "b"])
+        #expect(AppModel.balanceSet(running: ["a"], notHeard: ["x"]) == ["a"])
+        var s = Settings()
+        s.speakers["a"] = SpeakerSettings(enabled: true, trimDb: -2, measuredLevelDb: -20, midLevelDb: -20, toneLossDb: 0)
+        s.speakers["b"] = SpeakerSettings(enabled: true, trimDb: 0, measuredLevelDb: -22, midLevelDb: -22, toneLossDb: 0)
+        // c is connected but was not heard this run; its stale level is far lower and its trim must stay as it was.
+        s.speakers["c"] = SpeakerSettings(enabled: true, trimDb: -4, measuredLevelDb: -50, midLevelDb: -50, toneLossDb: 0)
+        let run = AppModel.applying([CalibrationResult(uid: "a", latencyMs: 5, levelDb: -20),
+                                     CalibrationResult(uid: "b", latencyMs: 5, levelDb: -22),
+                                     CalibrationResult(uid: "c", latencyMs: nil, levelDb: nil)], to: s)
+        #expect(run.speakers["a"]?.trimDb == -2 && run.speakers["b"]?.trimDb == 0 && run.speakers["c"]?.trimDb == -4)
+        // After the run c is in notHeard: ticking another speaker leaves it out of the balance, so a and b keep theirs.
+        let afterTick = AppModel.retrimmed(run, among: AppModel.balanceSet(running: ["a", "b", "c"], notHeard: ["c"]))
+        #expect(afterTick == run)
+        // A speaker vanishing from the device list triggers no re-trim at all: nothing here calls retrimmed.
+        // Unticking b re-trims the rest (a alone needs no cut).
+        var unticked = run
+        unticked.speakers["b"]?.enabled = false
+        let rest = AppModel.retrimmed(unticked, among: AppModel.balanceSet(running: ["a", "c"], notHeard: ["c"]))
+        #expect(rest.speakers["a"]?.trimDb == 0 && rest.speakers["c"]?.trimDb == -4)
+    }
+
     @Test func aHeardSpeakerWithoutBandDataUsesItsFreshLevel() {
         var s = Settings()
         s.speakers["a"] = SpeakerSettings(enabled: true, eqDb: [0, 0, 0, 0, 0, 0, -4, -4, 0, 0], measuredLevelDb: -10,

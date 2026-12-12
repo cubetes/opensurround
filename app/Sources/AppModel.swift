@@ -14,16 +14,23 @@ final class AppModel {
                 if !settings.running { calibrationTask?.cancel() }
                 return
             }
+            let balanced = Self.balanceSet(running: Set(outputs.keys), notHeard: notHeard)
             if settings.matchTone != oldValue.matchTone {   // the trims follow the switch; the write comes back here and syncs
                 holdEq(delayMs: Self.eqDelayMs(wasOn: oldValue.matchTone, isOn: settings.matchTone, mixTotalMs: mixTotalMs))
-                let trimmed = Self.retrimmed(settings, among: Set(outputs.keys))
+                let trimmed = Self.retrimmed(settings, among: balanced)
                 if trimmed != settings { settings = trimmed; return }
             }
             // Slider drags (volume, nudge) only retune running speakers; ticks and running rebuild.
             if settings.running == oldValue.running, enabledUIDs(settings) == enabledUIDs(oldValue) {
                 syncMixing()
                 if settings.captureApps != oldValue.captureApps { processesSettling() }   // only the tap restarts
-            } else { apply() }
+            } else {
+                apply()
+                if enabledUIDs(settings) != enabledUIDs(oldValue) {   // the user ticked or unticked a speaker: loudness is re-balanced
+                    let trimmed = Self.retrimmed(settings, among: Self.balanceSet(running: Set(outputs.keys), notHeard: notHeard))
+                    if trimmed != settings { settings = trimmed }
+                }
+            }
         }
     }
     var devices: [AudioDevice] = []
@@ -81,7 +88,7 @@ final class AppModel {
     @ObservationIgnored private var waitingMessage: String?       // `message` while the chosen apps are not playing
     @ObservationIgnored private var processDebounce: Task<Void, Never>?
     @ObservationIgnored private var calibrationTask: Task<Void, Never>?
-    @ObservationIgnored private var eqHeld = false             // tone correction stays on for a moment after matching is switched off
+    @ObservationIgnored private var eqHeldSlots: Set<UInt32> = []   // slots whose cuts stay on for a moment after matching is switched off
     @ObservationIgnored private var eqHold: Task<Void, Never>?
     @ObservationIgnored private var toneAtCalibrationStart = true
     @ObservationIgnored private var appliedUpmix: Int?   // last mode sent to this engine; nil = none yet
@@ -188,7 +195,7 @@ final class AppModel {
         resumeCapture(engine: engine)
         calibrating = false
         if settings.matchTone != toneAtCalibrationStart {   // the switch was flipped during the run (its didSet did nothing)
-            let trimmed = Self.retrimmed(settings, among: Set(outputs.keys))
+            let trimmed = Self.retrimmed(settings, among: Self.balanceSet(running: Set(outputs.keys), notHeard: notHeard))
             if trimmed != settings { settings = trimmed }
         }
         devicesChanged()   // a missing or mismatched tap restarts everything here
@@ -245,6 +252,10 @@ final class AppModel {
         return s
     }
 
+    /// The speakers whose loudness is balanced when the user ticks or unticks one or flips tone matching: the running
+    /// ones, less those the last calibration could not hear (their stored level is stale). Never on device changes.
+    nonisolated static func balanceSet(running: Set<String>, notHeard: Set<String>) -> Set<String> { running.subtracting(notHeard) }
+
     /// Switching tone matching off takes the cuts away at once, but the new trims reach the sound only after the slot's
     /// delay: hold the cuts that long so a speaker does not swell. Everything else applies at once.
     nonisolated static func eqDelayMs(wasOn: Bool, isOn: Bool, mixTotalMs: Double) -> Double {
@@ -255,12 +266,12 @@ final class AppModel {
     private func holdEq(delayMs: Double) {
         eqHold?.cancel()
         eqHold = nil
-        eqHeld = delayMs > 0
-        guard eqHeld else { return }
+        eqHeldSlots = delayMs > 0 ? Set(outputs.values.map(\.slot)) : []   // a slot added later gets its tone at once
+        guard !eqHeldSlots.isEmpty else { return }
         eqHold = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(Int(delayMs.rounded(.up))))
             guard !Task.isCancelled, let self else { return }
-            eqHeld = false
+            eqHeldSlots = []
             syncMixing()
         }
     }
@@ -737,6 +748,7 @@ final class AppModel {
     /// Order matters: capture, then outputs, then the engine they use.
     private func stopAll() {
         holdEq(delayMs: 0)
+        mixTotalMs = 0   // a restart must not hold the tone for a delay measured on the old mix
         silenceWatch?.cancel()
         silenceWatch = nil
         underrunWatch?.cancel()
@@ -798,8 +810,6 @@ final class AppModel {
             do { outputs[uid] = try startOutput(engine: engine, device: device) }
             catch { failure = "\(device.name): \(error.localizedDescription)"; message = failure }
         }
-        let trimmed = Self.retrimmed(settings, among: Set(outputs.keys))   // a speaker added or removed changes the balance
-        if trimmed != settings { settings = trimmed }
         syncMixing()
         return failure
     }
@@ -816,7 +826,7 @@ final class AppModel {
             let (s, output) = running[i]
             return (slot: output.slot, latencyMs: Double(s.measuredLatencyMs ?? Float(output.device.reportedLatencyMs)),
                     nudgeMs: Double(s.nudgeMs), matrix: mix.matrices[i])
-        }, eqDb: running.map { settings.matchTone || eqHeld ? $0.s.eqDb : SpeakerSettings.flatEq })
+        }, eqDb: running.map { settings.matchTone || eqHeldSlots.contains($0.output.slot) ? $0.s.eqDb : SpeakerSettings.flatEq })
         if appliedUpmix != settings.upmixMode {
             engine_set_upmix_mode(engine, UInt32(settings.upmixMode))
             appliedUpmix = settings.upmixMode
