@@ -42,6 +42,7 @@ final class AppModel {
     @ObservationIgnored private var outputs: [String: SpeakerOutput] = [:]   // key: device UID
     @ObservationIgnored private var silenceWatch: Task<Void, Never>?
     @ObservationIgnored private var underrunWatch: Task<Void, Never>?
+    @ObservationIgnored private var deviceDebounce: Task<Void, Never>?
     @ObservationIgnored private var pendingSave: Task<Void, Never>?
     @ObservationIgnored private var failedStart: StartAttempt?   // inputs of the last failed start; nil = none
     @ObservationIgnored private var calibrationTask: Task<Void, Never>?
@@ -52,7 +53,7 @@ final class AppModel {
         inputs = audio.inputs()
         placeNewSpeakers()   // a settings file from before the plan has speakers ticked and never placed
         audio.onChange = { [weak self] in
-            MainActor.assumeIsolated { self?.devicesChanged() }   // onChange fires on the main queue
+            MainActor.assumeIsolated { self?.devicesSettling() }   // onChange fires on the main queue
         }
         _ = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
                                                    queue: nil) { [weak self] _ in   // nil: runs before terminate returns
@@ -134,7 +135,7 @@ final class AppModel {
                 watchSilence()
             } else { t.stop() }
         }
-        engine_set_master(engine, 1)
+        engine_set_master(engine, Self.clampedVolume(settings.master))
         calibrating = false
         devicesChanged()   // a missing or mismatched tap restarts everything here
     }
@@ -165,6 +166,16 @@ final class AppModel {
         pendingSave?.cancel()
         pendingSave = nil
         settings.save()
+    }
+
+    /// A Bluetooth speaker fires several notifications in a moment: handle them once, 0.3 s after the last.
+    private func devicesSettling() {
+        deviceDebounce?.cancel()
+        deviceDebounce = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            self?.devicesChanged()
+        }
     }
 
     private func devicesChanged() {
@@ -277,18 +288,33 @@ final class AppModel {
                    uniquingKeysWith: { first, _ in first })
     }
 
+    /// What an output's device looks like to hot-plug: a new id or rate means a new output.
+    struct OutputSpec: Equatable {
+        let id: AudioDeviceID
+        let rate: Double
+        init(_ d: AudioDevice) { id = d.id; rate = d.sampleRate }
+    }
+
+    /// Hot-plug decision: stop what is gone or changed, start what is new or changed, keep the rest playing.
+    nonisolated static func hotPlug<V: Equatable>(running: [String: V], wanted: [String: V])
+        -> (stop: [String], start: [String], keep: [String]) {
+        let same = Set(running.keys.filter { wanted[$0] == running[$0] })
+        return (running.keys.filter { !same.contains($0) }.sorted(), wanted.keys.filter { !same.contains($0) }.sorted(), same.sorted())
+    }
+
     /// One output per wanted speaker; a vanished device, or one with a new id or rate, loses its output.
     /// Returns the last start error, if any.
     @discardableResult private func syncOutputs() -> String? {
         guard let engine else { return nil }
         let wanted = wantedDevices
-        for (uid, output) in outputs
-        where wanted[uid]?.id != output.device.id || wanted[uid]?.sampleRate != output.device.sampleRate {
-            output.stop()
+        let plan = Self.hotPlug(running: outputs.mapValues { OutputSpec($0.device) }, wanted: wanted.mapValues(OutputSpec.init))
+        for uid in plan.stop {
+            outputs[uid]?.stop()
             outputs[uid] = nil
         }
         var failure: String?
-        for (uid, device) in wanted where outputs[uid] == nil {
+        for uid in plan.start {
+            guard let device = wanted[uid] else { continue }
             do { outputs[uid] = try startOutput(engine: engine, device: device) }
             catch { failure = "\(device.name): \(error.localizedDescription)"; message = failure }
         }
@@ -313,6 +339,7 @@ final class AppModel {
             engine_set_upmix_mode(engine, UInt32(settings.upmixMode))
             appliedUpmix = settings.upmixMode
         }
+        engine_set_master(engine, Self.clampedVolume(settings.master))
         // Surround (or 3D strength) is off when nothing is behind the listener.
         engine_set_surround_level(engine, mix.behind ? Self.clampedVolume(settings.surroundLevel) : 0)
         noSurroundBehind = !mix.behind

@@ -262,26 +262,48 @@ struct SurroundApp: App {
 
     var body: some Scene {
         MenuBarExtra("Surround", systemImage: "hifispeaker.2") {
-            Toggle("Play on all speakers", isOn: $model.settings.running)
-                .accessibilityLabel("Play on all speakers")
-            if let total = model.totalDelayMs { Text("Total delay: \(Int(total.rounded())) ms") }
-            if let message = model.message {
-                Text(message)
-                if model.showsCaptureHint {
-                    Button("Open System Settings") { model.openCaptureSettings() }
-                        .accessibilityLabel("Open audio capture settings")
+            // lean: window style, because a Slider does not render reliably in a plain menu.
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("Play on all speakers", isOn: $model.settings.running)
+                    .accessibilityLabel("Play on all speakers")
+                HStack {
+                    Text("Volume")
+                    Slider(value: $model.settings.master, in: 0...1)
+                        .accessibilityLabel("Master volume")
+                        .accessibilityValue("\(Int((model.settings.master * 100).rounded())) percent")
+                }
+                if let total = model.totalDelayMs {
+                    let text = "\(Int(total.rounded())) ms"
+                    HStack {
+                        Text("Total delay: \(text)")
+                        Spacer()
+                        Button("Copy") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                        }
+                        .accessibilityLabel("Copy total delay")
+                    }
+                }
+                if let message = model.message {
+                    Text(message).fixedSize(horizontal: false, vertical: true)
+                    if model.showsCaptureHint {
+                        Button("Open System Settings") { model.openCaptureSettings() }
+                            .accessibilityLabel("Open audio capture settings")
+                    }
                 }
                 Divider()
+                Button("Open room…") {
+                    NSApp.activate()
+                    openWindow(id: "room")
+                }
+                .accessibilityLabel("Open room window")
+                Button("Quit") { NSApp.terminate(nil) }
+                    .accessibilityLabel("Quit Surround")
             }
-            Button("Open room…") {
-                NSApp.activate()
-                openWindow(id: "room")
-            }
-            .accessibilityLabel("Open room window")
-            Divider()
-            Button("Quit") { NSApp.terminate(nil) }
-                .accessibilityLabel("Quit Surround")
+            .padding(12)
+            .frame(width: 280)
         }
+        .menuBarExtraStyle(.window)
         roomWindow
     }
 

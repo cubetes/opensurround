@@ -52,6 +52,10 @@ struct SpeakerListView: View {
             }
             Text("For best results put your iPhone where you sit and pick its microphone.")
                 .font(.caption).foregroundStyle(.secondary)
+            if !model.notHeard.isEmpty {
+                Text("Some speakers were not heard. Calibrate all speakers in one run for the best alignment.")
+                    .font(.caption).foregroundStyle(.orange)
+            }
             if let status = model.calibrationStatus {
                 Text(status)
                 if model.showsMicHint {

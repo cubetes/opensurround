@@ -388,3 +388,54 @@ struct PlanFixTests {
         #expect(SelfTest.bedScale([]) == 1)
     }
 }
+
+struct HotPlugTests {
+    private func plan(_ r: [String: Double], _ w: [String: Double]) -> (stop: [String], start: [String], keep: [String]) {
+        AppModel.hotPlug(running: r, wanted: w)
+    }
+
+    @Test func nothingChangedKeepsAll() {
+        let p = plan(["a": 48000, "b": 44100], ["a": 48000, "b": 44100])
+        #expect(p.stop.isEmpty && p.start.isEmpty && p.keep == ["a", "b"])
+    }
+
+    @Test func goneDeviceStopsAndOthersKeepPlaying() {
+        let p = plan(["a": 48000, "b": 48000], ["a": 48000])
+        #expect(p.stop == ["b"] && p.start.isEmpty && p.keep == ["a"])
+    }
+
+    @Test func newDeviceStartsAndOthersKeepPlaying() {
+        let p = plan(["a": 48000], ["a": 48000, "b": 44100])
+        #expect(p.stop.isEmpty && p.start == ["b"] && p.keep == ["a"])
+    }
+
+    @Test func rateChangeRestartsOnlyThatOne() {
+        let p = plan(["a": 48000, "b": 48000], ["a": 48000, "b": 44100])
+        #expect(p.stop == ["b"] && p.start == ["b"] && p.keep == ["a"])
+    }
+
+    @Test func emptySetsAreEmpty() {
+        let p = plan([:], [:])
+        #expect(p.stop.isEmpty && p.start.isEmpty && p.keep.isEmpty)
+    }
+}
+
+struct PersistenceTests {
+    @Test func runningAndMasterComeBackFromIsolatedDefaults() throws {
+        let name = "surround-test-\(UUID().uuidString)"
+        let d = try #require(UserDefaults(suiteName: name))
+        defer { d.removePersistentDomain(forName: name) }
+        var s = Settings()
+        s.running = true
+        s.master = 0.25
+        s.save(to: d)
+        let back = Settings.load(from: d)
+        #expect(back.running && back.master == 0.25)
+    }
+
+    @Test func masterIsBoundedAtLoad() throws {
+        #expect(try JSONDecoder().decode(Settings.self, from: Data(#"{"master":7}"#.utf8)).master == 1)
+        #expect(try JSONDecoder().decode(Settings.self, from: Data(#"{"master":-1e30}"#.utf8)).master == 0)
+        #expect(try JSONDecoder().decode(Settings.self, from: Data("{}".utf8)).master == 1)
+    }
+}

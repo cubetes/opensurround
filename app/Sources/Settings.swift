@@ -61,7 +61,7 @@ struct Settings: Codable, Equatable {
         listenerY = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .listenerY), -10...10, default: 0) ?? 0
         roomWidth = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .roomWidth), 1...20, default: 4) ?? 4
         roomDepth = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .roomDepth), 1...20, default: 4) ?? 4
-        master = try c.decodeIfPresent(Float.self, forKey: .master) ?? 1
+        master = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .master), 0...1, default: 1) ?? 1
         surroundLevel = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .surroundLevel), 0...1, default: 0.7) ?? 0.7
         let mode = (try? c.decodeIfPresent(Int.self, forKey: .upmixMode)) ?? 2   // a wrong type must not wipe the file
         upmixMode = (0...2).contains(mode) ? mode : 2
