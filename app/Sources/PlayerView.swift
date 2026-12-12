@@ -30,7 +30,8 @@ struct ChannelBadge: View {
     var body: some View {
         Text(PlayerView.badgeWords(channels: channels)).textStyle(.captionSemibold)
             .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(Capsule().strokeBorder(contrast == .increased ? Color.primary : Style.outline, lineWidth: contrast == .increased ? 2 : 1))
+            .background(Capsule().inset(by: 0.5).stroke(contrast == .increased ? Color.primary : Style.outline, lineWidth: contrast == .increased ? 2 : 1))
+            .padding(1)   // the stroke stays off the view's edge, so it is not cut flat there
             .fixedSize()
             .help(PlayerView.badgeHelp(channels: channels))
             .accessibilityElement(children: .ignore)
