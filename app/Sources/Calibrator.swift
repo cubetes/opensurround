@@ -4,12 +4,13 @@ import Foundation
 struct CalibrationResult: Sendable { let uid: String; let latencyMs: Float?; let levelDb: Float? }   // nil = not heard
 
 enum CalibrationError: LocalizedError {
-    case silentMicrophone, droppedAudio, lateFeed
+    case silentMicrophone, droppedAudio, noUsableAudio, lateFeed
 
     var errorDescription: String? {
         switch self {
         case .silentMicrophone: "The microphone recorded only silence. Allow microphone access in System Settings, or pick another microphone."
         case .droppedAudio: "The microphone dropped audio — try again."
+        case .noUsableAudio: "The microphone gave no usable audio — try another microphone."
         case .lateFeed: "The test sound could not be prepared in time — try again."
         }
     }
@@ -27,28 +28,43 @@ struct Calibrator {
                     speakers: [(uid: String, slot: UInt32)], progress: @Sendable (String) -> Void) async throws -> [CalibrationResult] {
         let input = try MicInput(device: mic)
         for s in speakers { engine_set_delay_ms(engine, s.slot, Float(addedMs)) }
-        let clips = speakers.indices.map { (slot: speakers[$0].slot, offsetNs: sweepStampNs(t0: 0, k: $0)) }
+        let plan = schedule(speakers: speakers.count)
+        let clips = zip(speakers, plan.stamps).map { (slot: $0.slot, offsetNs: $1) }
         progress("Playing test sounds…")
-        let lastLeaves = departureNs(stampNs: clips.last?.offsetNs ?? 0, addedMs: addedMs)   // after t0
-        let rec = try await playAndRecord(captureRate: captureRate, mic: input, clips: clips,
-                                          recordUntilNs: lastLeaves + 2 * second) {
+        let rec = try await playAndRecord(captureRate: captureRate, mic: input, clips: clips, recordUntilNs: plan.recordUntilNs) {
             engine_push_solo(engine, $3, $0, $1, $2)
         }
         try checkPresent(speakers.map(\.uid))
         let micSweep = sweep(rate: input.sampleRate)
-        var results: [CalibrationResult] = []
-        for (k, s) in speakers.enumerated() {
+        var found: [(latencyMs: Float, levelDb: Float)?] = []
+        for k in speakers.indices {
             try Task.checkCancellation()
             progress("Measuring speaker \(k + 1) of \(speakers.count)…")
-            let m = measureLatency(samples: rec.samples, startHostNs: rec.startHostNs, micRate: input.sampleRate,
-                                   micLatencyMs: mic.inputLatencyMs, sweep: micSweep,
-                                   departureNs: departureNs(stampNs: rec.t0 + clips[k].offsetNs, addedMs: addedMs))
-            results.append(CalibrationResult(uid: s.uid, latencyMs: m?.latencyMs, levelDb: m?.levelDb))
+            found.append(measureLatency(samples: rec.samples, startHostNs: rec.startHostNs, micRate: input.sampleRate,
+                                        micLatencyMs: mic.inputLatencyMs, sweep: micSweep,
+                                        departureNs: departureNs(stampNs: rec.t0 + clips[k].offsetNs, addedMs: addedMs)))
         }
-        return results
+        let latencies = lifted(found.map { $0?.latencyMs })
+        return speakers.indices.map { CalibrationResult(uid: speakers[$0].uid, latencyMs: latencies[$0], levelDb: found[$0]?.levelDb) }
     }
 
     // MARK: timing arithmetic (pure)
+
+    /// Calibration schedule after t0: sweep stamps, and how long to record so the last window fits with room to spare.
+    static func schedule(speakers n: Int) -> (stamps: [UInt64], recordUntilNs: UInt64) {
+        let stamps = (0..<n).map { sweepStampNs(t0: 0, k: $0) }
+        return (stamps, recordUntilNs(lastWindow: window(departureNs: departureNs(stampNs: stamps.last ?? 0, addedMs: addedMs))))
+    }
+
+    /// Where to look for a sweep that leaves at `departureNs`: 0.1 s before to 1.9 s after (latencies up to 1.4 s,
+    /// never the next sweep).
+    static func window(departureNs: UInt64) -> (fromNs: UInt64, lengthNs: UInt64) {
+        (departureNs - second / 10, 2 * second)
+    }
+
+    /// Records 0.5 s past the last window's end: the last callback lags acquisition by its buffer plus the input
+    /// latency, which is large for Bluetooth microphones.
+    static func recordUntilNs(lastWindow w: (fromNs: UInt64, lengthNs: UInt64)) -> UInt64 { w.fromNs + w.lengthNs + second / 2 }
 
     /// Capture stamp of sweep `k`: one second after `t0`, then every `spacingNs`.
     static func sweepStampNs(t0: UInt64, k: Int, spacingNs: UInt64 = 2 * second) -> UInt64 {
@@ -69,12 +85,19 @@ struct Calibrator {
         (Double(Int64(bitPattern: recordingStartNs &- referenceNs)) + delaySamples / micRate * 1e9) / 1e6 - micLatencyMs
     }
 
-    /// Arrival minus departure in ms, mic latency removed; nil (not heard) unless it is within 0...2000.
+    /// Arrival minus departure in ms with the mic latency removed; nil (not heard) unless the raw value (mic latency
+    /// still in) is within 0...2000. May be negative when the mic's reported latency is overstated: `lifted` fixes that.
     static func latencyMs(recordingStartNs: UInt64, delaySamples: Double, micRate: Double, micLatencyMs: Double,
                           departureNs: UInt64) -> Float? {
-        let ms = offsetMs(recordingStartNs: recordingStartNs, delaySamples: delaySamples, micRate: micRate,
-                          micLatencyMs: micLatencyMs, referenceNs: departureNs)
-        return ms.isFinite && (0...2000).contains(ms) ? Float(ms) : nil
+        let raw = offsetMs(recordingStartNs: recordingStartNs, delaySamples: delaySamples, micRate: micRate,
+                           micLatencyMs: 0, referenceNs: departureNs)
+        return raw.isFinite && (0...2000).contains(raw) ? Float(raw - micLatencyMs) : nil
+    }
+
+    /// One run's latencies, shifted up together so the smallest is at least 0; their differences are kept.
+    static func lifted(_ latencies: [Float?]) -> [Float?] {
+        let lift = max(0, -(latencies.compactMap { $0 }.min() ?? 0))
+        return latencies.map { $0.map { $0 + lift } }
     }
 
     /// Sample indices covering `lengthNs` from `fromNs`; nil unless the whole window is inside the recording.
@@ -85,11 +108,11 @@ struct Calibrator {
         return lo + n <= count ? lo..<(lo + n) : nil
     }
 
-    /// One speaker's latency (ms) and level: from 0.1 s before its sweep leaves to 1.9 s after (latencies up to
-    /// 1.4 s, never the next sweep). nil = not heard.
+    /// One speaker's latency (ms, may be negative before `lifted`) and level, searched in `window`. nil = not heard.
     static func measureLatency(samples: [Float], startHostNs: UInt64, micRate: Double, micLatencyMs: Double, sweep: [Float],
                                departureNs: UInt64) -> (latencyMs: Float, levelDb: Float)? {
-        guard let range = sliceRange(fromNs: departureNs - second / 10, lengthNs: 2 * second, recordingStartNs: startHostNs,
+        let w = window(departureNs: departureNs)
+        guard let range = sliceRange(fromNs: w.fromNs, lengthNs: w.lengthNs, recordingStartNs: startHostNs,
                                      rate: micRate, count: samples.count),
               let m = measure(samples, range: range, sweep: sweep),
               let ms = latencyMs(recordingStartNs: startHostNs, delaySamples: m.delay, micRate: micRate,

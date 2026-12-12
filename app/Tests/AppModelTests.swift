@@ -108,6 +108,33 @@ struct CalibrationTimingTests {
         #expect(Calibrator.sweepStampNs(t0: 0, k: 3, spacingNs: 1_000_000_000) == 4_000_000_000)
     }
 
+    @Test func recordingOutlastsTheLastWindowByHalfASecond() {
+        let half: UInt64 = 500_000_000
+        // Calibration, 3 speakers: stamps 1, 3, 5 s; the last window ends 1.9 s after the last sweep leaves.
+        let c = Calibrator.schedule(speakers: 3)
+        #expect(c.stamps == [1_000_000_000, 3_000_000_000, 5_000_000_000])
+        let lastLeaves = Calibrator.departureNs(stampNs: 5_000_000_000, addedMs: Calibrator.addedMs)
+        let w = Calibrator.window(departureNs: lastLeaves)
+        #expect(w.fromNs + w.lengthNs == lastLeaves + 1_900_000_000)
+        #expect(c.recordUntilNs >= w.fromNs + w.lengthNs + half)
+        // Self-test, 2 speakers × 8 clicks, one a second, arriving 400 ms after their stamps.
+        let t = SelfTest.schedule(speakers: 2, arrivalNs: 400_000_000)
+        #expect(t.stamps.count == 16 && t.stamps.last == 16_000_000_000)
+        let sw = SelfTest.window(expectedNs: 16_400_000_000)
+        #expect(sw.fromNs + sw.lengthNs == 17_100_000_000)
+        #expect(t.recordUntilNs >= sw.fromNs + sw.lengthNs + half)
+    }
+
+    @Test func overstatedMicLatencyLiftsTheWholeRun() {
+        // Raw [38, 180] ms with a reported 51 ms mic: corrected [−13, 129], lifted together to [0, 142].
+        #expect(Calibrator.lifted([38 - 51, 180 - 51]) == [0, 142])
+        // Raw [100, 250]: corrected [49, 199], nothing negative, no shift.
+        #expect(Calibrator.lifted([100 - 51, 250 - 51]) == [49, 199])
+        // Not heard stays not heard and does not set the shift.
+        #expect(Calibrator.lifted([-5, nil, 10]) == [0, nil, 15])
+        #expect(Calibrator.lifted([]).isEmpty)
+    }
+
     @Test func departureIsStampPlusBasePlusAdded() {
         let base = UInt64((engine_base_ms() * 1e6).rounded())
         #expect(Calibrator.departureNs(stampNs: 6_000_000_000, addedMs: 300) == 6_000_000_000 + base + 300_000_000)
@@ -137,9 +164,11 @@ struct CalibrationTimingTests {
                                      micLatencyMs: 0, departureNs: 10_500_000_000) == nil)
         #expect(Calibrator.latencyMs(recordingStartNs: 0, delaySamples: .nan, micRate: 48_000, micLatencyMs: 0, departureNs: 0) == nil)
         #expect(Calibrator.latencyMs(recordingStartNs: 0, delaySamples: 10, micRate: 0, micLatencyMs: 0, departureNs: 0) == nil)
-        // The check applies to the corrected value: 1 ms raw minus 3 ms of mic latency is negative.
-        #expect(Calibrator.latencyMs(recordingStartNs: 10_000_000_000, delaySamples: 24_048, micRate: 48_000,
-                                     micLatencyMs: 3, departureNs: 10_500_000_000) == nil)
+        // The check applies to the raw value: 1 ms raw minus 3 ms of (overstated) mic latency is still heard, at −2 ms,
+        // for `lifted` to shift with the rest of its run.
+        let overstated = Calibrator.latencyMs(recordingStartNs: 10_000_000_000, delaySamples: 24_048, micRate: 48_000,
+                                              micLatencyMs: 3, departureNs: 10_500_000_000)
+        #expect(overstated.map { abs($0 + 2) < 0.001 } == true)
         // The self-test offset itself may be negative.
         #expect(abs(Calibrator.offsetMs(recordingStartNs: 10_000_000_000, delaySamples: 4_800, micRate: 48_000,
                                         micLatencyMs: 0, referenceNs: 10_500_000_000) + 400) < 0.001)

@@ -121,7 +121,8 @@ final class MicInput: @unchecked Sendable {
         if let failure { throw failure }
         let state = ctx.state.pointee
         let alive = audioProperty(device.id, kAudioDevicePropertyDeviceIsAlive, as: UInt32.self) ?? 0
-        guard state.count > 0, alive != 0 else { throw AudioError.deviceGone(device.name) }
+        guard alive != 0 else { throw AudioError.deviceGone(device.name) }
+        guard state.count > 0 else { throw CalibrationError.noUsableAudio }   // e.g. sample time never valid
         guard state.gaps == 0 else { throw CalibrationError.droppedAudio }
         return (Array(UnsafeBufferPointer(start: ctx.buffer, count: state.count)), state.startHostNs)
     }

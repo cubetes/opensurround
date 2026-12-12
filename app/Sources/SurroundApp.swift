@@ -55,9 +55,13 @@ enum Launcher {
         func values(_ flag: String) -> [String] { args.indices.dropLast().filter { args[$0] == flag }.map { args[$0 + 1] } }
         let uids = values("--speaker")
         let repeats = values("--repeat").last.map { Int($0) ?? 0 } ?? 1
-        let timeout = values("--permission-timeout").last.map { Double($0) ?? 0 } ?? 60
-        guard !uids.isEmpty, repeats > 0, timeout > 0, timeout.isFinite else {
+        guard !uids.isEmpty, repeats > 0 else {
             return fail("usage: Surround --calibrate|--selftest [--mic <uid>] --speaker <uid>... [--repeat N]")
+        }
+        var timeout = 60.0
+        if let text = values("--permission-timeout").last {
+            guard let t = Double(text), t.isFinite else { return fail("--permission-timeout takes a number of seconds.") }
+            timeout = min(max(t, 1), 600)
         }
         let grant = "to allow the microphone, run this again and click Allow in the macOS dialog, or turn it on in "
             + "System Settings > Privacy & Security > Microphone for the app this was started from (e.g. Terminal)."

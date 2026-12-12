@@ -30,16 +30,14 @@ enum SelfTest {
             (slot: $1.slot, latencyMs: $1.latencyMs, nudgeMs: 0, matrix: matrix($0))
         })
         let before = speakers.map { engine_underruns(engine, $0.slot) }
-        let second = Calibrator.second
-        let clips = (0..<speakers.count * clicks).map {
-            (slot: speakers[$0 / clicks].slot, offsetNs: Calibrator.sweepStampNs(t0: 0, k: $0, spacingNs: second))
-        }
         // Aligned, every speaker's sound arrives at stamp + total delay.
         let arrival = UInt64((mix.totalMs * 1e6).rounded())
+        let plan = schedule(speakers: speakers.count, arrivalNs: arrival)
+        let clips = plan.stamps.enumerated().map { (slot: speakers[$0 / clicks].slot, offsetNs: $1) }
         var current: UInt32?
         progress("Playing \(clips.count) test sounds…")
         let rec = try await Calibrator.playAndRecord(captureRate: captureRate, mic: input, clips: clips,
-                                                     recordUntilNs: (clips.last?.offsetNs ?? 0) + arrival + second) { p, n, ns, slot in
+                                                     recordUntilNs: plan.recordUntilNs) { p, n, ns, slot in
             if slot != current {   // only the window's speaker plays; the switch lands in silence
                 for (i, s) in speakers.enumerated() {
                     engine_set_matrix(engine, s.slot, s.slot == slot ? matrix(i) : AppModel.passThrough(volume: 0))
@@ -59,8 +57,8 @@ enum SelfTest {
         for (c, clip) in clips.enumerated() {
             try Task.checkCancellation()
             let expected = rec.t0 + clip.offsetNs + arrival
-            // 0.2 s either side of the expected arrival.
-            guard let range = Calibrator.sliceRange(fromNs: expected - second / 5, lengthNs: 9 * second / 10,
+            let w = window(expectedNs: expected)
+            guard let range = Calibrator.sliceRange(fromNs: w.fromNs, lengthNs: w.lengthNs,
                                                     recordingStartNs: rec.startHostNs, rate: input.sampleRate,
                                                     count: rec.samples.count),
                   let m = Calibrator.measure(rec.samples, range: range, sweep: micSweep) else { continue }
@@ -69,6 +67,17 @@ enum SelfTest {
                                                            referenceNs: expected))
         }
         return summary(uids: speakers.map(\.uid), offsetsMs: offsets, underruns: underruns, clicks: clicks)
+    }
+
+    /// Self-test schedule after t0: `clicks` sweeps per speaker, one a second, and how long to record.
+    static func schedule(speakers n: Int, arrivalNs: UInt64) -> (stamps: [UInt64], recordUntilNs: UInt64) {
+        let stamps = (0..<n * clicks).map { Calibrator.sweepStampNs(t0: 0, k: $0, spacingNs: Calibrator.second) }
+        return (stamps, Calibrator.recordUntilNs(lastWindow: window(expectedNs: (stamps.last ?? 0) + arrivalNs)))
+    }
+
+    /// Where to look for a sweep expected at `expectedNs`: 0.2 s before to 0.7 s after (the next one is 1 s later).
+    static func window(expectedNs: UInt64) -> (fromNs: UInt64, lengthNs: UInt64) {
+        (expectedNs - Calibrator.second / 5, 9 * Calibrator.second / 10)
     }
 
     /// Mean and spread (max − min) of each speaker's heard offsets; the largest gap between speakers' means.
