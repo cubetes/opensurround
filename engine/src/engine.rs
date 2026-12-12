@@ -1,0 +1,875 @@
+//! Engine: per-speaker slots, timestamped push and render, fades.
+//! Threads: one control thread (add/remove/set_*), one capture thread (push_*), and one audio
+//! thread per slot (render). Everything reachable from push_* and render is allocation- and
+//! lock-free; each side's private state is guarded by a try-flag that never waits.
+use crate::resample::Resampler;
+use crate::ring::Ring;
+use crate::steer::Matrix;
+use crate::tracker::Tracker;
+use crate::upmix::Upmix;
+use crate::{BASE_MS, BED, MAX_SPEAKERS};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+
+const CHUNK: usize = 4096; // push scratch, frames
+const MARGIN: f64 = 8192.0; // frames kept clear of the ring's overwrite point: > one chunk + one fade
+const FADE_S: f64 = 0.020;
+const KEEP_S: f64 = 0.010; // starvation threshold: source that must remain ahead of pos
+const REALIGN_S: f64 = 0.005; // |smoothed error| above this re-aligns
+const SMOOTH_S: f64 = 0.1; // error low-pass for the re-align decision; raw timestamps jitter
+const GAP_S: f64 = 0.020; // a capture block this far from its predicted time starts a new run; > jitter
+const UNDERRUN_S: f64 = 0.5; // capture resuming within this of the last push is an underrun, else idle
+const TRIES: usize = 4; // seqlock read attempts before falling back to the last good value
+
+/// Seqlock over N words: one writer, any readers; reads never block and never tear.
+struct Seq<const N: usize> {
+    seq: AtomicU64,
+    v: [AtomicU64; N],
+}
+
+impl<const N: usize> Seq<N> {
+    fn new() -> Self {
+        Seq { seq: AtomicU64::new(0), v: std::array::from_fn(|_| AtomicU64::new(0)) }
+    }
+
+    fn write(&self, vals: [u64; N]) {
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1), Relaxed);
+        fence(Release);
+        for (a, v) in self.v.iter().zip(vals) {
+            a.store(v, Relaxed);
+        }
+        self.seq.store(s.wrapping_add(2), Release);
+    }
+
+    /// None if never written or a write kept overlapping the read.
+    fn read(&self) -> Option<[u64; N]> {
+        for _ in 0..TRIES {
+            let s1 = self.seq.load(Acquire);
+            let vals: [u64; N] = std::array::from_fn(|i| self.v[i].load(Relaxed));
+            fence(Acquire);
+            if s1 == 0 {
+                return None;
+            }
+            if s1.is_multiple_of(2) && self.seq.load(Relaxed) == s1 {
+                return Some(vals);
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+}
+
+/// Render-thread state of one slot.
+struct RenderState {
+    gen: u32,
+    live: Option<(u64, u64)>, // (ring index at go-live, global frame − ring index)
+    anchor: Option<[u64; 3]>, // last good anchor
+    rs: Resampler,
+    tracker: Tracker,
+    playing: bool,
+    gain: f32,
+    step: f32, // fade, per output frame
+    realign: bool,
+    smoothed: f64, // error, frames
+    delay: f64,    // ms in effect
+    starved: Option<u64>, // anchor host time when the source ran out
+}
+
+impl RenderState {
+    fn new() -> RenderState {
+        RenderState {
+            gen: 0,
+            live: None,
+            anchor: None,
+            rs: Resampler::new(),
+            tracker: Tracker::new(),
+            playing: false,
+            gain: 0.0,
+            step: 0.0,
+            realign: false,
+            smoothed: 0.0,
+            delay: 0.0,
+            starved: None,
+        }
+    }
+}
+
+struct Slot {
+    ring: Ring,
+    live: AtomicBool,
+    gen: AtomicU32,
+    rate: AtomicU64,  // device rate, f64 bits
+    delay: AtomicU32, // added ms, f32 bits
+    matrix: Seq<12>,  // f32 bits; control → push
+    rec: Seq<3>,      // [gen, ring index at go-live, global frame − ring index]; push → render
+    underruns: AtomicU64,
+    busy: AtomicBool,
+    state: UnsafeCell<RenderState>,
+}
+
+struct PushState {
+    frames: u64,    // global frames pushed
+    next_host: f64, // predicted host ns of the next block; NaN before the first
+    run: u64,       // global frame where the current gap-free run began
+    upmix: Upmix,
+    bed: Vec<f32>,
+    st: Vec<f32>,
+    gen: [u32; MAX_SPEAKERS],
+    gains: [Matrix; MAX_SPEAKERS], // gains at the end of the last block
+    m: [Matrix; MAX_SPEAKERS],     // last good matrix read
+}
+
+#[derive(Clone, Copy)]
+enum Src {
+    Stereo,
+    Bed,
+    Solo(u32),
+}
+
+pub struct Engine {
+    rate: f64,
+    cap: f64, // ring capacity, frames
+    slots: [Slot; MAX_SPEAKERS],
+    master: AtomicU32,
+    surround: AtomicU32,
+    anchor: Seq<3>, // [global frame of the block's first frame, its host ns, run start]
+    busy: AtomicBool,
+    push: UnsafeCell<PushState>,
+}
+
+// SAFETY: every shared field is atomic; the two UnsafeCells are only touched while holding their
+// try-flag (`busy`), so at most one thread is ever inside each.
+unsafe impl Sync for Engine {}
+
+const ZERO: Matrix = [[0.0; BED]; 2];
+
+fn f32_of(a: &AtomicU32) -> f32 {
+    f32::from_bits(a.load(Relaxed))
+}
+
+fn clean(x: f32, lo: f32, hi: f32) -> f32 {
+    if x.is_finite() { x.clamp(lo, hi) } else { 0.0 }
+}
+
+/// Identity to 0.9, then a smooth knee to a ceiling of 1.0.
+fn soft_clip(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= 0.9 { x } else { (0.9 + 0.1 * ((a - 0.9) / 0.1).tanh()).copysign(x) }
+}
+
+/// One block of bed → stereo, gains ramping linearly from `from` to `to`.
+fn mix(bed: &[f32], from: &Matrix, to: &Matrix, out: &mut [f32]) {
+    let step = 1.0 / (out.len() / 2).max(1) as f32;
+    for (j, (o, b)) in out.chunks_exact_mut(2).zip(bed.chunks_exact(BED)).enumerate() {
+        let t = (j + 1) as f32 * step;
+        for ((od, f), g) in o.iter_mut().zip(from).zip(to) {
+            *od = f.iter().zip(g).zip(b).map(|((f, g), x)| (f + (g - f) * t) * x).sum();
+        }
+    }
+}
+
+impl Engine {
+    pub fn new(capture_rate: f64) -> Engine {
+        assert!((1000.0..=1e6).contains(&capture_rate), "capture rate {capture_rate}");
+        let frames = (2.0 * capture_rate) as usize;
+        Engine {
+            rate: capture_rate,
+            cap: frames.next_power_of_two() as f64, // the rounding Ring::new applies
+            slots: std::array::from_fn(|_| Slot {
+                ring: Ring::new(frames),
+                live: AtomicBool::new(false),
+                gen: AtomicU32::new(0),
+                rate: AtomicU64::new(capture_rate.to_bits()),
+                delay: AtomicU32::new(0),
+                matrix: Seq::new(),
+                rec: Seq::new(),
+                underruns: AtomicU64::new(0),
+                busy: AtomicBool::new(false),
+                state: UnsafeCell::new(RenderState::new()),
+            }),
+            master: AtomicU32::new(1f32.to_bits()),
+            surround: AtomicU32::new(1f32.to_bits()),
+            anchor: Seq::new(),
+            busy: AtomicBool::new(false),
+            push: UnsafeCell::new(PushState {
+                frames: 0,
+                next_host: f64::NAN,
+                run: 0,
+                upmix: Upmix::new(capture_rate),
+                bed: vec![0.0; CHUNK * BED],
+                st: vec![0.0; CHUNK * 2],
+                gen: [0; MAX_SPEAKERS],
+                gains: [ZERO; MAX_SPEAKERS],
+                m: [ZERO; MAX_SPEAKERS],
+            }),
+        }
+    }
+
+    // ---- control thread (one) ----
+
+    pub fn add_speaker(&self, device_rate: f64) -> Option<u32> {
+        if !(1000.0..=1e6).contains(&device_rate) {
+            return None;
+        }
+        let (i, s) = self.slots.iter().enumerate().find(|(_, s)| !s.live.load(Acquire))?;
+        s.rate.store(device_rate.to_bits(), Relaxed);
+        s.delay.store(0f32.to_bits(), Relaxed);
+        s.matrix.write([0; 12]);
+        s.underruns.store(0, Relaxed);
+        s.gen.fetch_add(1, Release);
+        s.live.store(true, Release);
+        Some(i as u32)
+    }
+
+    pub fn remove_speaker(&self, id: u32) {
+        if let Some(s) = self.slots.get(id as usize) {
+            s.live.store(false, Release);
+        }
+    }
+
+    pub fn set_matrix(&self, id: u32, m: &Matrix) {
+        if let Some(s) = self.slots.get(id as usize) {
+            s.matrix.write(std::array::from_fn(|k| clean(m[k / BED][k % BED], -1.0, 1.0).to_bits() as u64));
+        }
+    }
+
+    pub fn set_delay_ms(&self, id: u32, added_ms: f32) {
+        if let Some(s) = self.slots.get(id as usize) {
+            s.delay.store(clean(added_ms, -BASE_MS as f32, 1500.0).to_bits(), Relaxed);
+        }
+    }
+
+    pub fn set_master(&self, gain: f32) {
+        self.master.store(clean(gain, 0.0, 1.0).to_bits(), Relaxed);
+    }
+
+    pub fn set_surround_level(&self, level: f32) {
+        self.surround.store(clean(level, 0.0, 1.0).to_bits(), Relaxed);
+    }
+
+    pub fn underruns(&self, id: u32) -> u64 {
+        self.slots.get(id as usize).map_or(0, |s| s.underruns.load(Relaxed))
+    }
+
+    // ---- capture thread ----
+
+    pub fn push_stereo(&self, stereo: &[f32], host_ns: u64) {
+        self.push(Src::Stereo, stereo, 2, host_ns);
+    }
+
+    pub fn push_bed(&self, bed: &[f32], host_ns: u64) {
+        self.push(Src::Bed, bed, BED, host_ns);
+    }
+
+    pub fn push_solo(&self, id: u32, stereo: &[f32], host_ns: u64) {
+        self.push(Src::Solo(id), stereo, 2, host_ns);
+    }
+
+    fn push(&self, src: Src, data: &[f32], ch: usize, host_ns: u64) {
+        if self.busy.swap(true, Acquire) {
+            return; // a second capture thread: drop rather than race
+        }
+        // SAFETY: `busy` held, so this is the only reference.
+        let ps = unsafe { &mut *self.push.get() };
+        for (k, chunk) in data.chunks(CHUNK * ch).enumerate() {
+            let ns = (k * CHUNK) as f64 * 1e9 / self.rate;
+            self.push_chunk(ps, src, chunk, ch, host_ns.wrapping_add(ns as u64));
+        }
+        self.busy.store(false, Release);
+    }
+
+    fn push_chunk(&self, ps: &mut PushState, src: Src, data: &[f32], ch: usize, host: u64) {
+        let n = data.len() / ch;
+        if n == 0 {
+            return;
+        }
+        let PushState { frames, next_host, run, upmix, bed, st, gen, gains, m } = ps;
+        let input: &[f32] = match src {
+            Src::Stereo => {
+                upmix.process(data, f32_of(&self.surround), &mut bed[..n * BED]);
+                &bed[..n * BED]
+            }
+            Src::Bed | Src::Solo(_) => data,
+        };
+        let h = host as f64;
+        if next_host.is_nan() || (h - *next_host).abs() > GAP_S * 1e9 {
+            *run = *frames;
+        }
+        *next_host = h + n as f64 * 1e9 / self.rate;
+        let master = f32_of(&self.master);
+        let out = &mut st[..n * 2];
+        for (i, s) in self.slots.iter().enumerate() {
+            if !s.live.load(Acquire) {
+                continue;
+            }
+            let g = s.gen.load(Acquire);
+            if let Some(v) = s.matrix.read() {
+                m[i] = std::array::from_fn(|d| std::array::from_fn(|c| f32::from_bits(v[d * BED + c] as u32)));
+            }
+            let target: Matrix = m[i].map(|row| row.map(|x| x * master));
+            if gen[i] != g {
+                // Go live: this slot's ring index `start` holds global frame `frames`.
+                gen[i] = g;
+                let start = s.ring.written();
+                s.rec.write([g as u64, start, frames.saturating_sub(start)]);
+                gains[i] = target;
+            }
+            match src {
+                Src::Solo(id) => {
+                    let on = id as usize == i;
+                    for (o, x) in out.iter_mut().zip(input) {
+                        *o = if on { *x } else { 0.0 };
+                    }
+                }
+                _ => {
+                    mix(input, &gains[i], &target, out);
+                    gains[i] = target;
+                }
+            }
+            for v in out.iter_mut() {
+                if !v.is_finite() {
+                    *v = 0.0;
+                }
+            }
+            s.ring.push(out);
+        }
+        self.anchor.write([*frames, host, *run]); // after the rings, so readers find the data
+        *frames += n as u64;
+    }
+
+    // ---- each slot's audio thread ----
+
+    pub fn render(&self, id: u32, out_stereo: &mut [f32], host_ns: u64) {
+        out_stereo.fill(0.0);
+        let Some(s) = self.slots.get(id as usize) else { return };
+        if !s.live.load(Acquire) || s.busy.swap(true, Acquire) {
+            return;
+        }
+        // SAFETY: `busy` held, so this is the only reference.
+        let st = unsafe { &mut *s.state.get() };
+        self.render_slot(s, st, out_stereo, host_ns);
+        s.busy.store(false, Release);
+    }
+
+    fn render_slot(&self, s: &Slot, st: &mut RenderState, out: &mut [f32], host_ns: u64) {
+        let gen = s.gen.load(Acquire);
+        if st.gen != gen {
+            *st = RenderState::new();
+            st.gen = gen;
+        }
+        if st.live.is_none() {
+            st.live = s.rec.read().filter(|r| r[0] == gen as u64).map(|r| (r[1], r[2]));
+        }
+        if let Some(a) = self.anchor.read() {
+            st.anchor = Some(a);
+        }
+        let (Some((start, off)), Some([af, ah, run])) = (st.live, st.anchor) else { return };
+        let (cr, dr) = (self.rate, f64::from_bits(s.rate.load(Relaxed)));
+        let delay = BASE_MS + f32_of(&s.delay) as f64;
+        // Source frame captured at host_ns − delay, as an index in this slot's ring.
+        // lean: maps through the latest raw block stamp, no line fit; fit frames against host time if
+        // capture stamps jitter more than ~1 ms (start position inherits that jitter).
+        let ago_ns = host_ns.wrapping_sub(ah) as i64 as f64 - delay * 1e6;
+        let target = af as f64 - off as f64 + ago_ns * cr / 1e9;
+        let written = s.ring.written() as f64;
+        let safe = written - self.cap + MARGIN; // below this, frames are about to be overwritten
+        let frames = out.len() / 2;
+        let ratio0 = cr / dr;
+        let keep = KEEP_S * cr;
+        let fade = (1.0 / (FADE_S * dr)) as f32;
+
+        if !st.playing {
+            if let Some(h) = st.starved.filter(|&h| h != ah) {
+                if (ah.wrapping_sub(h) as f64) < UNDERRUN_S * 1e9 {
+                    s.underruns.fetch_add(1, Relaxed);
+                }
+                st.starved = None;
+            }
+            let lo = (start as f64).max(run as f64 - off as f64).max(safe);
+            // The resampler reads floor(pos) + 2 per frame; 1.006 covers the tracker's ±0.5 %.
+            let need = frames as f64 * ratio0 * 1.006 + 3.0;
+            if !(target >= lo && target + need + keep <= written) {
+                return;
+            }
+            st.rs.pos = target;
+            st.tracker.reset();
+            (st.playing, st.gain, st.step, st.realign, st.smoothed, st.delay) = (true, 0.0, fade, false, 0.0, delay);
+        }
+        let error = st.rs.pos - target;
+        let secs = frames as f64 / dr;
+        st.smoothed += (error - st.smoothed) * (1.0 - (-secs / SMOOTH_S).exp());
+        if delay != st.delay || st.smoothed.abs() > REALIGN_S * cr || st.rs.pos < safe {
+            st.delay = delay;
+            if !st.realign {
+                (st.realign, st.step) = (true, -fade);
+            }
+        }
+        let ratio = if st.realign { ratio0 } else { ratio0 * st.tracker.update(error, secs) };
+        let avail = written - 3.0 - st.rs.pos;
+        let starving = avail < frames as f64 * ratio + keep;
+        if starving {
+            let len = (avail / ratio).floor().clamp(1.0, frames.max(1) as f64);
+            st.step = -st.gain / len as f32;
+            st.starved = Some(ah);
+        }
+        st.rs.read(&s.ring, ratio, out);
+        let mut bad = !st.rs.pos.is_finite();
+        for f in out.chunks_exact_mut(2) {
+            st.gain = (st.gain + st.step).clamp(0.0, 1.0);
+            for v in f.iter_mut() {
+                bad |= !v.is_finite();
+                *v = soft_clip(*v * st.gain);
+            }
+        }
+        if bad {
+            out.fill(0.0);
+            let (live, anchor) = (st.live, st.anchor);
+            *st = RenderState { gen, live, anchor, ..RenderState::new() };
+        } else if starving || (st.realign && st.gain <= 0.0) {
+            st.playing = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::TAU;
+
+    const T0: u64 = 7_000_000_000; // arbitrary host start
+    const SB: u64 = 480; // source block, frames
+    const SNS: u64 = 10_000_000; // source block, ns
+    const MS: f64 = 1e6;
+
+    struct Dev {
+        id: u32,
+        rate: f64, // true rate
+        next: f64, // host ns of the next render block
+        rec_from: f64,
+        rec_start: f64,
+        rec: Vec<f32>,
+    }
+
+    impl Dev {
+        fn time(&self, frame: usize) -> f64 {
+            self.rec_start + frame as f64 * 1e9 / self.rate
+        }
+        fn left(&self) -> impl Iterator<Item = f32> + '_ {
+            self.rec.iter().step_by(2).copied()
+        }
+        fn onset(&self, from: usize) -> f64 {
+            self.time(from + self.left().skip(from).position(|v| v.abs() > 0.1).expect("no onset"))
+        }
+    }
+
+    struct Sim {
+        e: Engine,
+        blk: u64,
+        devs: Vec<Dev>,
+    }
+
+    /// Devices as (rate told to the engine, true rate, first block offset in ms); matrix L→left, R→right.
+    fn sim(devs: &[(f64, f64, f64)]) -> Sim {
+        let e = Engine::new(48_000.0);
+        let devs = devs
+            .iter()
+            .map(|&(nominal, rate, phase)| {
+                let id = e.add_speaker(nominal).unwrap();
+                e.set_matrix(id, &lr(1.0));
+                Dev { id, rate, next: T0 as f64 + phase * MS, rec_from: 0.0, rec_start: 0.0, rec: Vec::new() }
+            })
+            .collect();
+        Sim { e, blk: 0, devs }
+    }
+
+    impl Sim {
+        /// Process events in host-time order until `until` ns after T0. Source block b is stamped
+        /// T0 + b·10 ms and handed to `src` when complete; each device renders 512 frames per block.
+        fn run(&mut self, until_ms: f64, src: &mut impl FnMut(&Engine, u64, u64)) {
+            let until = T0 as f64 + until_ms * MS;
+            loop {
+                let push_at = (T0 + (self.blk + 1) * SNS) as f64;
+                let (dev, at) = self.devs.iter().enumerate().fold((None, push_at), |best, (i, d)| {
+                    if d.next < best.1 { (Some(i), d.next) } else { best }
+                });
+                if at > until {
+                    return;
+                }
+                match dev {
+                    None => {
+                        src(&self.e, self.blk, T0 + self.blk * SNS);
+                        self.blk += 1;
+                    }
+                    Some(i) => {
+                        let d = &mut self.devs[i];
+                        let mut out = [7.0f32; 1024];
+                        self.e.render(d.id, &mut out, d.next.round() as u64);
+                        if d.next >= d.rec_from {
+                            if d.rec.is_empty() {
+                                d.rec_start = d.next;
+                            }
+                            d.rec.extend_from_slice(&out);
+                        }
+                        d.next += 512.0 * 1e9 / d.rate;
+                    }
+                }
+            }
+        }
+    }
+
+    fn lr(g: f32) -> Matrix {
+        let mut m = ZERO;
+        m[0][0] = g;
+        m[1][1] = g;
+        m
+    }
+
+    /// Pushes stereo from a function of the absolute source frame.
+    fn stereo(sig: impl Fn(u64) -> [f32; 2]) -> impl FnMut(&Engine, u64, u64) {
+        move |e, b, t| {
+            let v: Vec<f32> = (b * SB..(b + 1) * SB).flat_map(&sig).collect();
+            e.push_stereo(&v, t);
+        }
+    }
+
+    fn sine(f: f64, a: f64) -> impl Fn(u64) -> [f32; 2] {
+        move |n| {
+            let v = (a * (TAU * f * n as f64 / 48_000.0).sin()) as f32;
+            [v, v]
+        }
+    }
+
+    /// 5 ms, 1 kHz cosine bursts starting at the given source frames.
+    fn bursts(at: Vec<u64>) -> impl Fn(u64) -> [f32; 2] {
+        move |n| match at.iter().find(|&&s| n >= s && n < s + 240) {
+            Some(s) => {
+                let v = (0.5 * (TAU * 1000.0 * (n - s) as f64 / 48_000.0).cos()) as f32;
+                [v, v]
+            }
+            None => [0.0, 0.0],
+        }
+    }
+
+    fn capture_ns(frame: u64) -> f64 {
+        T0 as f64 + frame as f64 * 1e9 / 48_000.0
+    }
+
+    fn max_step(x: impl Iterator<Item = f32>) -> f32 {
+        let v: Vec<f32> = x.collect();
+        v.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max)
+    }
+
+    fn peak(x: impl Iterator<Item = f32>) -> f32 {
+        x.fold(0.0, |p, v| p.max(v.abs()))
+    }
+
+    fn sine_step(f: f64, a: f64) -> f32 {
+        (2.0 * a * (std::f64::consts::PI * f / 48_000.0).sin()) as f32
+    }
+
+    #[test]
+    fn plays_after_start() {
+        let mut s = sim(&[(48e3, 48e3, 0.0)]);
+        s.run(1500.0, &mut stereo(sine(1000.0, 0.5)));
+        let d = &s.devs[0];
+        assert!(d.rec.iter().all(|v| v.is_finite() && *v != 7.0));
+        let first = d.rec.iter().position(|v| *v != 0.0).unwrap() / 2;
+        assert!(d.time(first) >= T0 as f64 + 59.0 * MS, "sound at {} ms", (d.time(first) - T0 as f64) / MS);
+        let win: Vec<[f32; 2]> = d.rec.chunks(2).skip(first + 4800).take(24_000).map(|f| [f[0], f[1]]).collect();
+        assert_eq!(win.len(), 24_000);
+        for ch in 0..2 {
+            let p = peak(win.iter().map(|f| f[ch]));
+            assert!((p - 0.5).abs() < 0.005, "peak {p}");
+            let crossings = win.windows(2).filter(|w| (w[0][ch] < 0.0) != (w[1][ch] < 0.0)).count();
+            assert!((990..=1010).contains(&crossings), "{crossings} crossings in 0.5 s");
+        }
+    }
+
+    #[test]
+    fn delay_is_timestamp_exact() {
+        let mut s = sim(&[(48e3, 48e3, 0.0), (48e3, 48e3, 3.3)]);
+        s.e.set_delay_ms(1, 100.0);
+        let n0 = 48_000 + 123;
+        s.run(1500.0, &mut stereo(bursts(vec![n0])));
+        let (a, b) = (s.devs[0].onset(0), s.devs[1].onset(0));
+        eprintln!("delay: diff {:.4} ms, slot 0 {:.4} ms", (b - a) / MS, (a - capture_ns(n0)) / MS);
+        assert!(((b - a) - 100.0 * MS).abs() < 0.1 * MS, "diff {} ms", (b - a) / MS);
+        assert!(((a - capture_ns(n0)) - BASE_MS * MS).abs() < 0.1 * MS);
+    }
+
+    #[test]
+    fn restart_keeps_alignment() {
+        let mut s = sim(&[(48e3, 48e3, 0.0), (48e3, 48e3, 3.3)]);
+        s.e.set_delay_ms(1, 100.0);
+        let (n0, n1) = (48_000 + 123, 48_000 * 5 / 2 + 77);
+        let mut src = stereo(bursts(vec![n0, n1]));
+        s.run(1300.0, &mut src);
+        s.e.remove_speaker(1);
+        s.run(1350.0, &mut src);
+        assert_eq!(s.e.add_speaker(48e3), Some(1));
+        s.e.set_matrix(1, &lr(1.0));
+        s.e.set_delay_ms(1, 100.0);
+        for d in &mut s.devs {
+            d.rec.clear();
+        }
+        s.devs[1].next = T0 as f64 + 1357.1 * MS; // a different block phase
+        s.run(3000.0, &mut src);
+        let (a, b) = (s.devs[0].onset(0), s.devs[1].onset(0));
+        eprintln!("restart: diff {:.4} ms", (b - a) / MS);
+        assert!(((b - a) - 100.0 * MS).abs() < 0.1 * MS, "diff {} ms", (b - a) / MS);
+    }
+
+    #[test]
+    fn rate_and_clock_mismatch_holds() {
+        let mut s = sim(&[(44_100.0, 44_100.0, 0.0), (48e3, 48e3 * 1.0002, 1.7)]);
+        for d in &mut s.devs {
+            d.rec_from = T0 as f64 + 118_500.0 * MS;
+        }
+        let n0 = 48_000 * 119 + 311;
+        s.run(120_000.0, &mut stereo(bursts(vec![n0])));
+        assert_eq!((s.e.underruns(0), s.e.underruns(1)), (0, 0));
+        let (a, b) = (s.devs[0].onset(0), s.devs[1].onset(0));
+        eprintln!("mismatch: onsets differ {:.4} ms; slot 0 {:.4} ms after capture", (b - a) / MS, (a - capture_ns(n0)) / MS);
+        assert!((b - a).abs() < 0.5 * MS, "diff {} ms", (b - a) / MS);
+    }
+
+    #[test]
+    fn matrix_and_master_scale() {
+        let mut s = sim(&[(48e3, 48e3, 0.0)]);
+        let mut m = ZERO;
+        m[0][0] = 0.5;
+        s.e.set_matrix(0, &m);
+        s.e.set_master(0.5);
+        s.run(1000.0, &mut stereo(|_| [1.0, 1.0]));
+        let tail = &s.devs[0].rec[s.devs[0].rec.len() - 20_000..];
+        for f in tail.chunks(2) {
+            assert!((f[0] - 0.25).abs() < 1e-4 && f[1] == 0.0, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn matrix_change_is_ramped() {
+        let mut s = sim(&[(48e3, 48e3, 0.0)]);
+        let a = 0.5;
+        let mut src = stereo(|n| {
+            let p = TAU * 200.0 * n as f64 / 48_000.0;
+            [(a * p.sin()) as f32, (a * p.cos()) as f32]
+        });
+        s.run(1000.0, &mut src);
+        let mark = s.devs[0].rec.len() / 2;
+        s.e.set_matrix(0, &lr(0.2));
+        s.run(2000.0, &mut src);
+        let d = &s.devs[0];
+        let env: Vec<f64> = d.rec.chunks(2).skip(mark).map(|f| (f[0] as f64).hypot(f[1] as f64)).collect();
+        let begin = env.iter().position(|e| *e < a * 0.999).unwrap();
+        let end = env.iter().position(|e| *e <= a * 0.2 * 1.001).unwrap();
+        assert!(end + 1 - begin >= SB as usize, "ramp took {} frames", end + 1 - begin);
+        let step = max_step(d.left());
+        assert!(step <= 1.5 * sine_step(200.0, a), "step {step}");
+    }
+
+    #[test]
+    fn stereo_push_uses_upmix() {
+        let mut s = sim(&[(48e3, 48e3, 0.0)]);
+        let mut m = ZERO;
+        m[0][4] = 1.0;
+        s.e.set_matrix(0, &m);
+        let mut src = stereo(|n| [sine(1000.0, 0.5)(n)[0], 0.0]);
+        s.run(1000.0, &mut src);
+        assert!(peak(s.devs[0].left().skip(24_000)) > 0.1);
+        s.e.set_surround_level(0.0);
+        s.devs[0].rec.clear();
+        s.run(2000.0, &mut src);
+        assert!(peak(s.devs[0].rec.iter().copied().skip(2 * 24_000)) < 1e-6);
+    }
+
+    #[test]
+    fn push_solo_reaches_one_slot() {
+        let mut s = sim(&[(48e3, 48e3, 0.0), (48e3, 48e3, 1.0), (44_100.0, 44_100.0, 2.0)]);
+        let sig = sine(1000.0, 0.5);
+        s.run(1000.0, &mut |e: &Engine, b: u64, t: u64| {
+            let v: Vec<f32> = (b * SB..(b + 1) * SB).flat_map(&sig).collect();
+            e.push_solo(1, &v, t);
+        });
+        assert!(peak(s.devs[1].rec.iter().copied()) > 0.4);
+        assert!(s.devs[0].rec.iter().chain(&s.devs[2].rec).all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn realign_has_no_click() {
+        let mut s = sim(&[(48e3, 48e3, 0.0)]);
+        let mut src = stereo(sine(200.0, 0.5));
+        s.run(1000.0, &mut src);
+        let mark = s.devs[0].rec.len() / 2;
+        s.e.set_delay_ms(0, 80.0);
+        s.run(2000.0, &mut src);
+        let d = &s.devs[0];
+        let l: Vec<f32> = d.left().collect();
+        assert!(l[mark..].windows(100).any(|w| peak(w.iter().copied()) < 0.03), "no fade dip");
+        for k in l.len() - 14_400..l.len() {
+            let n = (d.time(k) - T0 as f64 - (BASE_MS + 80.0) * MS) * 48e-6; // source frame now due
+            let want = 0.5 * (TAU * 200.0 * n / 48_000.0).sin();
+            assert!((l[k] as f64 - want).abs() < 0.005, "frame {k}: {} vs {want}", l[k]);
+        }
+        let step = max_step(l.into_iter());
+        assert!(step <= 1.5 * sine_step(200.0, 0.5), "step {step}");
+    }
+
+    #[test]
+    fn starvation_fades_without_click() {
+        let mut s = sim(&[(48e3, 48e3, 0.0)]);
+        let gap = |b: u64| (100..200).contains(&b) || (300..315).contains(&b); // 1 s, then 150 ms
+        let mut tone = stereo(sine(200.0, 0.5));
+        let mut src = |e: &Engine, b: u64, t: u64| if !gap(b) { tone(e, b, t) };
+        s.run(2900.0, &mut src);
+        assert_eq!(s.e.underruns(0), 0, "a 1 s idle gap is not an underrun");
+        s.run(4000.0, &mut src);
+        assert_eq!(s.e.underruns(0), 1);
+        let d = &s.devs[0];
+        let l: Vec<f32> = d.left().collect();
+        let at = |ms: f64| ((ms * MS + T0 as f64 - d.rec_start) * 48e-6) as usize;
+        assert!(l[at(1200.0)..at(2000.0)].iter().all(|v| *v == 0.0), "silent while starved");
+        for (from, to) in [(800.0, 990.0), (2500.0, 2950.0), (3600.0, 3990.0)] {
+            let p = peak(l[at(from)..at(to)].iter().copied());
+            assert!((p - 0.5).abs() < 0.005, "peak {p} in {from}..{to} ms");
+        }
+        let step = max_step(l.into_iter());
+        assert!(step <= 1.5 * sine_step(200.0, 0.5), "step {step}");
+    }
+
+    #[test]
+    fn full_scale_fold_down_never_exceeds_one() {
+        let mut s = sim(&[(48e3, 48e3, 0.0)]);
+        s.e.set_matrix(0, &[[1.0; BED]; 2]);
+        s.run(1000.0, &mut |e: &Engine, b: u64, t: u64| {
+            let v: Vec<f32> = (b * SB..(b + 1) * SB).flat_map(|n| [sine(1000.0, 1.0)(n)[0]; BED]).collect();
+            e.push_bed(&v, t);
+        });
+        let p = peak(s.devs[0].rec.iter().copied());
+        assert!(p > 0.95 && p <= 1.0, "peak {p}");
+        assert_eq!((soft_clip(0.9), soft_clip(-0.5), soft_clip(-50.0)), (0.9, -0.5, -1.0));
+    }
+
+    #[test]
+    fn render_inactive_slot_is_silence() {
+        let mut s = sim(&[(48e3, 48e3, 0.0), (48e3, 48e3, 0.5)]);
+        let mut src = stereo(sine(1000.0, 0.5));
+        s.run(500.0, &mut src);
+        for id in [5, 99] {
+            let mut out = [7.0f32; 64];
+            s.e.render(id, &mut out, T0 + 500_000_000);
+            assert!(out.iter().all(|v| *v == 0.0));
+        }
+        assert!(peak(s.devs[1].rec.iter().copied()) > 0.4);
+        s.e.remove_speaker(1);
+        let mark = s.devs[0].rec.len();
+        s.devs[1].rec.clear();
+        s.run(1000.0, &mut src);
+        assert!(s.devs[1].rec.iter().all(|v| *v == 0.0), "removed slot is silent");
+        assert!(peak(s.devs[0].rec[mark..].iter().copied()) > 0.4, "the other slot keeps playing");
+    }
+
+    #[test]
+    fn ninth_speaker_is_refused() {
+        let e = Engine::new(48_000.0);
+        let ids: Vec<u32> = (0..8).map(|_| e.add_speaker(48_000.0).unwrap()).collect();
+        assert_eq!(ids, (0..8).collect::<Vec<u32>>());
+        assert_eq!(e.add_speaker(48_000.0), None);
+        e.remove_speaker(3);
+        assert_eq!(e.add_speaker(44_100.0), Some(3));
+    }
+
+    #[test]
+    fn slot_reuse_starts_clean() {
+        let mut s = sim(&[(48e3, 48e3, 0.0)]);
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        s.run(1000.0, &mut |e: &Engine, _b: u64, t: u64| {
+            let v: Vec<f32> = (0..SB * 2).map(|_| xorshift(&mut rng) * 0.8).collect();
+            e.push_stereo(&v, t);
+        });
+        assert!(peak(s.devs[0].rec.iter().copied()) > 0.4);
+        s.e.remove_speaker(0);
+        assert_eq!(s.e.add_speaker(48e3), Some(0));
+        s.e.set_matrix(0, &lr(1.0));
+        for k in 0..20u64 {
+            let mut out = [7.0f32; 1024];
+            s.e.render(0, &mut out, T0 + 1_000_000_000 + k * 10_666_667);
+            assert!(out.iter().all(|v| *v == 0.0), "block {k}");
+        }
+    }
+
+    fn xorshift(x: &mut u64) -> f32 {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        (*x >> 40) as f32 / (1u64 << 23) as f32 - 1.0 // -1..1
+    }
+
+    #[test]
+    fn threads_do_not_corrupt() {
+        use std::sync::Arc;
+        use std::thread::{sleep, spawn};
+        use std::time::{Duration, Instant};
+        let e = Arc::new(Engine::new(48_000.0));
+        let ids: Vec<u32> = [48e3, 44_100.0, 96e3].iter().map(|&r| e.add_speaker(r).unwrap()).collect();
+        for &id in &ids {
+            e.set_matrix(id, &lr(1.0));
+        }
+        let t0 = Instant::now();
+        let now = move || 1_000_000_000 + t0.elapsed().as_nanos() as u64;
+        let done = move || t0.elapsed() > Duration::from_secs(2);
+        let bad = |out: &[f32]| out.iter().filter(|v| !v.is_finite() || v.abs() > 1.0).count();
+        let mut hs = Vec::new();
+        let p = Arc::clone(&e);
+        hs.push(spawn(move || {
+            let (mut rng, mut blk) = (1u64, vec![0f32; 1024]);
+            while !done() {
+                blk.iter_mut().for_each(|v| *v = xorshift(&mut rng));
+                p.push_stereo(&blk, now() - 10_666_667);
+                sleep(Duration::from_micros(10_667));
+            }
+            0
+        }));
+        for &id in &ids {
+            let r = Arc::clone(&e);
+            hs.push(spawn(move || {
+                let (mut out, mut n) = ([0f32; 1024], 0);
+                while !done() {
+                    r.render(id, &mut out, now());
+                    n += bad(&out);
+                    sleep(Duration::from_micros(10_667));
+                }
+                n
+            }));
+        }
+        let c = Arc::clone(&e);
+        hs.push(spawn(move || {
+            let (mut n, mut k, mut fourth) = (0, 0u32, None);
+            let mut out = [0f32; 256];
+            while !done() {
+                k += 1;
+                fourth = match fourth {
+                    None => c.add_speaker(44_100.0),
+                    Some(id) => {
+                        c.render(id, &mut out, now());
+                        n += bad(&out);
+                        c.remove_speaker(id);
+                        None
+                    }
+                };
+                for id in 0..4 {
+                    c.set_matrix(id, &lr(if k % 2 == 0 { 1.0 } else { 0.3 }));
+                }
+                if k % 100 == 0 {
+                    c.set_delay_ms(k / 100 % 3, (k / 100 % 7) as f32);
+                }
+                c.set_master(1.0 - (k % 2) as f32 * 0.5);
+                sleep(Duration::from_millis(1));
+            }
+            n
+        }));
+        let bads: Vec<usize> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(bads.iter().all(|n| *n == 0), "{bads:?}");
+    }
+}
