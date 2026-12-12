@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod bench;
 pub mod calib;
 pub mod dynamics;
 pub mod engine;

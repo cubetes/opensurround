@@ -5,3 +5,9 @@ edition = "2021"
 
 [lib]
 crate-type = ["staticlib", "rlib"]
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+panic = "abort" # no unwinding across the C boundary; cargo test still builds tests with unwind
+debug = 1

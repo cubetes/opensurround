@@ -90,28 +90,35 @@ mod tests {
     #[test]
     fn two_threads_keep_order() {
         const N: u64 = 1_000_000;
-        let r = Arc::new(Ring::new(1 << 16));
-        let w = Arc::clone(&r);
+        const CAP: u64 = 1 << 16;
+        let r = Arc::new(Ring::new(CAP as usize));
+        let checked = Arc::new(AtomicU64::new(0)); // frames the reader has verified
+        let (w, seen) = (Arc::clone(&r), Arc::clone(&checked));
         let writer = std::thread::spawn(move || {
             let mut i = 0u64;
             while i < N {
+                // At most half a ring ahead of the reader, so nothing it has yet to check is overwritten
+                // however the threads are scheduled.
+                while i + 64 > seen.load(Ordering::Acquire) + CAP / 2 {
+                    std::thread::yield_now();
+                }
                 let chunk: Vec<f32> = (i..i + 64).flat_map(|k| [k as f32, k as f32]).collect();
                 w.push(&chunk);
                 i += 64;
             }
         });
         let mut pos = 0u64;
-        while pos < N - 256 {
+        while pos < N {
             let w = r.written();
-            if pos + 8192 < w {
-                pos = w - 256; // reader was starved; resync to 256 behind the writer
+            if pos == w {
+                std::thread::yield_now();
             }
-            while pos + 256 < w {
+            while pos < w {
                 // 2^20 < 2^24, so f32 holds every index exactly
                 assert_eq!(r.get(pos), [pos as f32, pos as f32]);
                 pos += 1;
             }
-            std::hint::spin_loop();
+            checked.store(pos, Ordering::Release);
         }
         writer.join().unwrap();
     }

@@ -202,6 +202,16 @@ fn sanitise(src: &[f32], dst: &mut [f32]) {
 
 /// One block of bed → stereo, gains ramping linearly from `from` to `to`.
 fn mix(bed: &[f32], from: &Matrix, to: &Matrix, out: &mut [f32]) {
+    if from == to {
+        // No ramp: f + (g − f)·t is f + 0 at every t, so each gain is that constant.
+        let e = from.map(|row| row.map(|f| f + 0.0));
+        for (o, b) in out.chunks_exact_mut(2).zip(bed.chunks_exact(BED)) {
+            for (od, e) in o.iter_mut().zip(&e) {
+                *od = e.iter().zip(b).map(|(e, x)| e * x).sum();
+            }
+        }
+        return;
+    }
     let step = 1.0 / (out.len() / 2).max(1) as f32;
     for (j, (o, b)) in out.chunks_exact_mut(2).zip(bed.chunks_exact(BED)).enumerate() {
         let t = (j + 1) as f32 * step;
@@ -420,14 +430,15 @@ impl Engine {
                     // lean: every resume starts with ~42 ms of silence and fade in all modes; shorten for Off/Ambience if resumes feel late
                     *wake = upmix.settle_frames().max(upmix3d.latency_frames()) + flen;
                 }
-                let level = f32_of(&self.surround);
-                upmix.process(&st[..n * 2], level, &mut bed[..n * BED]);
-                // lean: 3D upmix runs in every mode so switching is seamless; gate it if CPU matters
-                upmix3d.process(&st[..n * 2], level, &mut bed3[..n * BED]);
                 if *fade == 0 && want != *mode {
                     // A switch during a fade waits for it to end, so the output never jumps.
                     (*prev, *mode, *fade) = (*mode, want, flen);
                 }
+                let level = f32_of(&self.surround);
+                upmix.process(&st[..n * 2], level, &mut bed[..n * BED]);
+                // The 3D upmix always analyses, so a switch to it is seamless; it synthesises only while heard.
+                upmix3d.set_synthesis(*mode == UpmixMode::Spatial || (*fade > 0 && *prev == UpmixMode::Spatial));
+                upmix3d.process(&st[..n * 2], level, &mut bed3[..n * BED]);
                 let len = flen as f32;
                 for ((b, b3), x) in bed[..n * BED].chunks_exact_mut(BED).zip(bed3.chunks_exact(BED)).zip(st.chunks_exact(2)) {
                     let pick = |md: UpmixMode| -> [f32; BED] {
@@ -610,15 +621,22 @@ impl Engine {
         }
         st.rs.read(&s.ring, ratio, out);
         let mut bad = !st.rs.pos.is_finite();
-        for f in out.chunks_exact_mut(2) {
-            st.gain = (st.gain + st.step).clamp(0.0, 1.0);
-            for v in f.iter_mut() {
-                bad |= !v.is_finite();
-                *v *= st.gain;
+        if st.gain == 1.0 && st.step >= 0.0 {
+            // Fully up and not fading out: the gain stays 1 all block, and × 1 changes nothing.
+            bad |= out[..2 * frames].iter().any(|v| !v.is_finite());
+        } else {
+            for f in out.chunks_exact_mut(2) {
+                st.gain = (st.gain + st.step).clamp(0.0, 1.0);
+                for v in f.iter_mut() {
+                    bad |= !v.is_finite();
+                    *v *= st.gain;
+                }
             }
         }
         apply_eq(st, s.eq.read(), out, (FADE_S * dr) as usize);
-        out.iter_mut().for_each(|v| *v = soft_clip(*v));
+        if out.iter().fold(0f32, |m, v| m.max(v.abs())) > 0.9 {
+            out.iter_mut().for_each(|v| *v = soft_clip(*v));
+        }
         if bad {
             out.fill(0.0);
             let (live, anchor) = (st.live, st.anchor);

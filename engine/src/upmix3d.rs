@@ -1,5 +1,5 @@
 //! Active stereo → 5.1 upmix in the frequency domain (STFT, sqrt-Hann, 50% overlap).
-use crate::fft::Fft;
+use crate::fft::RealFft;
 use crate::BED;
 
 pub const WINDOW: usize = 1024;
@@ -14,7 +14,7 @@ const OUT: [(usize, usize, f32, f32); 5] = [(0, 0, 1.0, 0.0), (1, 0, 0.0, 1.0), 
 
 /// Stereo to 5.1 bed by per-bin coherence and pan. Real-time safe: no allocation after `new`.
 pub struct Upmix3d {
-    fft: Fft,
+    fft: RealFft,
     win: Vec<f32>, // sqrt-Hann, used for analysis and synthesis
     alpha: f32,    // one-pole smoothing per hop
     cut: usize,    // bins below this (120 Hz) are not steered
@@ -22,11 +22,15 @@ pub struct Upmix3d {
     fill: usize,        // frames of the current hop received so far
     ready: Vec<f32>,    // HOP finished bed frames, played out while the next hop fills
     acc: [Vec<f32>; 5], // overlap-add, per entry of OUT
-    spec: [Vec<f32>; 4], // L re, L im, R re, R im
+    spec: [[Vec<f32>; 4]; 2], // the last two frames' spectra, bins 0..BINS: L re, L im, R re, R im
     pll: Vec<f32>,
     prr: Vec<f32>,
     plr: Vec<f32>, // Re(L·conj R); only the real part is used
-    gain: [Vec<f32>; 3],
+    gain: [[Vec<f32>; 3]; 2], // the last two frames' gains
+    cur: usize,  // index of the latest frame in `spec` and `gain`
+    hops: usize, // frames analysed since the last reset, up to 2
+    synth: bool, // the output is being synthesised
+    t: Vec<f32>, // WINDOW frames of scratch
     xr: Vec<f32>,
     xi: Vec<f32>,
 }
@@ -35,7 +39,7 @@ impl Upmix3d {
     pub fn new(sample_rate: f64) -> Upmix3d {
         let v = |n: usize| vec![0.0f32; n];
         Upmix3d {
-            fft: Fft::new(WINDOW),
+            fft: RealFft::new(WINDOW),
             win: (0..WINDOW).map(|i| (std::f64::consts::PI * i as f64 / WINDOW as f64).sin() as f32).collect(),
             alpha: (1.0 - (-(HOP as f64 / sample_rate) / SMOOTH_S).exp()) as f32,
             cut: ((BASS_HZ * WINDOW as f64 / sample_rate).ceil() as usize).min(BINS),
@@ -43,20 +47,24 @@ impl Upmix3d {
             fill: 0,
             ready: v(HOP * BED),
             acc: std::array::from_fn(|_| v(WINDOW)),
-            spec: std::array::from_fn(|_| v(WINDOW)),
+            spec: std::array::from_fn(|_| std::array::from_fn(|_| v(BINS))),
             pll: v(BINS),
             prr: v(BINS),
             plr: v(BINS),
-            gain: std::array::from_fn(|_| v(BINS)),
-            xr: v(WINDOW),
-            xi: v(WINDOW),
+            gain: std::array::from_fn(|_| std::array::from_fn(|_| v(BINS))),
+            cur: 0,
+            hops: 0,
+            synth: true,
+            t: v(WINDOW),
+            xr: v(BINS),
+            xi: v(BINS),
         }
     }
 
     /// Forget all history, as if new. No allocation.
     pub fn reset(&mut self) {
-        let Upmix3d { inp, fill, ready, acc, pll, prr, plr, .. } = self;
-        *fill = 0;
+        let Upmix3d { inp, fill, ready, acc, pll, prr, plr, hops, .. } = self;
+        (*fill, *hops) = (0, 0);
         for v in inp.iter_mut().chain(acc.iter_mut()).chain([ready, pll, prr, plr]) {
             v.fill(0.0);
         }
@@ -66,15 +74,37 @@ impl Upmix3d {
         WINDOW
     }
 
+    /// Whether `process` synthesises its output (on by default). Off, it only analyses (the inverse
+    /// transforms, two thirds of the cost, are skipped) and its output is stale. Turning it back on
+    /// re-synthesises the last two analysed frames, so the output is bit for bit what it would have
+    /// been had it stayed on. No allocation.
+    pub fn set_synthesis(&mut self, on: bool) {
+        if on && !self.synth {
+            self.acc.iter_mut().for_each(|a| a.fill(0.0));
+            // Older first; only frames since the last reset, which cleared the overlap-add.
+            for b in [1 - self.cur, self.cur].into_iter().skip(2 - self.hops) {
+                self.synthesise(b);
+            }
+        }
+        self.synth = on;
+    }
+
     /// stereo → bed, any block size. strength 0..=1 blends from plain stereo (0) to full 3D (1).
     /// Every output channel carries the same latency, including at strength 0.
     pub fn process(&mut self, stereo: &[f32], strength: f32, bed: &mut [f32]) {
         let s = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
-        for (x, out) in stereo.chunks_exact(2).zip(bed.chunks_exact_mut(BED)) {
-            self.inp[0][WINDOW - HOP + self.fill] = x[0];
-            self.inp[1][WINDOW - HOP + self.fill] = x[1];
-            out.copy_from_slice(&self.ready[self.fill * BED..][..BED]);
-            self.fill += 1;
+        let frames = (stereo.len() / 2).min(bed.len() / BED);
+        let mut at = 0;
+        while at < frames {
+            // Up to the end of the current hop at once.
+            let n = (HOP - self.fill).min(frames - at);
+            let i = WINDOW - HOP + self.fill;
+            let [l, r] = &mut self.inp;
+            for ((x, l), r) in stereo[2 * at..2 * (at + n)].chunks_exact(2).zip(&mut l[i..i + n]).zip(&mut r[i..i + n]) {
+                (*l, *r) = (x[0], x[1]);
+            }
+            bed[BED * at..BED * (at + n)].copy_from_slice(&self.ready[BED * self.fill..BED * (self.fill + n)]);
+            (self.fill, at) = (self.fill + n, at + n);
             if self.fill == HOP {
                 self.fill = 0;
                 self.hop(s);
@@ -82,59 +112,70 @@ impl Upmix3d {
         }
     }
 
-    /// One STFT frame over `inp`: steer, overlap-add, and refill `ready` with the next HOP frames.
+    /// One STFT frame over `inp`: analyse and steer into the next `spec` and `gain`, then (when on)
+    /// synthesise it.
     // lean: no zero padding, so per-bin gains wrap in time within the frame (pre-echo on transients); zero-pad to 2×WINDOW if cymbals or applause smear
     fn hop(&mut self, s: f32) {
-        let Upmix3d { fft, win, alpha, cut, inp, ready, acc, spec, pll, prr, plr, gain, xr, xi, .. } = self;
-        let [lr, li, rr, ri] = spec;
-        for i in 0..WINDOW {
-            (lr[i], li[i], rr[i], ri[i]) = (inp[0][i] * win[i], 0.0, inp[1][i] * win[i], 0.0);
+        self.cur = 1 - self.cur;
+        self.hops = (self.hops + 1).min(2);
+        let Upmix3d { fft, win, alpha, cut, inp, spec, pll, prr, plr, gain, cur, t, .. } = self;
+        let [lr, li, rr, ri] = &mut spec[*cur];
+        for (x, (re, im)) in inp.iter().zip([(lr, li), (rr, ri)]) {
+            for ((t, x), w) in t.iter_mut().zip(x).zip(win.iter()) {
+                *t = x * w;
+            }
+            fft.forward(t, re, im);
         }
-        fft.forward(lr, li);
-        fft.forward(rr, ri);
-        let [gf, gc, gs] = gain;
-        for k in 0..BINS {
-            pll[k] += *alpha * (lr[k] * lr[k] + li[k] * li[k] - pll[k]);
-            prr[k] += *alpha * (rr[k] * rr[k] + ri[k] * ri[k] - prr[k]);
-            plr[k] += *alpha * (lr[k] * rr[k] + li[k] * ri[k] - plr[k]);
-            if !(pll[k] + prr[k] + plr[k]).is_finite() {
-                (pll[k], prr[k], plr[k]) = (0.0, 0.0, 0.0); // overflowed: forget rather than poison forever
-            }
-            // lean: hard edge between unsteered and steered bins; taper over an octave if bass sounds split between front and centre
-            if k < *cut {
-                (gf[k], gc[k], gs[k]) = (1.0, 0.0, 0.0);
-                continue;
-            }
-            let norm = (pll[k] * prr[k] + EPS).sqrt();
-            let (phi, psi) = ((plr[k].max(0.0) / norm).min(1.0), ((-plr[k]).max(0.0) / norm).min(1.0));
-            let p = (prr[k] - pll[k]) / (pll[k] + prr[k] + EPS);
+        let [lr, li, rr, ri] = &spec[*cur];
+        let [gf, gc, gs] = &mut gain[*cur];
+        let powers = pll.iter_mut().zip(prr.iter_mut()).zip(plr.iter_mut());
+        for (((pl, pr), px), ((a, b), (c, d))) in powers.zip(lr.iter().zip(li).zip(rr.iter().zip(ri))) {
+            let (l, r, x) = (*pl + *alpha * (a * a + b * b - *pl), *pr + *alpha * (c * c + d * d - *pr), *px + *alpha * (a * c + b * d - *px));
+            let ok = (l + r + x).is_finite(); // overflowed: forget rather than poison forever
+            (*pl, *pr, *px) = if ok { (l, r, x) } else { (0.0, 0.0, 0.0) };
+        }
+        // lean: hard edge between unsteered and steered bins; taper over an octave if bass sounds split between front and centre
+        let cut = *cut;
+        (gf[..cut].fill(1.0), gc[..cut].fill(0.0), gs[..cut].fill(0.0));
+        let gains = gf[cut..].iter_mut().zip(&mut gc[cut..]).zip(&mut gs[cut..]);
+        for (((gf, gc), gs), ((&pl, &pr), &px)) in gains.zip(pll[cut..].iter().zip(&prr[cut..]).zip(&plr[cut..])) {
+            let norm = (pl * pr + EPS).sqrt();
+            let (phi, psi) = ((px.max(0.0) / norm).min(1.0), ((-px).max(0.0) / norm).min(1.0));
+            let p = (pr - pl) / (pl + pr + EPS);
             // A hard-panned source is primary, not ambient (PCA share; = φ when the channels are balanced).
             // Anti-phase content (ψ) is ambient even when panned: C's L + R would cancel it.
             let phi = (p * p * (1.0 - psi * psi) + (1.0 - p * p) * phi * phi).sqrt().min(1.0);
             let c = 1.0 - p.abs();
-            gf[k] = (1.0 - s * (phi * c + (1.0 - phi) * 0.5)).max(0.0).sqrt();
-            gc[k] = s * (phi * c).sqrt() * 0.7071;
-            gs[k] = s * ((1.0 - phi) * 0.5).sqrt();
+            *gf = (1.0 - s * (phi * c + (1.0 - phi) * 0.5)).max(0.0).sqrt();
+            *gc = s * (phi * c).sqrt() * 0.7071;
+            *gs = s * ((1.0 - phi) * 0.5).sqrt();
         }
+        for x in inp.iter_mut() {
+            x.copy_within(HOP.., 0);
+        }
+        if self.synth {
+            self.synthesise(self.cur);
+        }
+    }
+
+    /// Frame `b` of `spec` and `gain` into the overlap-add, and the next HOP frames into `ready`.
+    fn synthesise(&mut self, b: usize) {
+        let Upmix3d { fft, win, ready, acc, spec, gain, t, xr, xi, .. } = self;
+        let [lr, li, rr, ri] = &spec[b];
         for ((ch, row, wl, wr), acc) in OUT.into_iter().zip(acc.iter_mut()) {
-            let g: &[f32] = [&gf[..], &gc[..], &gs[..]][row];
-            for k in 0..WINDOW {
-                let gk = g[if k < BINS { k } else { WINDOW - k }]; // real gains keep the spectrum Hermitian
-                xr[k] = gk * (wl * lr[k] + wr * rr[k]);
-                xi[k] = gk * (wl * li[k] + wr * ri[k]);
+            let g: &[f32] = &gain[b][row];
+            for ((((xr, xi), g), (lr, li)), (rr, ri)) in xr.iter_mut().zip(xi.iter_mut()).zip(g).zip(lr.iter().zip(li)).zip(rr.iter().zip(ri)) {
+                (*xr, *xi) = (g * (wl * lr + wr * rr), g * (wl * li + wr * ri));
             }
-            fft.inverse(xr, xi);
-            for i in 0..WINDOW {
-                acc[i] += xr[i] * win[i];
+            fft.inverse(xr, xi, t); // real gains keep the spectrum Hermitian, so the output is real
+            for ((a, t), w) in acc.iter_mut().zip(t.iter()).zip(win.iter()) {
+                *a += t * w;
             }
             for j in 0..HOP {
                 ready[j * BED + ch] = acc[j];
             }
             acc.copy_within(HOP.., 0);
             acc[WINDOW - HOP..].fill(0.0);
-        }
-        for x in inp.iter_mut() {
-            x.copy_within(HOP.., 0);
         }
     }
 }
@@ -294,6 +335,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn synthesis_back_on_is_bit_exact() {
+        let (a, b) = (speech(5), noise(6));
+        let st = stereo(&a, &a.iter().zip(&b).map(|(s, n)| 0.6 * s + 0.4 * n).collect::<Vec<f32>>());
+        // Synthesis off for some 480-frame blocks: one block alone (within one hop), across a reset
+        // (back on one hop after it), and through a reset back on before its first hop.
+        let off = |k: usize| matches!(k, 3..=9 | 20 | 39..=41 | 60..=70);
+        let run = |gate: bool| {
+            let mut u = Upmix3d::new(FS);
+            let mut bed = vec![7.0; st.len() / 2 * BED];
+            for (k, (s, b)) in st.chunks(960).zip(bed.chunks_mut(480 * BED)).enumerate() {
+                if k == 40 || k == 70 {
+                    u.reset();
+                }
+                u.set_synthesis(!(gate && off(k)));
+                u.process(s, 0.9, b);
+            }
+            bed
+        };
+        let (base, gated) = (run(false), run(true));
+        assert!(base.iter().any(|v| v.abs() > 0.1));
+        for (k, (x, y)) in base.chunks(480 * BED).zip(gated.chunks(480 * BED)).enumerate().filter(|(k, _)| !off(*k)) {
+            assert!(x.iter().zip(y).all(|(x, y)| x.to_bits() == y.to_bits()), "block {k} differs");
+        }
+    }
+
+    #[test]
     fn mono_goes_to_centre() {
         let s = shares(&mono());
         assert!(s[C] >= 0.85, "C {}", s[C]);
@@ -403,7 +470,8 @@ pub(crate) mod tests {
         let mut bed = vec![0.0; st.len() / 2 * BED];
         let before = ALLOCS.with(Cell::get);
         let mut at = 0;
-        for block in [1, 64, 480, 512, 4096, 7000] {
+        for (k, block) in [1, 64, 480, 512, 4096, 7000].into_iter().enumerate() {
+            u.set_synthesis(k != 3); // off for one block, then back on: the rebuild must not allocate either
             u.process(&st[2 * at..2 * (at + block)], 0.6, &mut bed[BED * at..BED * (at + block)]);
             at += block;
         }
