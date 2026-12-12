@@ -1275,16 +1275,56 @@ mod tests {
 
     #[test]
     fn night_change_does_not_click() {
-        // Night and dialogue switched on, part way, off and on again while a tone plays.
-        let at = [(100, 1.0, 1.0), (150, 0.4, 0.0), (170, 0.0, 1.0), (190, 1.0, 0.3), (250, 0.0, 0.0)];
-        let s = treated(&mut |e, b| at.iter().filter(|c| c.0 == b).for_each(|&(_, n, d)| (e.set_night(n), e.set_dialogue(d)).1), 3000.0);
-        // The engine's click bound, against the largest step of the same scenario untreated.
-        let base = treated(&mut |_, _| {}, 3000.0);
-        for (d, b) in s.devs.iter().zip(&base.devs) {
-            let (step, bound) = (max_step(d.left()), 1.5 * max_step(b.left()));
-            eprintln!("night change, slot {}: step {step} vs bound {bound}", d.id);
-            assert!(step <= bound, "slot {}: step {step}", d.id);
+        // One change at a time, 1 s apart: night 0 → 1, 1 → 0, then dialogue 0 → 1, 1 → 0.
+        let changes = [(100, "night 0 -> 1"), (200, "night 1 -> 0"), (300, "dialogue 0 -> 1"), (400, "dialogue 1 -> 0")];
+        let s = treated(
+            &mut |e, b| {
+                e.set_night(if (100..200).contains(&b) { 1.0 } else { 0.0 });
+                e.set_dialogue(if (300..400).contains(&b) { 1.0 } else { 0.0 });
+            },
+            5000.0,
+        );
+        let mut bad = Vec::new();
+        for d in &s.devs {
+            let l: Vec<f32> = d.left().collect();
+            let at = |ms: f64| ((ms * MS + T0 as f64 - d.rec_start) * d.rate / 1e9) as usize;
+            let step = |from: f64, to: f64| max_step(l[at(from)..at(to)].iter().copied());
+            for (b, name) in changes {
+                // Heard 60 ms plus the spatial window after capture; the ramp lasts 200 ms.
+                let h = b as f64 * 10.0 + BASE_MS + crate::upmix3d::WINDOW as f64 / 48.0;
+                let (before, inside, after) = (step(h - 250.0, h - 5.0), step(h - 5.0, h + 260.0), step(h + 300.0, h + 500.0));
+                let steady = before.max(after);
+                eprintln!(
+                    "{name}, slot {}: largest step in the transition {inside}, steady before {before}, after {after} (ratio {:.2})",
+                    d.id,
+                    inside / steady
+                );
+                bad.extend((inside > 1.5 * steady).then(|| format!("{name}, slot {}: step {inside} vs steady before {before}, after {after}", d.id)));
+            }
         }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    #[test]
+    fn night_lfe_is_cut_12_db() {
+        // A 50 Hz tone in the LFE only, below the threshold: night 1 trims it by 12 dB and nothing else.
+        let level = |night: f32| {
+            let mut s = sim(&[(48e3, 48e3, 0.0)]);
+            let mut m = ZERO;
+            m[0][3] = 1.0;
+            s.e.set_matrix(0, &m);
+            s.e.set_night(night);
+            let sig = sine(50.0, 0.03);
+            s.run(2000.0, &mut |e: &Engine, b: u64, t: u64| {
+                let v: Vec<f32> = (b * SB..(b + 1) * SB).flat_map(|n| [0.0, 0.0, 0.0, sig(n)[0], 0.0, 0.0]).collect();
+                e.push_bed(&v, t);
+            });
+            let tail: Vec<f32> = s.devs[0].left().skip(s.devs[0].rec.len() / 2 - 48_000).collect();
+            (tail.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / tail.len() as f64).sqrt()
+        };
+        let cut = 20.0 * (level(1.0) / level(0.0)).log10();
+        eprintln!("LFE at night 1: {cut:.3} dB");
+        assert!((cut + 12.0).abs() <= 0.5, "LFE {cut} dB");
     }
 
     #[test]
