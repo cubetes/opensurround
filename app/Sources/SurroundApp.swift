@@ -17,6 +17,13 @@ enum Launcher {
             }
             exit(MainActor.assumeIsolated { UISnapshots.run(dir: args[i + 1]) })   // no audio, no permissions, no saved settings
         }
+        if let i = args.firstIndex(of: "--show-ui") {
+            guard i + 1 < args.count else {
+                FileHandle.standardError.write(Data("usage: Surround --show-ui <number|screen-state> [--dark] [--largest]\n".utf8))
+                exit(1)
+            }
+            exit(MainActor.assumeIsolated { UISnapshots.show(name: args[i + 1], dark: args.contains("--dark"), largest: args.contains("--largest")) })
+        }
         if let i = args.firstIndex(of: "--play-file") { exit(playFile(args, at: i)) }
         if let i = args.firstIndex(of: "--run-seconds") {
             guard i + 1 < args.count, let seconds = Double(args[i + 1]), seconds > 0 else {
@@ -410,58 +417,13 @@ enum Launcher {
 
 struct SurroundApp: App {
     @State private var model = AppModel()
-    @Environment(\.openWindow) private var openWindow
 
     var body: some SwiftUI.Scene {
-        MenuBarExtra("Surround", systemImage: "hifispeaker.2") {
-            // lean: window style, because a Slider does not render reliably in a plain menu.
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle("Play on all speakers", isOn: $model.settings.running)
-                    .accessibilityLabel("Play on all speakers")
-                HStack {
-                    Text("Volume")
-                    Slider(value: $model.settings.master, in: 0...1)
-                        .accessibilityLabel("Master volume")
-                        .accessibilityValue("\(Int((model.settings.master * 100).rounded())) percent")
-                }
-                ScenePicker(model: model)
-                if model.settings.scene == .night {
-                    Text("Evens out loud moments and softens bass.").font(.caption).foregroundStyle(.secondary)
-                }
-                if let total = model.totalDelayMs {
-                    let text = "\(Int(total.rounded())) ms"
-                    HStack {
-                        Text("Total delay: \(text)")
-                        Spacer()
-                        Button("Copy") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(text, forType: .string)
-                        }
-                        .accessibilityLabel("Copy total delay")
-                    }
-                }
-                if let message = model.message {
-                    Text(message).fixedSize(horizontal: false, vertical: true)
-                    if model.showsCaptureHint {
-                        Button("Open System Settings") { model.openCaptureSettings() }
-                            .accessibilityLabel("Open audio capture settings")
-                    }
-                }
-                Divider()
-                Button("Open room…") {
-                    NSApp.activate()
-                    openWindow(id: "room")
-                }
-                .accessibilityLabel("Open room window")
-                Button("Open file…") {
-                    if model.openFile() { openWindow(id: "player") }
-                }
-                .accessibilityLabel("Play a film or music file")
-                Button("Quit") { NSApp.terminate(nil) }
-                    .accessibilityLabel("Quit Surround")
-            }
-            .padding(12)
-            .frame(width: 280)
+        // lean: window style, because a Slider does not render reliably in a plain menu.
+        MenuBarExtra {
+            MenuPopover(model: model)
+        } label: {
+            Image(systemName: model.menuBarSymbol).accessibilityLabel(model.menuBarLabel)
         }
         .menuBarExtraStyle(.window)
         roomWindow

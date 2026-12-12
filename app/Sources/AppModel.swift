@@ -10,6 +10,7 @@ final class AppModel {
         didSet {
             placeNewSpeakers()
             scheduleSave()
+            dismissedInfos.formIntersection(Set(allProblems.map(\.id)))   // an info that went away comes back un-dismissed, audio or not
             // A scene's value changed by hand: the scene becomes custom, the values stay. (Picking a scene changes `scene` itself.)
             if settings.scene != .custom, settings.scene == oldValue.scene, settings.sceneValues != oldValue.sceneValues {
                 settings.scene = .custom
@@ -69,7 +70,10 @@ final class AppModel {
     struct AudibleApp: Identifiable, Equatable {
         let bundleID: String
         let name: String
+        var icon: NSImage? = nil
+        var isRunning = true
         var id: String { bundleID }
+        static func == (a: AudibleApp, b: AudibleApp) -> Bool { a.bundleID == b.bundleID && a.name == b.name && a.isRunning == b.isRunning }   // not the icon: it is a new object each read
     }
 
     nonisolated static let noSpeakerMessage = "Tick at least one speaker in the Room window."
@@ -205,7 +209,7 @@ final class AppModel {
         let present = Set(devices.map(\.uid))
         let list = Problems.problems(from: Problems.Inputs(
             running: settings.running, startFailure: kind.startFailure, noSpeaker: kind.noSpeaker, captureSilent: showsCaptureHint,
-            lost: Array(lostDuringPlay), stuttering: stuttering, notHeard: Array(notHeard), micBlocked: showsMicHint,
+            lost: Array(lostDuringPlay.intersection(enabledUIDs(settings))), stuttering: stuttering, notHeard: Array(notHeard), micBlocked: showsMicHint,
             moved: settings.speakers.filter { $0.value.enabled && present.contains($0.key) && $0.value.isStale(listenerX: settings.listenerX, listenerY: settings.listenerY) }.map(\.key),
             noRear: noSurroundBehind && settings.upmixMode != 0,
             guessing: playing.contains { settings.speakers[$0]?.measuredLatencyMs == nil }, notice: kind.notice))
@@ -227,6 +231,40 @@ final class AppModel {
         // A speaker that fails to start while others play is still a start failure (design §3.9), not a notice.
         default: return message == startFailure || (message != waiting && !engineRunning) ? (message, nil, nil) : (nil, nil, message)
         }
+    }
+
+    /// A problem's words, with device names and wired or wireless looked up here.
+    func copy(of problem: Problem, popover: Bool) -> Problem.Copy {
+        problem.copy(popover: popover, name: speakerName, wireless: { uid in devices.first { $0.uid == uid }?.isWireless ?? false })
+    }
+
+    /// The status line of the popover and the Room window (design §3.2.1).
+    var statusLine: String {
+        let linedUp = playing.allSatisfy { uid in
+            guard let s = settings.speakers[uid] else { return false }
+            return s.measuredLatencyMs != nil && !s.isStale(listenerX: settings.listenerX, listenerY: settings.listenerY)
+        }
+        return Problems.statusLine(running: settings.running, liningUp: calibrating, file: player?.fileName, playing: playing.count, linedUp: linedUp)
+    }
+
+    /// VoiceOver label of the menu bar icon (design §3.1).
+    var menuBarLabel: String {
+        Problems.menuBarLabel(running: settings.running, playing: playing.count,
+                              attention: problems.first(where: \.marksMenuBar).map { copy(of: $0, popover: true).title })
+    }
+
+    /// Picking a scene writes its whole value set in one write: one save, one engine sync.
+    func choose(_ scene: Scene) {
+        var copy = settings
+        copy.choose(scene)
+        settings = copy
+    }
+
+    /// "Try Again" on a start failure: forget the failure and start what is wanted once more.
+    func tryAgain() {
+        message = nil; startFailure = nil
+        clearFailure()
+        apply()
     }
 
     /// The user closed an info banner, or a "disconnected" banner.
@@ -368,7 +406,7 @@ final class AppModel {
     }
 
     /// A speaker's name for a message: the device's, else the one last seen, else `uid` itself.
-    private func speakerName(_ uid: String) -> String {
+    func speakerName(_ uid: String) -> String {
         devices.first { $0.uid == uid }?.name ?? settings.speakers[uid]?.name ?? uid
     }
 
@@ -786,13 +824,20 @@ final class AppModel {
         let ids = SystemTap.appIDs(of: SystemTap.audioProcesses().filter { $0.pid != own }.map(\.bundleID).filter { !$0.isEmpty }) { id in
             NSRunningApplication.runningApplications(withBundleIdentifier: id).contains { $0.activationPolicy == .regular }
         }
-        let apps = ids.map { AudibleApp(bundleID: $0, name: Self.appName($0)) }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let apps = ids.map { AudibleApp(bundleID: $0, name: Self.appName($0), icon: Self.appIcon($0)) }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         if apps != audibleApps { audibleApps = apps }
     }
 
     /// The chooser's rows: apps with sound now, plus chosen ones that are not running (so they can be unticked).
     var appChoices: [AudibleApp] {
-        audibleApps + settings.captureApps.filter { id in !audibleApps.contains { $0.bundleID == id } }.map { AudibleApp(bundleID: $0, name: Self.appName($0)) }
+        (audibleApps + settings.captureApps.filter { id in !audibleApps.contains { $0.bundleID == id } }
+            .map { AudibleApp(bundleID: $0, name: Self.appName($0), icon: Self.appIcon($0), isRunning: false) })
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private static func appIcon(_ bundleID: String) -> NSImage? {
+        if let icon = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.icon { return icon }
+        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID).map { NSWorkspace.shared.icon(forFile: $0.path) }
     }
 
     private static func appName(_ bundleID: String) -> String {
@@ -1237,8 +1282,8 @@ final class AppModel {
     }
 }
 
-/// True inside the unit-test host, and for `--render-ui`: no saved settings are read or written and no audio starts.
-let isUnitTestHost = ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil || CommandLine.arguments.contains("--render-ui")
+/// True inside the unit-test host, and for `--render-ui` and `--show-ui`: no saved settings are read or written and no audio starts.
+let isUnitTestHost = ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil || CommandLine.arguments.contains("--render-ui") || CommandLine.arguments.contains("--show-ui")
 
 /// Sets every speaker's 12-float matrix, added delay and, when `eqDb` is given (ten gains per speaker, in order),
 /// tone correction. Returns what `AppModel.delays` computed.

@@ -286,6 +286,41 @@ enum Problems {
     /// The meter's hold at 15 Hz (design §6.3): instant rise, then 0.858 a step, which is 20 dB a second.
     static func held(peak: Float, previous: Float) -> Float { max(peak, previous * 0.858) }
 
+    // MARK: popover words
+
+    /// The popover's status line (design §3.2.1): the first condition that matches.
+    static func statusLine(running: Bool, liningUp: Bool, file: String?, playing: Int, linedUp: Bool) -> String {
+        if !running { return "Off — your Mac plays sound as usual." }
+        if liningUp { return "Lining up speakers…" }
+        if let file { return "Playing “\(file)”" }
+        if playing == 0 { return "On, but no speaker is playing" }
+        return "Playing on \(playing) speaker\(playing == 1 ? "" : "s") · " + (linedUp ? "Lined up" : "Timing is the Mac’s guess")
+    }
+
+    /// The menu bar icon's VoiceOver label (design §3.1). `attention` is the title of the problem that marks the icon.
+    static func menuBarLabel(running: Bool, playing: Int, attention: String?) -> String {
+        if !running { return "Surround, off" }
+        if let attention { return "Surround, needs attention: \(attention)" }
+        return playing == 0 ? "Surround, on" : "Surround, on, playing on \(playing) speaker\(playing == 1 ? "" : "s")"
+    }
+
+    /// The "Sound from" row's value (design §3.7): nothing chosen is everything.
+    static func sourceText(_ names: [String]) -> String {
+        guard let first = names.first else { return "Everything" }
+        return names.count == 1 ? first : "\(first) and \(names.count - 1) more"
+    }
+
+    /// A speaker row's VoiceOver value (design §5.6). A playing speaker with no sound says so.
+    static func rowValue(_ state: SpeakerState, playing: Bool, silent: Bool) -> String {
+        switch state {
+        case .stuttering(let n): return "Stuttering, \(n) dropouts in the last minute"
+        case .measured, .guess:
+            guard playing else { return state.words }
+            return silent ? "Silent" : "Playing, " + (state == .measured ? "lined up" : state.words)
+        default: return state.words
+        }
+    }
+
     // MARK: where and what
 
     private static func metres(_ v: Float) -> String { String(format: "%.1f", v) }

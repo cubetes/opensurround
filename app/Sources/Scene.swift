@@ -27,6 +27,27 @@ extension Scene {
     }
 
     var title: String { rawValue.capitalized }
+
+    /// The one-line helper under the scene picker (design §3.2.2).
+    var helper: String {
+        switch self {
+        case .film: "Clearer voices and full surround."
+        case .music: "Wide, natural sound with gentle surround."
+        case .game: "Wired speakers only, so sound is less late."
+        case .night: "Evens out loud moments and softens bass."
+        case .custom: "Your own settings. Pick a scene to reset them."
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .film: "film"
+        case .music: "music.note"
+        case .game: "gamecontroller.fill"
+        case .night: "moon.fill"
+        case .custom: "slider.horizontal.3"
+        }
+    }
 }
 
 extension Scene {

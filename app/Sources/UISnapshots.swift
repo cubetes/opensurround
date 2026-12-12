@@ -19,17 +19,18 @@ enum UISnapshots {
         override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
     }
 
-    /// `root` in a real window (its toolbar and inspector are real AppKit), drawn at 2x. `size` is the content size in points.
+    /// `root` in a real window (its toolbar and inspector are real AppKit), drawn at 2x. `size` is the content size in points;
+    /// a height of 0 fits the content. Untitled: just the content, no title bar (the popover).
     /// `ImageRenderer` cannot draw sliders, text fields or pop-ups on macOS; a hosted window can.
-    static func render<V: View>(_ root: V, size: CGSize, appearance: NSAppearance.Name) -> NSBitmapImageRep? {
+    static func render<V: View>(_ root: V, size: CGSize, appearance: NSAppearance.Name, titled: Bool = true) -> NSBitmapImageRep? {
         let host = NSHostingController(rootView: root)
         host.sceneBridgingOptions = [.toolbars, .title]
         let window = OffscreenWindow(contentViewController: host)
-        window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
+        window.styleMask = titled ? [.titled, .closable, .resizable, .miniaturizable] : [.borderless]
         window.isReleasedWhenClosed = false   // the `defer` below closes it; ARC owns it
         window.appearance = NSAppearance(named: appearance)
         host.view.appearance = NSAppearance(named: appearance)
-        window.setContentSize(size)
+        window.setContentSize(CGSize(width: size.width, height: size.height > 0 ? size.height : host.view.fittingSize.height))
         window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
         window.orderFrontRegardless()   // a window that was never ordered in lays out no toolbar
         defer { window.close() }
@@ -37,29 +38,31 @@ enum UISnapshots {
             RunLoop.current.run(until: Date().addingTimeInterval(0.15))
             window.contentView?.superview?.layoutSubtreeIfNeeded()
         }
-        guard let frameView = window.contentView?.superview else { return nil }
-        let bounds = frameView.bounds
+        guard let captured = window.contentView?.superview else { return nil }   // the frame view: it draws the window's background
+        let bounds = captured.bounds
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(bounds.width * 2), pixelsHigh: Int(bounds.height * 2),
                                          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                          colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
         rep.size = bounds.size   // 2 pixels per point
-        frameView.cacheDisplay(in: bounds, to: rep)
+        captured.cacheDisplay(in: bounds, to: rep)
         return rep
     }
 
-    /// The sample room of design §7.2.
+    /// The sample room of design §7.2: Film, Onyx stuttering.
     static func sample() -> AppModel.SampleState {
         var nextID: AudioDeviceID = 100   // fixed ids: the same sample every run
-        func dev(_ uid: String, _ name: String, _ transport: UInt32) -> AudioDevice {
+        func dev(_ uid: String, _ name: String, _ transport: UInt32, input: Bool = false) -> AudioDevice {
             nextID += 1
-            return AudioDevice(id: nextID, uid: uid, name: name, outputChannels: 2, inputChannels: 0,
+            return AudioDevice(id: nextID, uid: uid, name: name, outputChannels: input ? 0 : 2, inputChannels: input ? 1 : 0,
                         sampleRate: 48000, transport: transport, reportedLatencyMs: 90, inputLatencyMs: 0)
         }
         var s = AppModel.SampleState()
         s.settings.roomWidth = 4.5; s.settings.roomDepth = 4; s.settings.listenerX = 0; s.settings.listenerY = -0.2
         s.settings.choose(.film)
         s.settings.running = true; s.settings.onboarded = true
-        let when = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        s.settings.micUID = "iphone"
+        s.settings.captureApps = ["com.spotify.client"]
+        let when = Calendar.current.date(bySettingHour: 14, minute: 2, second: 0, of: Date()) ?? Date()   // lined up today at 14:02
         func sp(_ x: Float, _ y: Float, _ w: Float, bass: Bool, ms: Float, eq: [Float]) -> SpeakerSettings {
             SpeakerSettings(enabled: true, x: x, y: y, width: w, hasBass: bass, measuredLatencyMs: ms, placed: true, eqDb: eq,
                             calibratedAt: when, calibratedDistance: hypot(x, y + 0.2))
@@ -76,6 +79,12 @@ enum UISnapshots {
                      dev("stage", "Creative Stage", kAudioDeviceTransportTypeBluetooth),
                      dev("tv", "LG OLED TV — HDMI Audio Output, Living Room", kAudioDeviceTransportTypeHDMI),
                      dev("usb", "USB Audio Device", kAudioDeviceTransportTypeUSB)]
+        s.inputs = [dev("iphone", "iPhone Microphone", kAudioDeviceTransportTypeUnknown, input: true)]
+        func app(_ id: String, _ name: String) -> AppModel.AudibleApp {
+            let icon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id).map { NSWorkspace.shared.icon(forFile: $0.path) }
+            return AppModel.AudibleApp(bundleID: id, name: name, icon: icon, isRunning: true)
+        }
+        s.audibleApps = [app("com.apple.Music", "Music"), app("com.apple.Safari", "Safari"), app("com.spotify.client", "Spotify")]
         s.running = true
         s.playing = ["dell", "mba", "onyx", "stage"]
         s.levels = ["dell": 0.62, "mba": 0.48, "onyx": 0.20, "stage": 0.71]
@@ -91,8 +100,110 @@ enum UISnapshots {
         return s
     }
 
+    /// The two files of design §7.2.
+    static let longNight = AppModel.PlayerState(fileName: "The Long Night.mp4", sourceChannels: 6, channels: 6, hasVideo: true,
+                                                isPlaying: true, position: 12 * 60 + 4, duration: 3600 + 48 * 60 + 30)
+    static let nightDrive = AppModel.PlayerState(fileName: "Night Drive.m4a", sourceChannels: 2, channels: 2, hasVideo: false,
+                                                 isPlaying: true, position: 42, duration: 3 * 60 + 58)
+
+    // MARK: state variants (each says only what differs from the base)
+
+    /// Healthy: nobody stutters, scene Music.
+    private static func healthy(_ s: inout AppModel.SampleState) {
+        s.dropoutsLastMinute = [:]; s.underruns = [:]; s.settings.choose(.music)
+    }
+
+    private static func off(_ s: inout AppModel.SampleState) {
+        s.settings.running = false; s.running = false
+        s.playing = []; s.levels = [:]; s.roles = [:]; s.totalDelayMs = nil; s.hasHeardSound = false
+        s.dropoutsLastMinute = [:]; s.underruns = [:]
+    }
+
+    private static func captureBlocked(_ s: inout AppModel.SampleState) {
+        s.showsCaptureHint = true; s.message = AppModel.captureHint; s.hasHeardSound = false
+        s.levels = s.levels.mapValues { _ in 0 }
+    }
+
+    private static func nobodyTicked(_ s: inout AppModel.SampleState) {
+        for uid in s.settings.speakers.keys { s.settings.speakers[uid]?.enabled = false }
+        s.playing = []; s.levels = [:]; s.roles = [:]; s.totalDelayMs = nil; s.dropoutsLastMinute = [:]; s.underruns = [:]
+        s.message = AppModel.noSpeakerMessage
+    }
+
+    private static func game(_ s: inout AppModel.SampleState) {   // the two Bluetooth speakers are paused, so the delay drops
+        s.settings.choose(.game)
+        s.playing = ["dell", "mba"]
+        s.levels = s.levels.filter { s.playing.contains($0.key) }; s.roles = s.roles.filter { s.playing.contains($0.key) }
+        s.dropoutsLastMinute = [:]; s.underruns = [:]
+        s.totalDelayMs = 92
+    }
+
+    // MARK: the table
+
+    /// One picture: its place in the list, what it shows, how it is drawn.
+    struct Shot {
+        var number: Int
+        var screen: String
+        var state: String
+        var appearance: String   // light, dark, contrast
+        var textSize: String     // std, largest
+        var size: CGSize         // content size in points; height 0 fits the content
+        var titled = true
+        var sample: () -> AppModel.SampleState
+        var view: (AppModel) -> AnyView
+
+        var file: String { String(format: "%02d-%@-%@-%@-%@.png", number, screen, state, appearance, textSize) }
+        var entry: Entry { Entry(file: file, screen: screen, state: state, appearance: appearance, textSize: textSize) }
+    }
+
+    private typealias Edit = @MainActor (inout AppModel.SampleState) -> Void
+
+    private static func popover(_ n: Int, _ state: String, _ appearance: String, _ textSize: String = "std", sourcesOpen: Bool = false,
+                                edits: [Edit] = []) -> Shot {
+        Shot(number: n, screen: "popover", state: state, appearance: appearance, textSize: textSize, size: CGSize(width: 340, height: 0),
+             titled: false, sample: { var s = sample(); for e in edits { e(&s) }; return s },
+             view: { AnyView(MenuPopover(model: $0, sourcesOpen: sourcesOpen)) })
+    }
+
+    private static func icons(_ n: Int, _ appearance: String) -> Shot {
+        Shot(number: n, screen: "menubar", state: "icons", appearance: appearance, textSize: "std", size: CGSize(width: 240, height: 64),
+             titled: false, sample: { AppModel.SampleState() }, view: { _ in AnyView(MenuBarIcons(dark: appearance == "dark")) })
+    }
+
+    /// Design §7.3, rows 01 to 12 so far.
+    static let table: [Shot] = [
+        icons(1, "light"),
+        icons(2, "dark"),
+        popover(3, "off", "light", edits: [off]),
+        popover(4, "on", "light", edits: [healthy]),
+        popover(5, "on", "dark", edits: [healthy]),
+        popover(6, "stutter", "light"),
+        popover(7, "capture", "dark", edits: [captureBlocked]),
+        popover(8, "nospeaker", "light", edits: [nobodyTicked]),
+        popover(9, "source", "light", sourcesOpen: true, edits: [healthy]),
+        popover(10, "file", "light", edits: [healthy, { $0.player = longNight }]),
+        popover(11, "game", "dark", edits: [game]),
+        popover(12, "on", "light", "largest"),
+    ]
+
+    /// The shot a `--show-ui` argument names: its number ("04"), its `screen-state` ("popover-on", the first), or its file name.
+    static func shot(named name: String) -> Shot? {
+        table.first { String(format: "%02d", $0.number) == name || "\($0.screen)-\($0.state)" == name || $0.file == name }
+    }
+
+    private static let appearances: [String: NSAppearance.Name] = ["light": .aqua, "dark": .darkAqua, "contrast": .accessibilityHighContrastAqua]
+
+    /// A shot's model: its sample, at its text size.
+    private static func model(for shot: Shot, textScale: Double) -> AppModel {
+        var s = shot.sample()
+        s.settings.textScale = textScale
+        return AppModel(sample: s)
+    }
+
+    private static func textScale(_ size: String) -> Double { size == "largest" ? 1.4 : 1.0 }
+
     /// `index.json` and the PNGs in `dir`. Returns the exit code.
-    static func run(dir: String) -> Int32 {
+    static func run(dir: String, shots: [Shot] = table) -> Int32 {
         NSApplication.shared.setActivationPolicy(.accessory)
         let url = URL(fileURLWithPath: dir, isDirectory: true)
         do { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) } catch {
@@ -101,67 +212,67 @@ enum UISnapshots {
         }
         var index: [Entry] = []
         var failed = false
-        for (appearance, name) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
-            for (scale, size, window) in [(1.0, "std", CGSize(width: 1120, height: 720)), (1.4, "largest", CGSize(width: 1280, height: 800))] {
-                let file = "01-proof-split-inspector-\(name)-\(size).png"
-                let model = AppModel(sample: sample())
-                guard let rep = render(ProofScreen(model: model, scale: scale), size: window, appearance: appearance),
-                      let png = rep.representation(using: .png, properties: [:]),
-                      (try? png.write(to: url.appendingPathComponent(file))) != nil else { failed = true; continue }
-                index.append(Entry(file: file, screen: "proof", state: "split-inspector", appearance: name, textSize: size))
-            }
+        for shot in shots {
+            let m = model(for: shot, textScale: textScale(shot.textSize))
+            guard let rep = render(shot.view(m), size: shot.size, appearance: appearances[shot.appearance] ?? .aqua, titled: shot.titled),
+                  let png = rep.representation(using: .png, properties: [:]),
+                  (try? png.write(to: url.appendingPathComponent(shot.file))) != nil else { failed = true; continue }
+            index.append(shot.entry)
         }
         let json = try? JSONEncoder().encode(index)
         try? json?.write(to: url.appendingPathComponent("index.json"))
         return failed ? 1 : 0
     }
+
+    /// `--show-ui <name> [--dark] [--largest]`: the shot in one ordinary window, until it is closed or the app quits.
+    /// Same sample, same guard as `run`: no audio, no microphone, no permission request, no saved settings.
+    static func show(name: String, dark: Bool, largest: Bool) -> Int32 {
+        guard let shot = shot(named: name) else {
+            FileHandle.standardError.write(Data("Surround: no picture called \(name); try 04, popover-on or a file name from --render-ui.\n".utf8))
+            return 1
+        }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        let scale = largest ? 1.4 : textScale(shot.textSize)
+        let host = NSHostingController(rootView: shot.view(model(for: shot, textScale: scale)))
+        host.sceneBridgingOptions = [.toolbars, .title]
+        let window = NSWindow(contentViewController: host)
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.title = shot.file
+        window.appearance = NSAppearance(named: dark ? .darkAqua : appearances[shot.appearance] ?? .aqua)
+        window.setContentSize(CGSize(width: shot.size.width, height: shot.size.height > 0 ? shot.size.height : host.view.fittingSize.height))
+        window.center()
+        window.isReleasedWhenClosed = false
+        let closing = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { _ in
+            MainActor.assumeIsolated { NSApp.terminate(nil) }
+        }
+        window.makeKeyAndOrderFront(nil)
+        app.activate()
+        app.run()
+        NotificationCenter.default.removeObserver(closing)
+        return 0
+    }
 }
 
-/// The proof screen: a split view with a sidebar, toolbar and inspector, and one of each control the design uses.
-struct ProofScreen: View {
-    @Bindable var model: AppModel
-    var scale: Double
-    @State private var selection: String? = "dell"
-
-    private var name: Binding<String> {
-        Binding(get: { model.settings.speakers[selection ?? ""]?.name ?? "Dell U2724DE" },
-                set: { model.settings.speakers[selection ?? ""]?.name = $0 })
-    }
+/// Design §3.8: the three menu bar symbols at 16 pt on a strip coloured like the menu bar, each with its state word below.
+struct MenuBarIcons: View {
+    var dark: Bool
 
     var body: some View {
-        NavigationSplitView {
-            List(model.devices, selection: $selection) { d in
-                Label(d.name, systemImage: d.isBluetooth ? "hifispeaker" : "speaker.wave.2").tag(d.uid)
+        let strip = dark ? Color(red: 0x2B / 255, green: 0x2B / 255, blue: 0x2B / 255) : Color(red: 0xF6 / 255, green: 0xF6 / 255, blue: 0xF6 / 255)
+        let states = [("Off", Problems.menuBarSymbol(running: false, problems: [])),
+                      ("On", Problems.menuBarSymbol(running: true, problems: [])),
+                      ("Problem", Problems.menuBarSymbol(running: true, problems: [.lost("x")]))]
+        VStack(spacing: 8) {
+            HStack(spacing: 0) {
+                ForEach(states, id: \.0) { Image(systemName: $0.1).font(.system(size: 16)).frame(maxWidth: .infinity) }
             }
-            .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 300)
-        } detail: {
-            VStack(spacing: 8) {
-                Image(systemName: "person.crop.circle").font(.system(size: 48))
-                Text("Room plan goes here").font(.system(size: 17 * scale, weight: .bold))
-                Text("Listener at the centre. \(model.playing.count) speakers playing.")
+            .frame(height: 24)
+            .background(strip)
+            HStack(spacing: 0) {
+                ForEach(states, id: \.0) { Text($0.0).textStyle(.caption).foregroundStyle(Style.helper).frame(maxWidth: .infinity) }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .inspector(isPresented: .constant(true)) {
-            Form {
-                Section("Speaker") {
-                    Slider(value: $model.settings.master, in: 0...1) { Text("Volume") }
-                    Picker("Mode", selection: $model.settings.upmixMode) {
-                        Text("Stereo").tag(0); Text("Ambience").tag(1); Text("3D").tag(2)
-                    }
-                    Toggle("Match tone", isOn: $model.settings.matchTone)
-                    TextField("Name", text: name)
-                }
-            }
-            .formStyle(.grouped)
-            .inspectorColumnWidth(min: 280, ideal: 300, max: 360)
-        }
-        .toolbar {
-            ToolbarItem(placement: .navigation) { Toggle("Surround", isOn: $model.settings.running).toggleStyle(.switch) }
-            ToolbarItem { Button("Line Up…", systemImage: "waveform") {} }
-            ToolbarItem { Button("Add", systemImage: "plus") {} }
-        }
-        .navigationTitle("Room")
-        .font(.system(size: 13 * scale))
+        .frame(width: 240, height: 64, alignment: .top)
     }
 }
