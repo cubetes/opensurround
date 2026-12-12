@@ -37,13 +37,16 @@ pub struct NightMode {
     k_lim: f32,          // limiter release, per frame
     step: f32,           // amount change per frame
     w: (f64, f64),       // shelf corner: sin, cos
-    amount: f32,         // in effect
+    pos: usize,          // frames into the current step, carried across calls
+    amount: f32,         // at the end of the current step
     p: f32,              // mean square of the loudest channel
     r: f32,              // compressor gain in dB at amount 1 (≤ 0)
-    g: [f32; BED],       // linear gain per channel at the end of the last step
+    g0: [f32; BED],      // linear gain per channel at the start of the current step
+    g: [f32; BED],       // and at its end
+    lfe2: f32,           // the LFE's squared trim, its weight in the detector
     lim: f32,            // limiter gain at amount 1 (≤ 1)
     c: [f64; 5],         // shelf for `amount`: b0 b1 b2 a1 a2
-    z: [[f64; 2]; BED],  // shelf state per channel
+    z: [[f64; 2]; BED],  // shelf state per channel (LFE's unused)
 }
 
 impl NightMode {
@@ -57,10 +60,13 @@ impl NightMode {
             k_lim: k(RELEASE_S, 1.0),
             step: (1.0 / (RAMP_S * rate)) as f32,
             w: (w.sin(), w.cos()),
+            pos: 0,
             amount: 0.0,
             p: 0.0,
             r: 0.0,
+            g0: [1.0; BED],
             g: [1.0; BED],
+            lfe2: 1.0,
             lim: 1.0,
             c: [1.0, 0.0, 0.0, 0.0, 0.0],
             z: [[0.0; 2]; BED],
@@ -71,7 +77,8 @@ impl NightMode {
 
     /// Forget all history; the next non-zero amount ramps in from a bypass.
     fn reset(&mut self) {
-        (self.amount, self.p, self.r, self.g, self.lim, self.z) = (0.0, 1e-25, 0.0, [1.0; BED], 1.0, [[0.0; 2]; BED]);
+        (self.pos, self.amount, self.p, self.r, self.lim) = (0, 0.0, 1e-25, 0.0, 1.0);
+        (self.g0, self.g, self.lfe2, self.z) = ([1.0; BED], [1.0; BED], 1.0, [[0.0; 2]; BED]);
         self.c = self.shelf(0.0);
     }
 
@@ -92,61 +99,79 @@ impl NightMode {
 
     /// amount 0..=1. At 1: threshold −30 dBFS (RMS, 10 ms), ratio 4:1, attack 10 ms, release 250 ms,
     /// no make-up (loudness only ever cuts), then a limiter at −1 dBFS; low shelf −9 dB at 120 Hz on
-    /// every channel; LFE −12 dB. At 0: bit-exact bypass. In between: parameters interpolate linearly
-    /// in dB (the limiter's gain linearly). `amount` is a target, reached over 200 ms for 0 → 1.
-    /// The detector sees the bed before the shelf, so bass is compressed like everything else.
+    /// every channel but LFE; LFE −12 dB. At 0: bit-exact bypass. In between: parameters interpolate
+    /// linearly in dB (the limiter's gain linearly). `amount` is a target, reached over 200 ms for 0 → 1.
+    /// The detector sees the bed before the shelf, so bass is compressed like everything else, and the
+    /// LFE at the level its trim leaves it. Everything but the per-sample work happens once every 32
+    /// frames, wherever the calls split them, so the output does not depend on how pushes are sized.
     /// A sample that is not finite or beyond ±1e6 counts as 0.
     pub fn process(&mut self, bed: &mut [f32], amount: f32) {
         let want = amount01(amount);
-        if self.amount == 0.0 && want == 0.0 {
-            return;
-        }
-        for blk in bed.chunks_mut(SUB * BED) {
-            let frames = blk.len() / BED;
-            let a = toward(self.amount, want, self.step * frames as f32);
-            if a != self.amount {
-                self.c = self.shelf(a);
-            }
-            // Gain computer from the level so far: one step behind (≤ 0.7 ms), no look-ahead.
-            let over = 10.0 * self.p.log10() - THRESHOLD_DB;
-            let target = -SLOPE * over.max(0.0);
-            self.r += (target - self.r) * if target < self.r { self.k_att } else { self.k_rel };
-            if self.r > -1e-6 {
-                self.r = 0.0; // keeps a decaying release out of the denormal range
-            }
-            let main = 10f32.powf(a * self.r / 20.0);
-            let g1: [f32; BED] = std::array::from_fn(|c| if c == LFE { main * 10f32.powf(a * LFE_DB / 20.0) } else { main });
-            let (g0, [b0, b1, b2, a1, a2]) = (self.g, self.c);
-            for (j, f) in blk.chunks_exact_mut(BED).enumerate() {
-                let t = (j + 1) as f32 / frames as f32;
-                let mut loud = 0f32;
-                for x in f.iter_mut() {
-                    *x = if x.abs() <= 1e6 { *x } else { 0.0 };
-                    loud = loud.max(*x * *x);
+        for f in bed.chunks_exact_mut(BED) {
+            if self.pos == 0 {
+                if self.amount == 0.0 && want == 0.0 {
+                    return; // bypass; the state was reset when the amount reached 0
                 }
-                // The floor keeps the mean square out of the denormal range in silence (−250 dB).
-                self.p += (loud + 1e-25 - self.p) * self.k_rms;
-                let mut peak = 0f32;
-                for (c, (x, z)) in f.iter_mut().zip(&mut self.z).enumerate() {
+                self.begin_step(want);
+            }
+            let t = (self.pos + 1) as f32 / SUB as f32;
+            let mut loud = 0f32;
+            for (c, x) in f.iter_mut().enumerate() {
+                *x = if x.abs() <= 1e6 { *x } else { 0.0 };
+                loud = loud.max(*x * *x * if c == LFE { self.lfe2 } else { 1.0 });
+            }
+            // lean: the loudest channel per sample reads dense uncorrelated multichannel content up to 2.4 dB hot; take the max of per-channel RMS if dense 5.1 sounds over-compressed
+            // The floor keeps the mean square out of the denormal range in silence (−250 dB).
+            self.p += (loud + 1e-25 - self.p) * self.k_rms;
+            let [b0, b1, b2, a1, a2] = self.c;
+            let mut peak = 0f32;
+            for (c, (x, z)) in f.iter_mut().zip(&mut self.z).enumerate() {
+                let y = if c == LFE {
+                    *x // the LFE gets its trim, not the shelf as well
+                } else {
                     // A DC far below hearing keeps the decaying state out of the denormal range.
                     let v = *x as f64 + 1e-20;
                     let y = b0 * v + z[0];
                     z[0] = b1 * v - a1 * y + z[1];
                     z[1] = b2 * v - a2 * y;
-                    *x = y as f32 * (g0[c] + (g1[c] - g0[c]) * t);
-                    peak = peak.max(x.abs());
-                }
-                // lean: no look-ahead, so a peak is caught in one sample (a brief hard knee); add ~1 ms look-ahead and report it as latency if limiting is audible
-                self.lim = (self.lim + (1.0 - self.lim) * self.k_lim).min(CEILING / peak);
-                let w = 1.0 - a * (1.0 - self.lim);
-                f.iter_mut().for_each(|x| *x *= w);
+                    y as f32
+                };
+                *x = y * (self.g0[c] + (self.g[c] - self.g0[c]) * t);
+                peak = peak.max(x.abs());
             }
-            (self.amount, self.g) = (a, g1);
+            // lean: no look-ahead, so a peak is caught in one sample (a brief hard knee); add ~1 ms look-ahead and report it as latency if limiting is audible
+            self.lim = (self.lim + (1.0 - self.lim) * self.k_lim).min(CEILING / peak);
+            let w = 1.0 - self.amount * (1.0 - self.lim);
+            f.iter_mut().for_each(|x| *x *= w);
+            self.pos += 1;
+            if self.pos == SUB {
+                self.pos = 0;
+                let finite = self.p.is_finite() && self.r.is_finite() && self.z.as_flattened().iter().all(|v| v.is_finite());
+                if self.amount == 0.0 || !finite {
+                    self.reset();
+                }
+            }
         }
-        let finite = self.p.is_finite() && self.r.is_finite() && self.z.as_flattened().iter().all(|v| v.is_finite());
-        if self.amount == 0.0 || !finite {
-            self.reset();
+    }
+
+    /// The start of a 32-frame step: the amount moves, the gain computer runs, the gains to ramp to.
+    fn begin_step(&mut self, want: f32) {
+        // lean: the amount only advances while audio is pushed; a change made with capture stopped waits for it, harmless as nothing plays then
+        let a = toward(self.amount, want, self.step * SUB as f32);
+        if a != self.amount {
+            self.c = self.shelf(a);
         }
+        // Gain computer from the level so far: one step behind (≤ 0.7 ms), no look-ahead.
+        let over = 10.0 * self.p.log10() - THRESHOLD_DB;
+        let target = -SLOPE * over.max(0.0);
+        self.r += (target - self.r) * if target < self.r { self.k_att } else { self.k_rel };
+        if self.r > -1e-6 {
+            self.r = 0.0; // keeps a decaying release out of the denormal range
+        }
+        let (main, lfe) = (10f32.powf(a * self.r / 20.0), 10f32.powf(a * LFE_DB / 20.0));
+        self.g0 = self.g;
+        self.g = std::array::from_fn(|c| if c == LFE { main * lfe } else { main });
+        (self.lfe2, self.amount) = (lfe * lfe, a);
     }
 }
 
@@ -412,6 +437,45 @@ mod tests {
         let mut b = vec![0.5f32; BED * 48_000];
         d.process(&mut b, 0.5);
         assert!((20.0 * (b[b.len() - BED] as f64 / 0.5).log10() + 3.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn night_does_not_depend_on_block_size() {
+        // 2 s: quiet then loud speech on L, R and C, a 50 Hz rumble in LFE; night ramps in from 0.
+        let (mut sig, rumble) = (speech(10, 48_000, -40.0), sine(50.0, 0.3, 96_000));
+        sig.extend(speech(11, 48_000, -6.0));
+        let src: Vec<f32> = sig.iter().zip(&rumble).flat_map(|(v, r)| [*v, 0.5 * v, 0.7 * v, *r, 0.0, 0.0]).collect();
+        let run = |block: usize| {
+            let (mut n, mut d, mut b) = (NightMode::new(FS), Dialogue::new(FS), src.clone());
+            for blk in b.chunks_mut(block * BED) {
+                d.process(blk, 1.0);
+                n.process(blk, 1.0);
+            }
+            b
+        };
+        let base = run(480);
+        for block in [441, 100, 7] {
+            let other = run(block);
+            let diff = base.iter().zip(&other).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            eprintln!("block {block} vs 480: largest difference {diff:e}");
+            assert!(base.iter().zip(&other).all(|(a, b)| a.to_bits() == b.to_bits()), "block {block}: differs by {diff}");
+        }
+    }
+
+    #[test]
+    fn night_lfe_ducks_less_than_the_mains() {
+        // A loud 50 Hz in the LFE, or the same in L and R, under a quiet centre tone: how much the
+        // linked gain pulls the centre down. The detector hears the LFE after its −12 dB trim.
+        let (rumble, voice) = (sine(50.0, 0.5, 96_000), sine(1000.0, 0.01, 96_000));
+        let reduction = |chans: &[usize]| {
+            let mut b: Vec<f32> =
+                rumble.iter().zip(&voice).flat_map(|(r, v)| std::array::from_fn::<f32, BED, _>(|c| if c == C { *v } else if chans.contains(&c) { *r } else { 0.0 })).collect();
+            night(&mut b, 1.0);
+            db(&voice[48_000..]) - db(&channel(&b, C)[48_000..])
+        };
+        let (mains, lfe) = (reduction(&[L, R]), reduction(&[LFE]));
+        eprintln!("centre pulled down {mains:.2} dB by 50 Hz in L/R, {lfe:.2} dB by the same in the LFE");
+        assert!(mains - lfe >= 6.0, "LFE ducks only {} dB less", mains - lfe);
     }
 
     #[test]

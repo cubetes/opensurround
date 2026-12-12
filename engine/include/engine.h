@@ -40,9 +40,10 @@ void     engine_set_upmix_mode(Engine*, uint32_t mode);
 void     engine_set_eq(Engine*, uint32_t slot, const float* gains_db10);
 // control. Night mode, amount 0..1 (out of range clamped, NaN/inf = 0; 0 is a bypass, the default).
 // A compressor linked across all bed channels (threshold -30 dBFS RMS, 4:1, attack 10 ms, release
-// 250 ms, then a limiter at -1 dBFS), a -9 dB low shelf at 120 Hz on every channel and LFE -12 dB, all at
-// amount 1. Cut-only: quiet passages keep their level, loud ones drop. Applied to the bed at the next push,
-// before every speaker's mix; a change ramps over 200 ms (0 to 1). Adds no latency.
+// 250 ms, then a limiter at -1 dBFS; it hears the LFE after its trim), a -9 dB low shelf at 120 Hz on every
+// channel but the LFE, and the LFE -12 dB, all at amount 1. Cut-only: quiet passages keep their level,
+// loud ones drop. Applied to the bed at the next push, before every speaker's mix; a change ramps over
+// 200 ms (0 to 1), advancing only while audio is pushed. Adds no latency.
 void     engine_set_night(Engine*, float amount);
 // control. Dialogue lift, amount 0..1 (cleaned like engine_set_night; 0 is a bypass, the default): every bed
 // channel except C is cut by up to 6 dB. Has no useful effect when the bed's centre is empty: a stereo
