@@ -14,7 +14,7 @@ pub struct EngineSpeakerGeom {
     pub has_bass: bool,
 }
 
-/// Borrow `len` items; None for a null pointer, zero length or a length that overflows.
+/// Borrow `len` items; None for a null pointer, or zero length. The caller must guarantee the pointer covers `len` items.
 unsafe fn input<'a, T>(p: *const T, len: usize) -> Option<&'a [T]> {
     (!p.is_null() && len > 0).then(|| from_raw_parts(p, len))
 }
@@ -29,6 +29,10 @@ unsafe fn with<R>(e: *const Engine, f: impl FnOnce(&Engine) -> R) -> Option<R> {
 
 #[no_mangle]
 pub extern "C" fn engine_new(capture_rate: f64) -> *mut Engine {
+    // Same range Engine::new asserts; a panic here would abort the process.
+    if !(1000.0..=1e6).contains(&capture_rate) {
+        return std::ptr::null_mut();
+    }
     Box::into_raw(Box::new(Engine::new(capture_rate)))
 }
 
@@ -143,6 +147,10 @@ pub unsafe extern "C" fn engine_steer(
 
 #[no_mangle]
 pub unsafe extern "C" fn engine_sweep(sample_rate: f32, out: *mut f32, capacity: usize) -> usize {
+    // A huge or non-finite rate would make sweep() allocate without bound.
+    if !(8000.0..=384000.0).contains(&sample_rate) {
+        return 0;
+    }
     let s = calib::sweep(sample_rate);
     if let Some(o) = output(out, capacity).filter(|o| o.len() >= s.len()) {
         o[..s.len()].copy_from_slice(&s);
@@ -267,6 +275,25 @@ mod tests {
         engine_trims_db(null(), 2, o.as_mut_ptr());
         engine_trims_db(s.as_ptr(), 2, null_mut());
         assert_eq!(engine_sweep(48000.0, null_mut(), 0), crate::calib::sweep(48000.0).len());
+        }
+    }
+
+    #[test]
+    fn new_rejects_bad_rate() {
+        for r in [0.0, -1.0, f64::NAN, f64::INFINITY, 999.0, 1e7] {
+            assert!(engine_new(r).is_null(), "rate {r}");
+        }
+        let e = engine_new(48000.0);
+        assert!(!e.is_null());
+        unsafe { engine_free(e) };
+    }
+
+    #[test]
+    fn sweep_rejects_bad_rate() {
+        for r in [f32::NAN, f32::INFINITY, -1.0, 0.0, 1e9] {
+            let mut buf = [7f32; 16];
+            assert_eq!(unsafe { engine_sweep(r, buf.as_mut_ptr(), 16) }, 0, "rate {r}");
+            assert!(buf.iter().all(|v| *v == 7.0));
         }
     }
 

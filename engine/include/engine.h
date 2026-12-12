@@ -14,7 +14,7 @@ typedef struct Engine Engine;
 // Thread rules: "control" = any one non-audio thread; "capture" = the capture IOProc;
 // "render" = that speaker's own output IOProc. Every function ignores a null engine.
 
-// control
+// control. Returns NULL for an unusable rate (outside 1000..1e6 Hz).
 Engine*  engine_new(double capture_rate);
 // control
 void     engine_free(Engine*);
@@ -49,7 +49,7 @@ typedef struct { float x, y, width; bool has_bass; } EngineSpeakerGeom;
 // Returns whether any driver point is behind the listener.
 bool     engine_steer(float listener_x, float listener_y, const EngineSpeakerGeom* speakers, size_t count,
                       float* out_matrices, float* out_distance_gains);
-// control. Returns the length needed; writes only if capacity is at least that.
+// control. Returns the length needed, or 0 for an unusable rate (outside 8000..384000 Hz); writes only if capacity is at least that.
 size_t   engine_sweep(float sample_rate, float* out, size_t capacity);
 // control. false = rejected. Either out pointer may be null.
 bool     engine_measure(const float* recording, size_t n, const float* sweep, size_t m,
