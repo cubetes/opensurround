@@ -284,3 +284,7 @@ An independent reviewer attacked the plan. These decisions replace earlier text 
 - When the TV is also the screen, the picture stays ahead of the sound by the system's total
   delay, exactly as on any other screen. Same limit, same workaround (a player with audio offset).
 - Not connected at the time of writing, so nothing about this TV is verified yet.
+- **Runs on macOS 15 or later** (was 14.2). Older macOS has no clean way to keep the room window
+  closed at launch. The owner's Mac runs macOS 27.
+- **A pause is not a fault.** The Mac sends no sound data at all while nothing plays (measured).
+  The engine fades out and back in; only a gap shorter than half a second counts as a dropout.
