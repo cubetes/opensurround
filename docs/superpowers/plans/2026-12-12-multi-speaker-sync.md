@@ -614,6 +614,29 @@ Added 2026-12-12 at the owner's request ("an amazing UI UX interface … quality
 - [ ] **Step 4:** Accessibility audit (labels, order, contrast from the snapshots) and a lean review. **Step 5: 👂/👀 owner:** first-run flow from a clean install to hearing sound in under two minutes without reading anything.
 - [ ] **Step 6:** Commit "app: interface redesign".
 
+### Task 17b: Placement helper ("Suggest Placement")
+
+Added 2026-12-12 at the owner's request ("an optimizer on how to set the speakers in the best way possible. Only the ones connected/selected"). Runs after Task 17's screens exist (it draws on the room plan), before the picture review. It advises where to put the speakers in the room; it cannot move them. Timing, loudness and tone are already optimised by the line-up.
+
+**Files:** Create `app/Sources/Placement.swift`, `app/Tests/PlacementTests.swift`; modify `RoomPlanView.swift`, `Inspector.swift`, `RoomWindow.swift`, `UISnapshots.swift`. No engine change.
+
+**Interfaces — Produces:**
+```swift
+enum Placement {
+    struct Speaker { var uid: String; var x: Float; var y: Float; var width: Float; var hasBass: Bool; var wired: Bool }
+    struct Spot: Equatable { var uid: String; var x: Float; var y: Float; var angle: Float }   // angle in degrees, 0 = straight ahead, + = right
+    /// Only speakers that are ticked AND connected are passed in. Pure; no side effects.
+    static func suggest(roomWidth: Float, roomDepth: Float, listenerX: Float, listenerY: Float, speakers: [Speaker]) -> [Spot]
+    static func moveText(for spot: Spot, name: String, listenerX: Float, listenerY: Float) -> String   // reuses Problems.whereText
+}
+```
+- Target angles by count: 1: 0 · 2: ±30 · 3: ±30, 180 · 4: ±30, ±110 · 5: 0, ±30, ±110 · 6: 0, ±30, ±110, 180 · 7: 0, ±30, ±90, ±150 · 8: 0, ±30, ±90, ±150, 180.
+- Distance: one radius for all spots = the largest that keeps every spot at least 0.3 m inside the walls, capped to 0.8…2.5 m; a spot that still falls outside is clamped into the room (0.3 m margin) along its ray.
+- Who goes where: slots in order of importance (front pair, centre, side/rear pairs, rear centre); speakers ranked by has bass, then wider, then wired; the best speakers take the most important slots (Bluetooth ends up behind, where a dropout is least heard). Within a left/right pair the speaker now further left takes the left spot. Ties keep the device order (deterministic).
+- UI: Room inspector button "Suggest Placement" (disabled with a helper line when no speaker is ticked and connected). It shows dashed ghost pucks at the spots with a thin line from each speaker's current puck, and a list "Move <name> to <where>" in the inspector; speakers already within 0.3 m of their spot read "<name> is well placed". Buttons: "Use These Positions" (moves the pucks in one undoable step; the existing "moved since lining up" notice then asks for a new line-up) and "Done" (hides the ghosts). Helper line: "Move the speakers, then press Use These Positions and line up again." Ghosts are not interactive; every list row is readable by VoiceOver; nothing animates under Reduce Motion.
+- [ ] **Step 1: Failing tests:** angles table for 1…8; all spots inside the room for a 2 × 2 m room and for a listener against the back wall; equal radius when the room allows; ranking (bass + wired to the front, Bluetooth to the rear); left/right by current x; determinism; only the passed speakers appear; `moveText`; "well placed" threshold.
+- [ ] **Step 2:** Implement `Placement.swift`. **Step 3:** UI + two snapshots (`49-room-suggest-light-std.png`, `50-room-suggest-dark-std.png`). **Step 4:** Commit "app: placement helper". **Step 5: 👀 owner:** the advice makes sense in the real room.
+
 ### Task 18: Performance pass
 
 Added 2026-12-12 at the owner's request ("as performant as possible. No mistakes"). Runs after Task 17, before the final review. Rule of the task: measure, change one thing, prove the output is unchanged, measure again. No change lands without a number and a guard.
