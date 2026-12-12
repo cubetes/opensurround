@@ -634,7 +634,9 @@ impl Engine {
             }
         }
         apply_eq(st, s.eq.read(), out, (FADE_S * dr) as usize);
-        out.iter_mut().for_each(|v| *v = soft_clip(*v));
+        if out.iter().fold(0f32, |m, v| m.max(v.abs())) > 0.9 {
+            out.iter_mut().for_each(|v| *v = soft_clip(*v));
+        }
         if bad {
             out.fill(0.0);
             let (live, anchor) = (st.live, st.anchor);
