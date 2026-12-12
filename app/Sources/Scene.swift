@@ -28,3 +28,10 @@ extension Scene {
 
     var title: String { rawValue.capitalized }
 }
+
+extension Scene {
+    /// The scene whose values these are, else custom.
+    static func inferred(from values: SceneValues) -> Scene {
+        allCases.first { $0.values == values } ?? .custom
+    }
+}

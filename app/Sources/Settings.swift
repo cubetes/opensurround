@@ -16,6 +16,15 @@ struct SpeakerSettings: Codable, Equatable {
     var measuredLevelDb: Float? = nil   // the sweep's level; what loudness trims start from
     var midLevelDb: Float? = nil        // mid-band level (250 Hz..4 kHz); nil = unknown
     var toneLossDb: Float? = nil        // how much the cuts lower that mid band (<= 0)
+    var name: String? = nil             // the device's last seen name, for its row while it is unplugged
+    var calibratedAt: Date? = nil       // when a line-up last measured it
+    var calibratedDistance: Float? = nil   // metres from the listener at that moment; a move of more than 0.5 m marks it stale
+
+    /// "Moved since lining up": its distance from `listener` differs from the measured one by more than 0.5 m.
+    func isStale(listenerX: Float, listenerY: Float) -> Bool {
+        guard let was = calibratedDistance else { return false }
+        return abs(hypot(x - listenerX, y - listenerY) - was) > 0.5
+    }
 
     /// Whether a calibration has given this speaker tone data.
     var hasTone: Bool { midLevelDb != nil || eqDb != Self.flatEq }
@@ -38,7 +47,9 @@ struct SpeakerSettings: Codable, Equatable {
 
     init(enabled: Bool = false, volume: Float = 1, nudgeMs: Float = 0, x: Float = 0, y: Float = 2,
          width: Float = 0.3, hasBass: Bool = false, measuredLatencyMs: Float? = nil, trimDb: Float? = nil, placed: Bool = false,
-         eqDb: [Float] = SpeakerSettings.flatEq, measuredLevelDb: Float? = nil, midLevelDb: Float? = nil, toneLossDb: Float? = nil) {
+         eqDb: [Float] = SpeakerSettings.flatEq, measuredLevelDb: Float? = nil, midLevelDb: Float? = nil, toneLossDb: Float? = nil,
+         name: String? = nil, calibratedAt: Date? = nil, calibratedDistance: Float? = nil) {
+        self.name = name; self.calibratedAt = calibratedAt; self.calibratedDistance = calibratedDistance
         self.eqDb = Self.cleanedEq(eqDb); self.measuredLevelDb = measuredLevelDb; self.midLevelDb = midLevelDb
         self.toneLossDb = toneLossDb
         self.enabled = enabled; self.volume = volume; self.nudgeMs = nudgeMs; self.x = x; self.y = y
@@ -69,6 +80,23 @@ struct SpeakerSettings: Codable, Equatable {
         measuredLevelDb = Self.bounded((try? c.decodeIfPresent(Float.self, forKey: .measuredLevelDb)) ?? nil, -200...100, default: nil)
         midLevelDb = Self.bounded((try? c.decodeIfPresent(Float.self, forKey: .midLevelDb)) ?? nil, -200...100, default: nil)
         toneLossDb = Self.bounded((try? c.decodeIfPresent(Float.self, forKey: .toneLossDb)) ?? nil, -12...0, default: nil)
+        // Line-up facts: a wrong type or a wild number loses only that field.
+        name = Self.cleanedName((try? c.decodeIfPresent(String.self, forKey: .name)) ?? nil)
+        calibratedAt = Self.bounded((try? c.decodeIfPresent(Double.self, forKey: .calibratedAt)) ?? nil, 0...5e9).map(Date.init(timeIntervalSinceReferenceDate:))
+        calibratedDistance = Self.bounded((try? c.decodeIfPresent(Float.self, forKey: .calibratedDistance)) ?? nil, 0...30, default: nil)
+    }
+
+    static let maxNameLength = 200
+
+    /// A stored device name: non-empty, at most 200 characters.
+    static func cleanedName(_ name: String?) -> String? {
+        guard let name, !name.isEmpty else { return nil }
+        return String(name.prefix(maxNameLength))
+    }
+
+    private static func bounded(_ v: Double?, _ range: ClosedRange<Double>) -> Double? {
+        guard let v, v.isFinite else { return nil }
+        return min(max(v, range.lowerBound), range.upperBound)
     }
 }
 
@@ -79,16 +107,20 @@ struct Settings: Codable, Equatable {
     var roomWidth: Float = 4
     var roomDepth: Float = 4
     var master: Float = 1
-    var surroundLevel: Float = 0.7
+    var surroundLevel: Float = 0.5
     var upmixMode = 2   // 0 Stereo, 1 Ambience, 2 3D
     var micUID: String? = nil
     var running = false
     var captureApps: [String] = []   // bundle ids whose sound is played; empty = everything
     var matchTone = true             // apply each speaker's tone correction from the last calibration
-    var scene = Scene.custom         // the scene last chosen; custom once any of its values is changed by hand
+    var scene = Scene.music          // the scene last chosen; custom once any of its values is changed by hand (the defaults are Music)
     var dialogue: Float = 0          // "Clearer voices", 0...1
     var night: Float = 0             // Night mode amount, 0...1
     var wiredOnly = false            // Bluetooth and AirPlay speakers are paused
+    var onboarded = false            // first-run set-up finished or skipped
+    var textScale = 1.0              // 1.0 Standard, 1.2 Large, 1.4 Largest
+
+    static let textScales = [1.0, 1.2, 1.4]
 
     /// The five values a scene sets.
     var sceneValues: SceneValues {
@@ -129,7 +161,7 @@ struct Settings: Codable, Equatable {
         roomWidth = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .roomWidth), 1...20, default: 4) ?? 4
         roomDepth = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .roomDepth), 1...20, default: 4) ?? 4
         master = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .master), 0...1, default: 1) ?? 1
-        surroundLevel = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .surroundLevel), 0...1, default: 0.7) ?? 0.7
+        surroundLevel = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .surroundLevel), 0...1, default: 0.5) ?? 0.5
         let mode = (try? c.decodeIfPresent(Int.self, forKey: .upmixMode)) ?? 2   // a wrong type must not wipe the file
         upmixMode = (0...2).contains(mode) ? mode : 2
         micUID = try c.decodeIfPresent(String.self, forKey: .micUID)
@@ -142,6 +174,11 @@ struct Settings: Codable, Equatable {
         dialogue = SpeakerSettings.bounded((try? c.decodeIfPresent(Float.self, forKey: .dialogue)) ?? nil, 0...1, default: 0) ?? 0
         night = SpeakerSettings.bounded((try? c.decodeIfPresent(Float.self, forKey: .night)) ?? nil, 0...1, default: 0) ?? 0
         wiredOnly = (try? c.decodeIfPresent(Bool.self, forKey: .wiredOnly)) ?? false
+        if !c.contains(.scene) { scene = Scene.inferred(from: sceneValues) }   // a file from before scenes
+        // An install that already has speakers ticked has been set up.
+        onboarded = (try? c.decodeIfPresent(Bool.self, forKey: .onboarded)) ?? speakers.values.contains(where: \.enabled)
+        let scale = (try? c.decodeIfPresent(Double.self, forKey: .textScale)) ?? 1
+        textScale = Self.textScales.contains(scale) ? scale : 1
         fitToRoom()
     }
 
