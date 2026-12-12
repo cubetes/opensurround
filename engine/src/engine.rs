@@ -7,6 +7,7 @@ use crate::ring::Ring;
 use crate::steer::Matrix;
 use crate::tracker::Tracker;
 use crate::upmix::Upmix;
+use crate::upmix3d::Upmix3d;
 use crate::{BASE_MS, BED, MAX_SPEAKERS};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering::*};
@@ -114,7 +115,12 @@ struct PushState {
     next_host: f64, // predicted host ns of the next block; NaN before the first
     run: u64,       // global frame where the current gap-free run began
     upmix: Upmix,
+    upmix3d: Upmix3d,
     bed: Vec<f32>,
+    bed3: Vec<f32>, // Upmix3d's bed
+    mode: UpmixMode, // in effect
+    prev: UpmixMode, // faded out over the next `fade` frames
+    fade: usize,
     st: Vec<f32>,
     gen: [u32; MAX_SPEAKERS],
     gains: [Matrix; MAX_SPEAKERS], // gains at the end of the last block
@@ -130,12 +136,21 @@ enum Src {
     Solo(u32),
 }
 
+/// How `push_stereo` turns stereo into the bed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum UpmixMode {
+    Off = 0,      // L, R only
+    Ambience = 1, // the passive `Upmix`
+    Spatial = 2,  // the active `Upmix3d`
+}
+
 pub struct Engine {
     rate: f64,
     cap: f64, // ring capacity, frames
     slots: [Slot; MAX_SPEAKERS],
     master: AtomicU32,
     surround: AtomicU32,
+    mode: AtomicU32, // UpmixMode
     anchor: Seq<3>, // [global frame of the block's first frame, its host ns, run start]
     busy: AtomicBool,
     push: UnsafeCell<PushState>,
@@ -200,6 +215,7 @@ impl Engine {
             }),
             master: AtomicU32::new(1f32.to_bits()),
             surround: AtomicU32::new(1f32.to_bits()),
+            mode: AtomicU32::new(UpmixMode::Ambience as u32),
             anchor: Seq::new(),
             busy: AtomicBool::new(false),
             push: UnsafeCell::new(PushState {
@@ -207,7 +223,12 @@ impl Engine {
                 next_host: f64::NAN,
                 run: 0,
                 upmix: Upmix::new(capture_rate),
+                upmix3d: Upmix3d::new(capture_rate),
                 bed: vec![0.0; CHUNK * BED],
+                bed3: vec![0.0; CHUNK * BED],
+                mode: UpmixMode::Ambience,
+                prev: UpmixMode::Ambience,
+                fade: 0,
                 st: vec![0.0; CHUNK * 2],
                 gen: [0; MAX_SPEAKERS],
                 gains: [ZERO; MAX_SPEAKERS],
@@ -260,6 +281,12 @@ impl Engine {
         self.surround.store(clean(level, 0.0, 1.0).to_bits(), Relaxed);
     }
 
+    /// Applied by the next push_stereo, crossfaded over 20 ms. Spatial delays the bed by
+    /// `Upmix3d::latency_frames`, equally for every slot.
+    pub fn set_upmix_mode(&self, mode: UpmixMode) {
+        self.mode.store(mode as u32, Relaxed);
+    }
+
     pub fn underruns(&self, id: u32) -> u64 {
         self.slots.get(id as usize).map_or(0, |s| s.underruns.load(Relaxed))
     }
@@ -284,24 +311,55 @@ impl Engine {
         }
         // SAFETY: `busy` held, so this is the only reference.
         let ps = unsafe { &mut *self.push.get() };
+        let mode = match self.mode.load(Relaxed) {
+            0 => UpmixMode::Off,
+            2 => UpmixMode::Spatial,
+            _ => UpmixMode::Ambience,
+        };
         for (k, chunk) in data.chunks(CHUNK * ch).enumerate() {
             let ns = (k * CHUNK) as f64 * 1e9 / self.rate;
-            self.push_chunk(ps, src, chunk, ch, host_ns.wrapping_add(ns as u64));
+            self.push_chunk(ps, src, chunk, ch, host_ns.wrapping_add(ns as u64), mode);
         }
         self.busy.store(false, Release);
     }
 
-    fn push_chunk(&self, ps: &mut PushState, src: Src, data: &[f32], ch: usize, host: u64) {
+    fn push_chunk(&self, ps: &mut PushState, src: Src, data: &[f32], ch: usize, host: u64, want: UpmixMode) {
         let n = data.len() / ch;
         if n == 0 {
             return;
         }
-        let PushState { frames, next_host, run, upmix, bed, st, gen, gains, m, last, solo } = ps;
+        let PushState { frames, next_host, run, upmix, upmix3d, bed, bed3, mode, prev, fade, st, gen, gains, m, last, solo } = ps;
         // One bad sample would poison the upmix filter and every mix that touches it.
         let input: &[f32] = match src {
             Src::Stereo => {
                 sanitise(&data[..n * 2], &mut st[..n * 2]);
-                upmix.process(&st[..n * 2], f32_of(&self.surround), &mut bed[..n * BED]);
+                let level = f32_of(&self.surround);
+                upmix.process(&st[..n * 2], level, &mut bed[..n * BED]);
+                // lean: 3D upmix runs in every mode so switching is seamless; gate it if CPU matters
+                upmix3d.process(&st[..n * 2], level, &mut bed3[..n * BED]);
+                if *fade == 0 && want != *mode {
+                    // A switch during a fade waits for it to end, so the output never jumps.
+                    (*prev, *mode, *fade) = (*mode, want, (FADE_S * self.rate) as usize);
+                }
+                let len = (FADE_S * self.rate) as f32;
+                for ((b, b3), x) in bed[..n * BED].chunks_exact_mut(BED).zip(bed3.chunks_exact(BED)).zip(st.chunks_exact(2)) {
+                    let pick = |md: UpmixMode| -> [f32; BED] {
+                        match md {
+                            UpmixMode::Off => [x[0], x[1], 0.0, 0.0, 0.0, 0.0],
+                            UpmixMode::Ambience => std::array::from_fn(|c| b[c]),
+                            UpmixMode::Spatial => std::array::from_fn(|c| b3[c]),
+                        }
+                    };
+                    let mut v = pick(*mode);
+                    if *fade > 0 {
+                        *fade -= 1;
+                        let t = *fade as f32 / len; // weight of the old mode
+                        for (v, p) in v.iter_mut().zip(pick(*prev)) {
+                            *v += (p - *v) * t;
+                        }
+                    }
+                    b.copy_from_slice(&v);
+                }
                 &bed[..n * BED]
             }
             Src::Bed => {
@@ -919,6 +977,55 @@ mod tests {
         s.e.set_delay_ms(1, -100.0);
         s.run(1500.0, &mut stereo(bursts(vec![48_000 + 50])));
         assert_eq!(s.devs[0].onset(0), s.devs[1].onset(0));
+    }
+
+    /// Left driver L + C, right driver R + C: hears the front in every upmix mode.
+    fn lrc() -> Matrix {
+        let mut m = lr(1.0);
+        m[0][2] = 0.7071;
+        m[1][2] = 0.7071;
+        m
+    }
+
+    #[test]
+    fn mode_switch_is_crossfaded() {
+        let mut s = sim(&[(48e3, 48e3, 0.0)]);
+        s.e.set_matrix(0, &lrc());
+        let mut src = stereo(sine(200.0, 0.5));
+        let tail = |d: &Dev| peak(d.left().skip(d.rec.len() / 2 - 14_400));
+        s.run(1000.0, &mut src);
+        s.e.set_upmix_mode(UpmixMode::Spatial);
+        s.run(2000.0, &mut src);
+        let spatial = tail(&s.devs[0]);
+        s.e.set_upmix_mode(UpmixMode::Ambience);
+        s.run(3000.0, &mut src);
+        let ambience = tail(&s.devs[0]);
+        let step = max_step(s.devs[0].left());
+        eprintln!("mode switch: peak spatial {spatial}, ambience {ambience}; step {step} vs bound {}", 1.5 * sine_step(200.0, 0.5));
+        assert!((spatial - 0.5).abs() < 0.01 && (ambience - 0.5).abs() < 0.01, "{spatial} {ambience}");
+        assert!(step <= 1.5 * sine_step(200.0, 0.5), "step {step}");
+    }
+
+    #[test]
+    fn spatial_mode_keeps_alignment() {
+        let n0 = 48_000 + 123;
+        let onsets = |mode: UpmixMode| {
+            let mut s = sim(&[(48e3, 48e3, 0.0), (48e3, 48e3, 3.3)]);
+            for id in 0..2 {
+                s.e.set_matrix(id, &lrc());
+            }
+            s.e.set_delay_ms(1, 100.0);
+            s.e.set_upmix_mode(mode);
+            s.run(1500.0, &mut stereo(bursts(vec![n0])));
+            (s.devs[0].onset(0), s.devs[1].onset(0))
+        };
+        let (a0, b0) = onsets(UpmixMode::Ambience);
+        let (a, b) = onsets(UpmixMode::Spatial);
+        let lat = crate::upmix3d::WINDOW as f64 / 48_000.0 * 1e9;
+        eprintln!("spatial: diff {:.4} ms, shifts {:.4} / {:.4} ms", (b - a) / MS, (a - a0) / MS, (b - b0) / MS);
+        assert!(((b - a) - 100.0 * MS).abs() < 0.1 * MS, "diff {} ms", (b - a) / MS);
+        assert!(((a - a0) - (b - b0)).abs() < 1e-3 * MS, "shifts differ");
+        assert!(((a - a0) - lat).abs() < 0.1 * MS, "shift {} ms", (a - a0) / MS);
     }
 
     fn xorshift(x: &mut u64) -> f32 {

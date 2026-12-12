@@ -30,6 +30,10 @@ void     engine_set_delay_ms(Engine*, uint32_t id, float added_ms);
 void     engine_set_master(Engine*, float gain);
 // control
 void     engine_set_surround_level(Engine*, float level);
+// control. 0 stereo (L, R only), 1 ambience, 2 spatial (3D; delays all speakers equally by 1024
+// capture frames; engine_set_surround_level is its strength). Other values are ignored.
+// Takes effect at the next push, crossfaded over 20 ms.
+void     engine_set_upmix_mode(Engine*, uint32_t mode);
 // control
 uint64_t engine_underruns(Engine*, uint32_t id);
 // any thread

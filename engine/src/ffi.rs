@@ -1,7 +1,7 @@
 //! C interface. Thin wrappers only; the header is `include/engine.h`, written by hand.
 //! No wrapper indexes or unwraps in a way that can panic, so nothing unwinds across the boundary.
 use crate::calib;
-use crate::engine::Engine;
+use crate::engine::{Engine, UpmixMode};
 use crate::steer::{self, Matrix, Pos, SpeakerGeom};
 use crate::{BASE_MS, BED};
 use std::slice::{from_raw_parts, from_raw_parts_mut};
@@ -76,6 +76,17 @@ pub unsafe extern "C" fn engine_set_master(e: *const Engine, gain: f32) {
 #[no_mangle]
 pub unsafe extern "C" fn engine_set_surround_level(e: *const Engine, level: f32) {
     with(e, |e| e.set_surround_level(level));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_set_upmix_mode(e: *const Engine, mode: u32) {
+    let mode = match mode {
+        0 => UpmixMode::Off,
+        1 => UpmixMode::Ambience,
+        2 => UpmixMode::Spatial,
+        _ => return,
+    };
+    with(e, |e| e.set_upmix_mode(mode));
 }
 
 #[no_mangle]
@@ -356,6 +367,51 @@ mod tests {
         assert_eq!(out.to_vec(), crate::calib::alignment(&[10.0, 30.0], &[0.0, 0.0]));
         engine_trims_db([-10.0, -20.0].as_ptr(), 2, out.as_mut_ptr());
         assert_eq!(out.to_vec(), crate::calib::trims_db(&[-10.0, -20.0]));
+        }
+    }
+
+    #[test]
+    fn upmix_mode_through_c_api() {
+        unsafe {
+        assert!(include_str!("../include/engine.h").contains("engine_set_upmix_mode"));
+        engine_set_upmix_mode(null_mut(), 2);
+        let e = engine_new(48000.0);
+        let id = engine_add_speaker(e, 48000.0) as u32;
+        let mut m = [0f32; 12];
+        m[0] = 1.0; // L and R only: Spatial moves mono out of them into C
+        m[6 + 1] = 1.0;
+        engine_set_matrix(e, id, m.as_ptr());
+        // 480 frames are exactly ten periods of 1 kHz, so every block is the same.
+        let mono: Vec<f32> =
+            (0..960).map(|i| (0.5 * (std::f64::consts::TAU * 1000.0 * (i / 2) as f64 / 48000.0).sin()) as f32).collect();
+        let mut k = 0u64;
+        let mut out = vec![0f32; 960];
+        // One second of push and render; the peak of its last 0.3 s.
+        let mut play = |e: *mut Engine| {
+            let mut p = 0f32;
+            for j in 0..100 {
+                let t = k * 10_000_000;
+                engine_push_stereo(e, mono.as_ptr(), 480, t);
+                engine_render(e, id, out.as_mut_ptr(), 480, t);
+                if j >= 70 {
+                    p = out.iter().fold(p, |p, v| p.max(v.abs()));
+                }
+                k += 1;
+            }
+            p
+        };
+        engine_set_upmix_mode(e, 2);
+        engine_set_upmix_mode(e, 3); // ignored
+        assert!(play(e) < 0.05, "spatial");
+        engine_set_upmix_mode(e, 1);
+        assert!(play(e) > 0.4, "ambience");
+        engine_set_upmix_mode(e, 2);
+        assert!(play(e) < 0.05, "spatial again");
+        engine_set_upmix_mode(e, 0);
+        assert!(play(e) > 0.4, "off");
+        engine_set_upmix_mode(e, u32::MAX); // ignored
+        assert!(play(e) > 0.4, "still off");
+        engine_free(e);
         }
     }
 
