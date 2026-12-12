@@ -1,8 +1,15 @@
+use crate::eq::{EQ_BANDS, EQ_FREQS};
+use crate::fft::Fft;
+use std::f64::consts::SQRT_2;
+
+const SWEEP_F0: f64 = 200.0;
+const SWEEP_F1: f64 = 8000.0;
+
 /// Log sine sweep 200 Hz to 8 kHz, 0.5 s, peak 0.5, 10 ms linear fades.
 pub fn sweep(sample_rate: f32) -> Vec<f32> {
     let fs = sample_rate as f64;
     let n = (0.5 * fs).round() as usize;
-    let (t, f0, f1) = (n as f64 / fs, 200.0f64, 8000.0f64);
+    let (t, f0, f1) = (n as f64 / fs, SWEEP_F0, SWEEP_F1);
     let k = (f1 / f0).ln();
     let fade = (0.010 * fs) as usize;
     (0..n)
@@ -67,6 +74,81 @@ pub fn alignment(latency_ms: &[f32], nudge_ms: &[f32]) -> Vec<f32> {
 pub fn trims_db(level_db: &[f32]) -> Vec<f32> {
     let min = level_db.iter().cloned().fold(f32::INFINITY, f32::min);
     level_db.iter().map(|l| (min - l).max(-12.0)).collect()
+}
+
+/// Level in dB of each octave band of `recording` relative to the same band of the reference sweep,
+/// measured on the part of the recording aligned by `delay_samples`. None for a band whose level is
+/// less than 10 dB above the recording's noise floor in that band (measured before the sweep).
+// Method: one FFT of the aligned recording, from 10 ms before the sweep to 100 ms after it (the room's
+// tail), against one FFT of the reference sweep; a band's power is the sum of its bins. The noise floor
+// is the same sum over the stretch just before, scaled to the same length. FFT rather than gating by
+// the sweep's instantaneous frequency: exact band edges, and a delay error of a few ms changes nothing.
+pub fn band_response(recording: &[f32], sample_rate: f64, delay_samples: f64) -> [Option<f32>; EQ_BANDS] {
+    let mut out = [None; EQ_BANDS];
+    // The rate range engine_sweep accepts: a huge rate would allocate without bound.
+    if !(8000.0..=384000.0).contains(&sample_rate) || !(delay_samples >= 0.0) {
+        return out;
+    }
+    let sw = sweep(sample_rate as f32);
+    let at = delay_samples.round() as usize; // saturates for a huge delay
+    if at.saturating_add(sw.len()) > recording.len() {
+        return out;
+    }
+    let start = at.saturating_sub((0.010 * sample_rate) as usize);
+    let end = (at + sw.len() + (0.1 * sample_rate) as usize).min(recording.len());
+    let win = &recording[start..end];
+    let pre = &recording[start.saturating_sub(win.len())..start];
+    let n = win.len().next_power_of_two();
+    let fft = Fft::new(n);
+    let bands = |x: &[f32]| -> [f64; EQ_BANDS] {
+        let (mut re, mut im) = (vec![0.0; n], vec![0.0; n]);
+        re[..x.len()].copy_from_slice(x);
+        fft.forward(&mut re, &mut im);
+        let bin = |f: f64| ((f * n as f64 / sample_rate).round() as usize).min(n / 2);
+        EQ_FREQS.map(|c| {
+            let c = c as f64;
+            (bin(c / SQRT_2)..bin(c * SQRT_2)).map(|k| (re[k] as f64).powi(2) + (im[k] as f64).powi(2)).sum()
+        })
+    };
+    let (rec, reference, noise) = (bands(win), bands(&sw), bands(pre));
+    let scale = win.len() as f64 / pre.len().max(1) as f64; // no lead-in at all: no noise floor to check
+    for (b, o) in out.iter_mut().enumerate() {
+        let f = EQ_FREQS[b] as f64;
+        let swept = (SWEEP_F0..=SWEEP_F1).contains(&f) && f < 0.45 * sample_rate;
+        let db = 10.0 * (rec[b] / reference[b]).log10();
+        if swept && rec[b] >= 10.0 * noise[b] * scale && db.is_finite() {
+            *o = Some(db as f32);
+        }
+    }
+    out
+}
+
+/// Per-speaker cut-only gains that bring every speaker to the common target.
+/// target[b] = median over speakers that have band b; gain = target − measured, smoothed across
+/// neighbouring bands (±1 band, weights 1-2-1), bands a speaker cannot reproduce (None) get 0;
+/// then each speaker's gains are shifted down so its largest is 0 and clamped to −12…0.
+pub fn match_gains(responses: &[[Option<f32>; EQ_BANDS]]) -> Vec<[f32; EQ_BANDS]> {
+    // A level that is not finite or beyond ±1000 dB counts as not measured.
+    let level = |r: &[Option<f32>; EQ_BANDS], b: usize| r[b].filter(|v| v.abs() <= 1000.0);
+    let target: [Option<f32>; EQ_BANDS] = std::array::from_fn(|b| {
+        let mut v: Vec<f32> = responses.iter().filter_map(|r| level(r, b)).collect();
+        v.sort_by(f32::total_cmp);
+        (!v.is_empty()).then(|| (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0)
+    });
+    responses
+        .iter()
+        .map(|r| {
+            let raw: [Option<f32>; EQ_BANDS] = std::array::from_fn(|b| Some(target[b]? - level(r, b)?));
+            // A missing neighbour (an edge, or a band this speaker lacks) counts as the band itself.
+            let smooth: [Option<f32>; EQ_BANDS] = std::array::from_fn(|b| {
+                let g = raw[b]?;
+                let side = |j: Option<usize>| j.and_then(|j| *raw.get(j)?).unwrap_or(g);
+                Some((side(b.checked_sub(1)) + 2.0 * g + side(Some(b + 1))) / 4.0)
+            });
+            let top = smooth.iter().flatten().fold(f32::NEG_INFINITY, |m, g| m.max(*g));
+            smooth.map(|g| g.map_or(0.0, |g| (g - top).clamp(-12.0, 0.0)))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -159,5 +241,179 @@ mod tests {
     fn trims_only_cut() {
         assert_eq!(trims_db(&[-10.0, -40.0, -34.0]), vec![-12.0, 0.0, -6.0]);
         assert!(trims_db(&[]).is_empty());
+    }
+
+    // ---- tone matching ----
+
+    /// Bands the 200 Hz – 8 kHz sweep covers: 250 Hz to 8 kHz.
+    const SWEPT: std::ops::RangeInclusive<usize> = 3..=8;
+
+    /// Normalised transposed-direct-form-II biquad in f64: b0 b1 b2 a1 a2.
+    fn biquad(c: [f64; 5]) -> impl FnMut(f32) -> f32 {
+        let (mut z1, mut z2) = (0.0, 0.0);
+        move |x| {
+            let x = x as f64;
+            let y = c[0] * x + z1;
+            z1 = c[1] * x - c[3] * y + z2;
+            z2 = c[2] * x - c[4] * y;
+            y as f32
+        }
+    }
+
+    /// RBJ high shelf, slope 1, at 48 kHz.
+    fn high_shelf(f0: f64, db: f64) -> [f64; 5] {
+        let a = 10f64.powf(db / 40.0);
+        let w = std::f64::consts::TAU * f0 / 48000.0;
+        let (s, c) = w.sin_cos();
+        let k = 2.0 * a.sqrt() * s / 2.0 * 2f64.sqrt();
+        let a0 = (a + 1.0) - (a - 1.0) * c + k;
+        [
+            a * ((a + 1.0) + (a - 1.0) * c + k) / a0,
+            -2.0 * a * ((a - 1.0) + (a + 1.0) * c) / a0,
+            a * ((a + 1.0) + (a - 1.0) * c - k) / a0,
+            2.0 * ((a - 1.0) - (a + 1.0) * c) / a0,
+            ((a + 1.0) - (a - 1.0) * c - k) / a0,
+        ]
+    }
+
+    /// RBJ second-order Butterworth high-pass at 48 kHz.
+    fn high_pass(f0: f64) -> [f64; 5] {
+        let w = std::f64::consts::TAU * f0 / 48000.0;
+        let (s, c) = w.sin_cos();
+        let al = s / 2f64.sqrt();
+        let a0 = 1.0 + al;
+        [(1.0 + c) / 2.0 / a0, -(1.0 + c) / a0, (1.0 + c) / 2.0 / a0, -2.0 * c / a0, (1.0 - al) / a0]
+    }
+
+    /// Two seconds at 48 kHz: the sweep × `gain` at `at`, through `filter`, plus white noise of `noise_rms`.
+    fn recording(at: usize, gain: f32, mut filter: impl FnMut(f32) -> f32, noise_rms: f32) -> Vec<f32> {
+        let mut x = vec![0.0; 96000];
+        for (d, s) in x[at..].iter_mut().zip(sweep(48000.0)) {
+            *d = s * gain;
+        }
+        x.iter().zip(noise(7, 96000)).map(|(v, n)| filter(*v) + n * noise_rms / 0.0316).collect()
+    }
+
+    #[test]
+    fn band_response_of_the_sweep_is_flat() {
+        let r = band_response(&recording(9600, 1.0, |x| x, 0.0), 48000.0, 9600.0);
+        eprintln!("identity: {r:?}");
+        for (b, v) in r.iter().enumerate() {
+            if SWEPT.contains(&b) {
+                let v = v.unwrap_or_else(|| panic!("band {b} missing"));
+                assert!(v.abs() <= 1.0, "band {b}: {v} dB");
+            } else {
+                assert!(v.is_none(), "band {b} is outside the sweep: {v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn band_response_sees_a_filter() {
+        let r = band_response(&recording(9600, 1.0, biquad(high_shelf(2000.0, -6.0)), 0.0003), 48000.0, 9600.0);
+        eprintln!("-6 dB shelf above 2 kHz: {r:?}");
+        for b in 7..=8 {
+            let v = r[b].unwrap_or_else(|| panic!("band {b} missing"));
+            assert!((v + 6.0).abs() <= 1.5, "band {b}: {v} dB");
+        }
+        for b in 3..=5 {
+            let v = r[b].unwrap_or_else(|| panic!("band {b} missing"));
+            assert!(v.abs() <= 1.0, "band {b}: {v} dB");
+        }
+    }
+
+    #[test]
+    fn quiet_bands_are_none() {
+        let (mut h1, mut h2) = (biquad(high_pass(500.0)), biquad(high_pass(500.0)));
+        let r = band_response(&recording(9600, 1.0, |x| h2(h1(x)), 0.001), 48000.0, 9600.0);
+        eprintln!("high-passed at 500 Hz, noise -60 dB: {r:?}");
+        assert!(r[..3].iter().all(|v| v.is_none()), "31.5–125 Hz must be None");
+    }
+
+    #[test]
+    fn noise_floor_gates_bands() {
+        let loud = band_response(&recording(9600, 1.0, |x| x, 0.001), 48000.0, 9600.0);
+        let buried = band_response(&recording(9600, 0.001, |x| x, 0.001), 48000.0, 9600.0);
+        eprintln!("noise -60 dB: sweep at 0 dB {loud:?}; sweep at -60 dB {buried:?}");
+        assert!(SWEPT.into_iter().all(|b| loud[b].is_some_and(|v| v.abs() <= 1.0)), "{loud:?}");
+        assert!(buried.iter().all(|v| v.is_none()), "{buried:?}");
+    }
+
+    #[test]
+    fn band_response_rejects_bad_input() {
+        let rec = recording(9600, 1.0, |x| x, 0.0);
+        for (r, rate, delay) in [
+            (&rec[..], 48000.0, f64::NAN),
+            (&rec[..], 48000.0, -1.0),
+            (&rec[..], 48000.0, 1e300),
+            (&rec[..], 48000.0, 80000.0), // the sweep runs past the end
+            (&rec[..20000], 48000.0, 0.0),
+            (&[][..], 48000.0, 0.0),
+            (&rec[..], f64::NAN, 9600.0),
+            (&rec[..], 0.0, 9600.0),
+            (&rec[..], 1e9, 9600.0),
+        ] {
+            assert_eq!(band_response(r, rate, delay), [None; EQ_BANDS], "rate {rate}, delay {delay}");
+        }
+        let mut bad = rec.clone();
+        bad[20000] = f32::NAN;
+        assert_eq!(band_response(&bad, 48000.0, 9600.0), [None; EQ_BANDS], "NaN in the recording");
+    }
+
+    /// A speaker's band levels over the bands in `has`: `tilt` dB per band, 0 dB in the middle of `has`.
+    // Centred, so the shift that brings each speaker's largest gain to 0 costs both about the same
+    // overall level: any difference there is the loudness trims' job and shows here as an offset.
+    fn speaker(tilt: f32, has: std::ops::RangeInclusive<usize>) -> [Option<f32>; EQ_BANDS] {
+        let mid = (has.start() + has.end()) as f32 / 2.0;
+        std::array::from_fn(|b| has.contains(&b).then_some(tilt * (b as f32 - mid)))
+    }
+
+    #[test]
+    fn match_makes_speakers_equal() {
+        // Every band, and what the sweep really gives: 250 Hz – 8 kHz, the dull one missing 8 kHz.
+        for (bright, dull) in [(speaker(1.0, 0..=9), speaker(-1.0, 0..=9)), (speaker(1.0, 3..=8), speaker(-1.0, 3..=7))] {
+            let g = match_gains(&[bright, dull]);
+            let mut worst = 0.0f32;
+            for b in 0..EQ_BANDS {
+                if let (Some(x), Some(y)) = (bright[b], dull[b]) {
+                    worst = worst.max(((x + g[0][b]) - (y + g[1][b])).abs());
+                }
+            }
+            eprintln!("bright {:?}\ndull {:?}\ngains {g:?}\nworst difference after {worst} dB", bright, dull);
+            assert!(worst < 1.5, "differ by {worst} dB");
+        }
+    }
+
+    #[test]
+    fn match_never_boosts() {
+        let r = [
+            [Some(3.0), Some(-2.0), None, Some(7.5), Some(0.0), Some(-20.0), Some(1.0), Some(30.0), None, Some(-4.0)],
+            [Some(-8.0), Some(4.0), Some(1.0), Some(-1.0), Some(9.0), Some(2.0), Some(0.5), Some(-30.0), Some(6.0), None],
+            [None, Some(f32::NAN), Some(-5.0), Some(2.0), Some(-6.0), Some(11.0), Some(-2.0), Some(4.0), Some(3.0), Some(1.0)],
+            [None; EQ_BANDS],
+        ];
+        let g = match_gains(&r);
+        assert_eq!(g.len(), 4);
+        for (k, s) in g.iter().enumerate() {
+            assert!(s.iter().all(|v| (-12.0..=0.0).contains(v)), "speaker {k}: {s:?}");
+            assert!(s.contains(&0.0), "speaker {k}: none at 0 dB: {s:?}");
+        }
+        assert_eq!(g[3], [0.0; EQ_BANDS], "nothing measured, nothing cut");
+        assert_eq!(match_gains(&r[..1]), vec![[0.0; EQ_BANDS]], "one speaker is its own target");
+        assert!(match_gains(&[]).is_empty());
+    }
+
+    #[test]
+    fn match_ignores_missing_bass() {
+        let full = [Some(6.0), Some(5.0), Some(4.0), Some(0.0), Some(-1.0), Some(1.0), Some(0.0), Some(-2.0), Some(-3.0), Some(-6.0)];
+        let mut thin = [Some(-3.0), Some(-3.0), Some(0.0), Some(2.0), Some(1.0), Some(-1.0), Some(0.0), Some(1.0), Some(2.0), Some(0.0)];
+        // The same speaker, but with bass levels that equal `full`'s, so they cannot move the target.
+        let mut neutral = thin;
+        neutral[..2].copy_from_slice(&full[..2]);
+        thin[..2].fill(None);
+        let g = match_gains(&[full, thin]);
+        eprintln!("gains with missing bass {g:?}");
+        assert_eq!(g[1][..2], [0.0, 0.0], "no bass, no bass cut");
+        assert_eq!(g[0], match_gains(&[full, neutral])[0], "the missing bass dragged the target");
     }
 }

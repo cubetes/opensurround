@@ -34,6 +34,10 @@ void     engine_set_surround_level(Engine*, float level);
 // capture frames; engine_set_surround_level is its strength). Other values are ignored.
 // Takes effect at the next push, crossfaded over 20 ms.
 void     engine_set_upmix_mode(Engine*, uint32_t mode);
+// control. Tone matching: 10 gains in dB for bands 31.5 63 125 250 500 1k 2k 4k 8k 16k Hz, each
+// clamped to -12..0 (NaN = 0). All 0 is a bypass, the default for a new speaker. Takes effect at that
+// speaker's next render, cross-faded over 20 ms. NULL gains or a bad id are ignored.
+void     engine_set_eq(Engine*, uint32_t slot, const float* gains_db10);
 // control
 uint64_t engine_underruns(Engine*, uint32_t id);
 // any thread
@@ -62,6 +66,16 @@ bool     engine_measure(const float* recording, size_t n, const float* sweep, si
 void     engine_alignment(const float* latency_ms, const float* nudge_ms, size_t count, float* out_added_ms);
 // control
 void     engine_trims_db(const float* level_db, size_t count, float* out_trim_db);
+// control. Per band (the 10 of engine_set_eq), the level in dB of the recorded sweep relative to the
+// reference sweep at `rate`, the sweep starting `delay_samples` into `rec` (from engine_measure).
+// valid10[b] = 0 where the band was not measured: outside the sweep (only 250 Hz..8 kHz are swept),
+// above 0.45 x rate, or less than 10 dB above the noise before the sweep. Returns the number of
+// valid bands; 0 and nothing written for a NULL pointer or n = 0.
+uint32_t engine_band_response(const float* rec, uint32_t n, double rate, double delay_samples,
+                              float* out_db10, uint8_t* valid10);
+// control. db and valid: speakers x 10, as engine_band_response gives them. Writes speakers x 10 cut-only
+// gains (-12..0 dB) for engine_set_eq. Nothing written for a NULL pointer, 0 or more than 8 speakers.
+void     engine_match_gains(const float* db, const uint8_t* valid, uint32_t speakers, float* out_gains);
 
 #ifdef __cplusplus
 }

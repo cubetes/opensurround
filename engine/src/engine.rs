@@ -2,6 +2,7 @@
 //! Threads: one control thread (add/remove/set_*), one capture thread (push_*), and one audio
 //! thread per slot (render). Everything reachable from push_* and render is allocation- and
 //! lock-free; each side's private state is guarded by a try-flag that never waits.
+use crate::eq::{Eq, EQ_BANDS, EQ_WORDS};
 use crate::resample::Resampler;
 use crate::ring::Ring;
 use crate::steer::Matrix;
@@ -76,6 +77,10 @@ struct RenderState {
     smoothed: f64, // error, frames
     delay: f64,    // ms in effect
     starved: Option<u64>, // anchor host time when the source ran out
+    eq: Eq,               // the tone curve in effect
+    eq_old: Eq,           // the curve it cross-fades from
+    eq_fade: usize,       // frames left of that cross-fade
+    eq_words: [u64; EQ_WORDS], // `eq` as set_eq handed it over
 }
 
 impl RenderState {
@@ -93,6 +98,10 @@ impl RenderState {
             smoothed: 0.0,
             delay: 0.0,
             starved: None,
+            eq: Eq::from_words(&[0; EQ_WORDS]),
+            eq_old: Eq::from_words(&[0; EQ_WORDS]),
+            eq_fade: 0,
+            eq_words: [0; EQ_WORDS],
         }
     }
 }
@@ -104,6 +113,7 @@ struct Slot {
     rate: AtomicU64,  // device rate, f64 bits
     delay: AtomicU32, // added ms, f32 bits
     matrix: Seq<12>,  // f32 bits; control → push
+    eq: Seq<EQ_WORDS>, // Eq::words; control → render
     rec: Seq<3>,      // [gen, ring index at go-live, global frame − ring index]; push → render
     underruns: AtomicU64,
     busy: AtomicBool,
@@ -196,6 +206,30 @@ fn mix(bed: &[f32], from: &Matrix, to: &Matrix, out: &mut [f32]) {
     }
 }
 
+/// The slot's tone curve. A new curve cross-fades in from the old one over `len` frames, both
+/// running side by side; a change during a cross-fade waits for it to end.
+fn apply_eq(st: &mut RenderState, want: Option<[u64; EQ_WORDS]>, out: &mut [f32], len: usize) {
+    if let Some(w) = want.filter(|w| st.eq_fade == 0 && *w != st.eq_words) {
+        (st.eq_old, st.eq, st.eq_fade, st.eq_words) = (st.eq, Eq::from_words(&w), len, w);
+    }
+    if st.eq_fade == 0 {
+        return st.eq.process(out);
+    }
+    let mut old = [0f32; 256];
+    for chunk in out.chunks_mut(256) {
+        let old = &mut old[..chunk.len()];
+        old.copy_from_slice(chunk);
+        st.eq_old.process(old);
+        st.eq.process(chunk);
+        for (o, p) in chunk.chunks_exact_mut(2).zip(old.chunks_exact(2)) {
+            st.eq_fade = st.eq_fade.saturating_sub(1);
+            let t = st.eq_fade as f32 / len as f32; // weight of the old curve
+            o[0] += (p[0] - o[0]) * t;
+            o[1] += (p[1] - o[1]) * t;
+        }
+    }
+}
+
 impl Engine {
     pub fn new(capture_rate: f64) -> Engine {
         assert!((1000.0..=1e6).contains(&capture_rate), "capture rate {capture_rate}");
@@ -210,6 +244,7 @@ impl Engine {
                 rate: AtomicU64::new(capture_rate.to_bits()),
                 delay: AtomicU32::new(0),
                 matrix: Seq::new(),
+                eq: Seq::new(),
                 rec: Seq::new(),
                 underruns: AtomicU64::new(0),
                 busy: AtomicBool::new(false),
@@ -253,6 +288,7 @@ impl Engine {
         s.rate.store(device_rate.to_bits(), Relaxed);
         s.delay.store(0f32.to_bits(), Relaxed);
         s.matrix.write([0; 12]);
+        s.eq.write([0; EQ_WORDS]);
         s.underruns.store(0, Relaxed);
         s.gen.fetch_add(1, Release);
         s.live.store(true, Release);
@@ -289,6 +325,15 @@ impl Engine {
     /// `Upmix3d::latency_frames`, equally for every slot.
     pub fn set_upmix_mode(&self, mode: UpmixMode) {
         self.mode.store(mode as u32, Relaxed);
+    }
+
+    /// Applied by render after the mix and gain ramps, before the soft clip; a change cross-fades over 20 ms.
+    pub fn set_eq(&self, slot: usize, gains_db: &[f32; EQ_BANDS]) {
+        if let Some(s) = self.slots.get(slot) {
+            let mut eq = Eq::new(f64::from_bits(s.rate.load(Relaxed)));
+            eq.set_gains_db(gains_db);
+            s.eq.write(eq.words());
+        }
     }
 
     pub fn underruns(&self, id: u32) -> u64 {
@@ -508,6 +553,8 @@ impl Engine {
             st.rs.pos = target;
             st.tracker.reset();
             (st.playing, st.gain, st.step, st.realign, st.smoothed, st.delay) = (true, 0.0, fade, false, 0.0, delay);
+            // Starting from silence: forget the old audio still ringing in the filters.
+            (st.eq, st.eq_fade) = (Eq::from_words(&st.eq_words), 0);
         }
         let error = st.rs.pos - target;
         if error.abs() > STALL_S * cr && delay == st.delay && !st.realign {
@@ -538,9 +585,11 @@ impl Engine {
             st.gain = (st.gain + st.step).clamp(0.0, 1.0);
             for v in f.iter_mut() {
                 bad |= !v.is_finite();
-                *v = soft_clip(*v * st.gain);
+                *v *= st.gain;
             }
         }
+        apply_eq(st, s.eq.read(), out, (FADE_S * dr) as usize);
+        out.iter_mut().for_each(|v| *v = soft_clip(*v));
         if bad {
             out.fill(0.0);
             let (live, anchor) = (st.live, st.anchor);
@@ -1086,6 +1135,56 @@ mod tests {
         assert!(((b - a) - 100.0 * MS).abs() < 0.1 * MS, "diff {} ms", (b - a) / MS);
         assert!(((a - a0) - (b - b0)).abs() < 1e-3 * MS, "shifts differ");
         assert!(((a - a0) - lat).abs() < 0.1 * MS, "shift {} ms", (a - a0) / MS);
+    }
+
+    #[test]
+    fn eq_change_does_not_click() {
+        let mut s = sim(&[(48e3, 48e3, 0.0)]);
+        let mut src = stereo(sine(200.0, 0.5));
+        let tail = |d: &Dev| peak(d.left().skip(d.rec.len() / 2 - 14_400));
+        s.run(1000.0, &mut src);
+        let mut cut = [0.0; EQ_BANDS];
+        cut[2..4].fill(-12.0); // 125 and 250 Hz, either side of the tone
+        s.e.set_eq(0, &cut);
+        s.run(2000.0, &mut src);
+        let cut_peak = tail(&s.devs[0]);
+        s.e.set_eq(0, &[-3.0; EQ_BANDS]);
+        s.run(3000.0, &mut src);
+        s.e.set_eq(0, &[0.0; EQ_BANDS]);
+        s.run(4000.0, &mut src);
+        let flat_peak = tail(&s.devs[0]);
+        let step = max_step(s.devs[0].left());
+        eprintln!("eq change: peak cut {cut_peak}, flat again {flat_peak}; step {step} vs bound {}", 1.5 * sine_step(200.0, 0.5));
+        assert!(cut_peak < 0.25, "the cut did not apply: {cut_peak}");
+        assert!((flat_peak - 0.5).abs() < 0.005, "flat is not a bypass: {flat_peak}");
+        assert!(step <= 1.5 * sine_step(200.0, 0.5), "step {step}");
+    }
+
+    #[test]
+    fn eq_keeps_alignment() {
+        let mut s = sim(&[(48e3, 48e3, 0.0), (48e3, 48e3, 3.3)]);
+        s.e.set_delay_ms(1, 100.0);
+        s.e.set_eq(1, &[-12.0, -12.0, -9.0, -6.0, -3.0, -6.0, -12.0, -3.0, -12.0, -12.0]);
+        let n0 = 48_000 + 123;
+        s.run(1500.0, &mut stereo(bursts(vec![n0])));
+        let (a, b) = (s.devs[0].onset(0), s.devs[1].onset(0));
+        let pb = peak(s.devs[1].left());
+        eprintln!("eq alignment: diff {:.4} ms, peak with eq {pb}", (b - a) / MS);
+        assert!(pb < 0.45, "the eq did not apply: {pb}");
+        assert!(((b - a) - 100.0 * MS).abs() < 0.1 * MS, "diff {} ms", (b - a) / MS);
+    }
+
+    #[test]
+    fn reused_slot_has_flat_eq() {
+        let mut s = sim(&[(48e3, 48e3, 0.0)]);
+        s.e.set_eq(0, &[-12.0; EQ_BANDS]);
+        s.e.remove_speaker(0);
+        assert_eq!(s.e.add_speaker(48e3), Some(0));
+        s.e.set_matrix(0, &lr(1.0));
+        s.e.set_eq(99, &[-12.0; EQ_BANDS]); // ignored
+        s.run(1000.0, &mut stereo(sine(1000.0, 0.5)));
+        let p = peak(s.devs[0].left().skip(s.devs[0].rec.len() / 2 - 14_400));
+        assert!((p - 0.5).abs() < 0.005, "peak {p}");
     }
 
     fn xorshift(x: &mut u64) -> f32 {
