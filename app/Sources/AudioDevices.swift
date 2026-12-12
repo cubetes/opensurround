@@ -10,6 +10,7 @@ struct AudioDevice: Identifiable, Hashable, Sendable {
     let sampleRate: Double
     let isBluetooth: Bool
     let reportedLatencyMs: Double
+    let inputLatencyMs: Double   // the same properties on the input scope
 }
 
 final class AudioDevices {
@@ -95,7 +96,8 @@ final class AudioDevices {
             inputChannels: channels(id, kAudioObjectPropertyScopeInput),
             sampleRate: rate,
             isBluetooth: transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE,
-            reportedLatencyMs: latencyMs(id, rate))
+            reportedLatencyMs: latencyMs(id, rate, kAudioObjectPropertyScopeOutput),
+            inputLatencyMs: latencyMs(id, rate, kAudioObjectPropertyScopeInput))
     }
 
     private func isPrivateAggregate(_ id: AudioDeviceID) -> Bool {
@@ -107,9 +109,9 @@ final class AudioDevices {
         return (d[kAudioAggregateDeviceIsPrivateKey] as? NSNumber)?.boolValue ?? false
     }
 
-    private func latencyMs(_ id: AudioDeviceID, _ rate: Double) -> Double {
+    /// Device latency + safety offset + first stream's latency on `scope`, in ms.
+    private func latencyMs(_ id: AudioDeviceID, _ rate: Double, _ scope: AudioObjectPropertyScope) -> Double {
         guard rate > 0 else { return 0 }
-        let scope = kAudioObjectPropertyScopeOutput
         let device: UInt32 = get(id, kAudioDevicePropertyLatency, scope) ?? 0
         let safety: UInt32 = get(id, kAudioDevicePropertySafetyOffset, scope) ?? 0
         var stream: UInt32 = 0

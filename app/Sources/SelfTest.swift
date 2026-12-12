@@ -3,9 +3,14 @@ import Foundation
 struct SelfTestReport: Sendable {
     struct Speaker: Sendable { let uid: String; let heard: Int; let meanOffsetMs: Double?; let spreadMs: Double?; let underruns: UInt64 }
     let speakers: [Speaker]
-    let maxMutualOffsetMs: Double?   // nil if a speaker was never heard
+    let clicks: Int                  // per speaker
+    let maxMutualOffsetMs: Double?   // nil with one speaker, or if a speaker was never heard
 
-    var passed: Bool { (maxMutualOffsetMs.map { $0 <= 5 } ?? false) && speakers.allSatisfy { $0.underruns == 0 } }
+    /// Every click heard, no underruns, and (with two or more speakers) means within 5 ms of each other.
+    var passed: Bool {
+        !speakers.isEmpty && speakers.allSatisfy { $0.heard == clicks && $0.underruns == 0 }
+            && (speakers.count == 1 || maxMutualOffsetMs.map { $0 <= 5 } == true)
+    }
 }
 
 /// Plays eight sweeps per speaker through the normal aligned path and checks they arrive together.
@@ -48,24 +53,26 @@ enum SelfTest {
             try Task.checkCancellation()
             let expected = rec.t0 + clip.offsetNs + arrival
             // 0.2 s either side of the expected arrival.
-            let range = Calibrator.sliceRange(fromNs: expected - second / 5, lengthNs: 9 * second / 10,
-                                              recordingStartNs: rec.startHostNs, rate: input.sampleRate, count: rec.samples.count)
-            guard let m = Calibrator.measure(rec.samples, range: range, sweep: micSweep) else { continue }
+            guard let range = Calibrator.sliceRange(fromNs: expected - second / 5, lengthNs: 9 * second / 10,
+                                                    recordingStartNs: rec.startHostNs, rate: input.sampleRate,
+                                                    count: rec.samples.count),
+                  let m = Calibrator.measure(rec.samples, range: range, sweep: micSweep) else { continue }
             offsets[c / clicks].append(Calibrator.offsetMs(recordingStartNs: rec.startHostNs, delaySamples: m.delay,
-                                                           micRate: input.sampleRate, referenceNs: expected))
+                                                           micRate: input.sampleRate, micLatencyMs: mic.inputLatencyMs,
+                                                           referenceNs: expected))
         }
-        return summary(uids: speakers.map(\.uid), offsetsMs: offsets, underruns: underruns)
+        return summary(uids: speakers.map(\.uid), offsetsMs: offsets, underruns: underruns, clicks: clicks)
     }
 
     /// Mean and spread (max − min) of each speaker's heard offsets; the largest gap between speakers' means.
-    static func summary(uids: [String], offsetsMs: [[Double]], underruns: [UInt64]) -> SelfTestReport {
+    static func summary(uids: [String], offsetsMs: [[Double]], underruns: [UInt64], clicks: Int) -> SelfTestReport {
         let speakers = zip(uids, zip(offsetsMs, underruns)).map { uid, v in
             let (o, u) = v
             return SelfTestReport.Speaker(uid: uid, heard: o.count, meanOffsetMs: o.isEmpty ? nil : o.reduce(0, +) / Double(o.count),
                                           spreadMs: o.isEmpty ? nil : o.max()! - o.min()!, underruns: u)
         }
         let means = speakers.compactMap(\.meanOffsetMs)
-        let mutual = means.count == speakers.count && !means.isEmpty ? means.max()! - means.min()! : nil
-        return SelfTestReport(speakers: speakers, maxMutualOffsetMs: mutual)
+        let mutual = means.count == speakers.count && means.count >= 2 ? means.max()! - means.min()! : nil
+        return SelfTestReport(speakers: speakers, clicks: clicks, maxMutualOffsetMs: mutual)
     }
 }

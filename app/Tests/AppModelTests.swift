@@ -117,35 +117,89 @@ struct CalibrationTimingTests {
         // Recording starts at 10.000 s; the sweep leaves at 10.500 s and is found 26,400 samples in at 48 kHz
         // (0.550 s), so it arrived at 10.550 s: 50 ms latency.
         let ms = try #require(Calibrator.latencyMs(recordingStartNs: 10_000_000_000, delaySamples: 26_400, micRate: 48_000,
-                                                   departureNs: 10_500_000_000))
+                                                   micLatencyMs: 0, departureNs: 10_500_000_000))
         #expect(abs(ms - 50) < 0.001)
         let frac = try #require(Calibrator.latencyMs(recordingStartNs: 10_000_000_000, delaySamples: 26_424.5, micRate: 48_000,
-                                                     departureNs: 10_500_000_000))
+                                                     micLatencyMs: 0, departureNs: 10_500_000_000))
         #expect(abs(frac - 50.5104) < 0.001)   // sub-sample delays keep their fraction
+        // A microphone that reports 12.5 ms of input latency heard it that much later than it arrived.
+        let corrected = try #require(Calibrator.latencyMs(recordingStartNs: 10_000_000_000, delaySamples: 26_400, micRate: 48_000,
+                                                          micLatencyMs: 12.5, departureNs: 10_500_000_000))
+        #expect(abs(corrected - 37.5) < 0.001)
     }
 
     @Test func impossibleLatenciesAreNotHeard() {
         // Arrived before it left: negative.
         #expect(Calibrator.latencyMs(recordingStartNs: 10_000_000_000, delaySamples: 4_800, micRate: 48_000,
-                                     departureNs: 10_500_000_000) == nil)
+                                     micLatencyMs: 0, departureNs: 10_500_000_000) == nil)
         // Over 2 s.
         #expect(Calibrator.latencyMs(recordingStartNs: 10_000_000_000, delaySamples: 48_000 * 3, micRate: 48_000,
-                                     departureNs: 10_500_000_000) == nil)
-        #expect(Calibrator.latencyMs(recordingStartNs: 0, delaySamples: .nan, micRate: 48_000, departureNs: 0) == nil)
-        #expect(Calibrator.latencyMs(recordingStartNs: 0, delaySamples: 10, micRate: 0, departureNs: 0) == nil)
+                                     micLatencyMs: 0, departureNs: 10_500_000_000) == nil)
+        #expect(Calibrator.latencyMs(recordingStartNs: 0, delaySamples: .nan, micRate: 48_000, micLatencyMs: 0, departureNs: 0) == nil)
+        #expect(Calibrator.latencyMs(recordingStartNs: 0, delaySamples: 10, micRate: 0, micLatencyMs: 0, departureNs: 0) == nil)
+        // The check applies to the corrected value: 1 ms raw minus 3 ms of mic latency is negative.
+        #expect(Calibrator.latencyMs(recordingStartNs: 10_000_000_000, delaySamples: 24_048, micRate: 48_000,
+                                     micLatencyMs: 3, departureNs: 10_500_000_000) == nil)
         // The self-test offset itself may be negative.
         #expect(abs(Calibrator.offsetMs(recordingStartNs: 10_000_000_000, delaySamples: 4_800, micRate: 48_000,
-                                        referenceNs: 10_500_000_000) + 400) < 0.001)
+                                        micLatencyMs: 0, referenceNs: 10_500_000_000) + 400) < 0.001)
     }
 
-    @Test func sliceIsClippedToTheRecording() {
+    @Test func sliceMustFitInTheRecording() {
         // 0.1 s after the recording start, 0.5 s long, at 48 kHz.
         #expect(Calibrator.sliceRange(fromNs: 1_100_000_000, lengthNs: 500_000_000, recordingStartNs: 1_000_000_000,
                                       rate: 48_000, count: 100_000) == 4_800..<28_800)
-        // Starts before the recording, ends past it.
+        // Starts before the recording, or ends past it: cut short, so not measured.
         #expect(Calibrator.sliceRange(fromNs: 900_000_000, lengthNs: 500_000_000, recordingStartNs: 1_000_000_000,
-                                      rate: 48_000, count: 10_000) == 0..<10_000)
-        #expect(Calibrator.sliceRange(fromNs: 0, lengthNs: 1, recordingStartNs: 0, rate: 0, count: 10).isEmpty)
+                                      rate: 48_000, count: 100_000) == nil)
+        #expect(Calibrator.sliceRange(fromNs: 1_100_000_000, lengthNs: 500_000_000, recordingStartNs: 1_000_000_000,
+                                      rate: 48_000, count: 28_799) == nil)
+        #expect(Calibrator.sliceRange(fromNs: 0, lengthNs: 1, recordingStartNs: 0, rate: 0, count: 10) == nil)
+    }
+
+    @Test func feederPlacesTheSweepAtItsStamp() {
+        // 44.1 kHz: 441-frame blocks. Clip 0's sweep starts 100 frames into block 100; clip 1 starts at 2 s.
+        let rate = 44_100.0, t0: UInt64 = 1_000_000_000
+        let starts = [44_100 + 100, 88_200], sweep: [Float] = [1, 2, 3]
+        var buffer = [Float](repeating: 9, count: 441 * 2)
+        let b = Calibrator.feedBlock(100, t0: t0, rate: rate, starts: starts, sweep: sweep, into: &buffer)
+        #expect(b.stampNs == 2_000_000_000 && b.latestPushNs == 1_900_000_000 && b.clip == 0)
+        #expect(buffer[198] == 0 && buffer[199] == 0)                      // frame 99: silence
+        #expect(buffer[200] == 1 && buffer[201] == 1 && buffer[202] == 2)  // frame 100 = stamp t0 + 44,200 / rate
+        #expect(buffer[206] == 0)                                          // after the sweep: silence
+        // The window switches 0.25 s (11,025 frames) before clip 1: block 175 starts at frame 77,175.
+        #expect(Calibrator.feedBlock(174, t0: t0, rate: rate, starts: starts, sweep: sweep, into: &buffer).clip == 0)
+        let c = Calibrator.feedBlock(175, t0: t0, rate: rate, starts: starts, sweep: sweep, into: &buffer)
+        #expect(c.clip == 1 && buffer.allSatisfy { $0 == 0 })
+        #expect(c.stampNs == t0 + 1_750_000_000)
+    }
+
+    @Test func measuresASyntheticRecording() throws {
+        // Capture at 48 kHz: speaker 1's sweep is stamped t0 + 3 s and leaves 360 ms later.
+        let captureRate = 48_000.0, micRate = 44_100.0, t0: UInt64 = 5_000_000_000
+        let starts = [Int((Double(Calibrator.sweepStampNs(t0: 0, k: 1)) * captureRate / 1e9).rounded())]
+        var buffer = [Float](repeating: 0, count: 480 * 2)
+        let b = Calibrator.feedBlock(starts[0] / 480, t0: t0, rate: captureRate, starts: starts, sweep: [1], into: &buffer)
+        #expect(buffer[0] == 1)   // the block holding the sweep's first frame
+        let departure = Calibrator.departureNs(stampNs: b.stampNs, addedMs: Calibrator.addedMs)
+
+        // The 44.1 kHz recording starts at 5.2 s: low noise, then the mic-rate sweep at a known sample.
+        let recordingStart: UInt64 = 5_200_000_000, at = 141_098, micLatencyMs = 2.0
+        var seed: UInt32 = 1
+        var samples = (0..<230_000).map { _ in
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            return (Float(seed >> 8) / Float(1 << 24) - 0.5) * 0.002
+        }
+        let sweep = Calibrator.sweep(rate: micRate)
+        for (i, v) in sweep.enumerated() { samples[at + i] += 0.1 * v }
+        let expected = Double(at) / micRate * 1000 - Double(departure - recordingStart) / 1e6 - micLatencyMs   // 37.5 ms
+
+        let m = try #require(Calibrator.measureLatency(samples: samples, startHostNs: recordingStart, micRate: micRate,
+                                                       micLatencyMs: micLatencyMs, sweep: sweep, departureNs: departure))
+        #expect(abs(Double(m.latencyMs) - expected) < 0.1, "\(m.latencyMs) vs \(expected)")
+        // The same recording cut before the window ends is not measured.
+        #expect(Calibrator.measureLatency(samples: Array(samples.prefix(200_000)), startHostNs: recordingStart, micRate: micRate,
+                                          micLatencyMs: micLatencyMs, sweep: sweep, departureNs: departure) == nil)
     }
 
     @Test func trimsCutOnlyAndSkipUnheard() {
@@ -163,12 +217,21 @@ struct CalibrationTimingTests {
     }
 
     @Test func selfTestSummary() {
-        let r = SelfTest.summary(uids: ["a", "b"], offsetsMs: [[1, 2, 3], [-1, -1]], underruns: [0, 0])
+        let r = SelfTest.summary(uids: ["a", "b"], offsetsMs: [[1, 2, 3], [-1, -1, -1]], underruns: [0, 0], clicks: 3)
         #expect(r.speakers.map(\.meanOffsetMs) == [2, -1] && r.speakers.map(\.spreadMs) == [2, 0])
         #expect(r.maxMutualOffsetMs == 3 && r.passed)
-        #expect(!SelfTest.summary(uids: ["a", "b"], offsetsMs: [[0], [6]], underruns: [0, 0]).passed)
-        #expect(!SelfTest.summary(uids: ["a"], offsetsMs: [[0]], underruns: [1]).passed)
-        let unheard = SelfTest.summary(uids: ["a", "b"], offsetsMs: [[0], []], underruns: [0, 0])
+        #expect(!SelfTest.summary(uids: ["a", "b"], offsetsMs: [[0], [6]], underruns: [0, 0], clicks: 1).passed)
+        #expect(!SelfTest.summary(uids: ["a"], offsetsMs: [[0]], underruns: [1], clicks: 1).passed)
+        let unheard = SelfTest.summary(uids: ["a", "b"], offsetsMs: [[0], []], underruns: [0, 0], clicks: 1)
         #expect(unheard.maxMutualOffsetMs == nil && !unheard.passed)
+        // One click of eight heard is not enough, even when the offsets agree.
+        #expect(!SelfTest.summary(uids: ["a", "b"], offsetsMs: [[0], [0]], underruns: [0, 0], clicks: 8).passed)
+        #expect(!SelfTest.summary(uids: ["a", "b"], offsetsMs: [Array(repeating: 0, count: 8), [0]], underruns: [0, 0],
+                                  clicks: 8).passed)
+        // One speaker: no mutual offset; the result rests on clicks heard and underruns only.
+        let one = SelfTest.summary(uids: ["a"], offsetsMs: [Array(repeating: 40, count: 8)], underruns: [0], clicks: 8)
+        #expect(one.maxMutualOffsetMs == nil && one.passed)
+        #expect(!SelfTest.summary(uids: ["a"], offsetsMs: [Array(repeating: 0, count: 7)], underruns: [0], clicks: 8).passed)
+        #expect(!SelfTest.summary(uids: [], offsetsMs: [], underruns: [], clicks: 8).passed)
     }
 }

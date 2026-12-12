@@ -6,6 +6,8 @@ import Foundation
 struct MicState {
     var count = 0               // frames written to `buffer`
     var startHostNs: UInt64 = 0 // host time of frame 0
+    var nextSampleTime = 0.0    // device sample time the next callback should start at
+    var gaps = 0                // callbacks that did not follow on (a dropped cycle shifts every later index)
 }
 
 final class MicContext {
@@ -38,12 +40,17 @@ private func micProc(_: AudioObjectID, _: UnsafePointer<AudioTimeStamp>, inData:
     for b in 0..<list.count { channels += Int(list[b].mNumberChannels) }
     guard channels > 0 else { return noErr }
     let frames = Int(list[0].mDataByteSize) / (4 * max(Int(list[0].mNumberChannels), 1))
-    if st.pointee.count == 0 {
-        guard inTime.pointee.mFlags.contains(.hostTimeValid) else { return noErr }
-        st.pointee.startHostNs = hostNanos(inTime.pointee.mHostTime)
-    }
     let n = min(frames, ctx.capacity - st.pointee.count)   // a full buffer stops writing
     guard n > 0 else { return noErr }
+    let time = inTime.pointee
+    let sampleTimeValid = time.mFlags.contains(.sampleTimeValid)
+    if st.pointee.count == 0 {
+        guard time.mFlags.contains(.hostTimeValid), sampleTimeValid else { return noErr }
+        st.pointee.startHostNs = hostNanos(time.mHostTime)
+    } else if !sampleTimeValid || abs(time.mSampleTime - st.pointee.nextSampleTime) > 0.5 {
+        st.pointee.gaps += 1
+    }
+    st.pointee.nextSampleTime = time.mSampleTime + Double(frames)
     let out = ctx.buffer + st.pointee.count
     for f in 0..<n { out[f] = 0 }
     for b in 0..<list.count {
@@ -115,6 +122,7 @@ final class MicInput: @unchecked Sendable {
         let state = ctx.state.pointee
         let alive = audioProperty(device.id, kAudioDevicePropertyDeviceIsAlive, as: UInt32.self) ?? 0
         guard state.count > 0, alive != 0 else { throw AudioError.deviceGone(device.name) }
+        guard state.gaps == 0 else { throw CalibrationError.droppedAudio }
         return (Array(UnsafeBufferPointer(start: ctx.buffer, count: state.count)), state.startHostNs)
     }
 

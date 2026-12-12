@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 
 @main
@@ -25,7 +26,13 @@ enum Launcher {
         }
         if args.contains("--calibrate") || args.contains("--selftest") {
             let task = Task { exit(await measure(args)) }
-            let sources = onStopSignals { task.cancel() }
+            let sources = onStopSignals {
+                task.cancel()   // tears down cleanly; the fallback covers waits that ignore cancellation
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    FileHandle.standardError.write(Data("Surround: stopped.\n".utf8))
+                    exit(1)
+                }
+            }
             withExtendedLifetime(sources) { dispatchMain() }
         }
         // Quit through AppKit so applicationWillTerminate tears the audio down.
@@ -37,20 +44,36 @@ enum Launcher {
     /// `--selftest` calibrates once, then plays through the aligned path and prints the self-test JSON line.
     /// Exit 0 when every speaker is heard (and the self-test passes), 2 without microphone access, else 1.
     /// Saved settings are neither read nor written; the Mac's sound is not captured.
+    /// `--permission-timeout <s>` (default 60) bounds the wait for an answer to the microphone dialog.
     private static func measure(_ args: [String]) async -> Int32 {
         func fail(_ text: String, _ code: Int32 = 1) -> Int32 {
             FileHandle.standardError.write(Data("Surround: \(text)\n".utf8))
             return code
         }
+        let log: @Sendable (String) -> Void = { FileHandle.standardError.write(Data("\($0)\n".utf8)) }
         func values(_ flag: String) -> [String] { args.indices.dropLast().filter { args[$0] == flag }.map { args[$0 + 1] } }
         let uids = values("--speaker")
         let repeats = values("--repeat").last.map { Int($0) ?? 0 } ?? 1
-        guard !uids.isEmpty, repeats > 0 else {
+        let timeout = values("--permission-timeout").last.map { Double($0) ?? 0 } ?? 60
+        guard !uids.isEmpty, repeats > 0, timeout > 0, timeout.isFinite else {
             return fail("usage: Surround --calibrate|--selftest [--mic <uid>] --speaker <uid>... [--repeat N]")
         }
-        guard await MicInput.allowed() else {
-            return fail("microphone access is not allowed. Allow it in System Settings > Privacy & Security > Microphone "
-                        + "for the app this was started from, then run again.", 2)
+        let grant = "to allow the microphone, run this again and click Allow in the macOS dialog, or turn it on in "
+            + "System Settings > Privacy & Security > Microphone for the app this was started from (e.g. Terminal)."
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: break
+        case .notDetermined:
+            log("Surround: asking for microphone access; click Allow in the macOS dialog (waiting up to \(Int(timeout)) s).")
+            let giveUp = DispatchWorkItem {   // requestAccess cannot be cancelled, so the timeout ends the process
+                FileHandle.standardError.write(Data("Surround: no answer to the microphone dialog; \(grant)\n".utf8))
+                exit(2)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: giveUp)
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            giveUp.cancel()
+            guard granted else { return fail("microphone access was not allowed; \(grant)", 2) }
+        default:
+            return fail("microphone access is not allowed; \(grant)", 2)
         }
         let audio = AudioDevices()
         let inputs = audio.inputs(), devices = audio.outputs()
@@ -66,7 +89,6 @@ enum Launcher {
             for o in outputs { o.stop() }
             engine_free(engine)
         }
-        let log: @Sendable (String) -> Void = { FileHandle.standardError.write(Data("\($0)\n".utf8)) }
         func json(_ object: Any) {
             if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) {
                 print(String(decoding: data, as: UTF8.self))
@@ -216,11 +238,11 @@ enum Launcher {
 
     private static func listDevices() {
         let audio = AudioDevices()
-        func line(_ d: AudioDevice, _ channels: Int) -> String {
-            "\(d.name) | \(d.uid) | \(channels) | \(d.sampleRate) | \(d.isBluetooth) | \(String(format: "%.2f", d.reportedLatencyMs))"
+        func line(_ d: AudioDevice, _ channels: Int, _ latencyMs: Double) -> String {
+            "\(d.name) | \(d.uid) | \(channels) | \(d.sampleRate) | \(d.isBluetooth) | \(String(format: "%.2f", latencyMs))"
         }
-        for d in audio.outputs() { print("output: " + line(d, d.outputChannels)) }
-        for d in audio.inputs() { print("input: " + line(d, d.inputChannels)) }
+        for d in audio.outputs() { print("output: " + line(d, d.outputChannels, d.reportedLatencyMs)) }
+        for d in audio.inputs() { print("input: " + line(d, d.inputChannels, d.inputLatencyMs)) }
     }
 }
 
