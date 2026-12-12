@@ -34,9 +34,40 @@ struct PlacementTests {
     @Test func everySpotIsInsideTheRoomEvenWhenItIsSmall() {
         let small = Placement.suggest(roomWidth: 2, roomDepth: 2, listenerX: 0, listenerY: 0, speakers: crowd(8))
         #expect(small.allSatisfy { abs($0.x) <= 0.7 + 0.001 && abs($0.y) <= 0.7 + 0.001 })   // 0.3 m inside each wall
-        // listener against the back wall: the rear spots cannot keep the margin, but they stay in the room
+        // listener against the back wall: the rear-centre speaker gets no spot (ruling 2026-12-13), the rest stay in the room
         let wall = Placement.suggest(roomWidth: 4, roomDepth: 4, listenerX: 0, listenerY: -1.9, speakers: crowd(6))
-        #expect(wall.count == 6 && wall.allSatisfy { abs($0.x) <= 2 && abs($0.y) <= 2 })
+        #expect(wall.count == 5 && wall.allSatisfy { abs($0.x) <= 2 && abs($0.y) <= 2 })
+    }
+
+    @Test func nearAWallSpotsStayApartAndOffTheListener() {
+        for (lx, ly) in [(Float(0), Float(-1.9)), (0, -1.6), (1.9, 0)] {
+            for n in [2, 5, 6] {
+                let r = Placement.place(roomWidth: 4, roomDepth: 4, listenerX: lx, listenerY: ly, speakers: crowd(n))
+                let tag = "listener (\(lx), \(ly)), \(n) speakers"
+                #expect(r.spots.allSatisfy { abs($0.x) <= 2 && abs($0.y) <= 2 && hypot($0.x - lx, $0.y - ly) >= 0.8 - 0.001 }, "\(tag)")
+                for (i, a) in r.spots.enumerated() { for b in r.spots[(i + 1)...] { #expect(hypot(a.x - b.x, a.y - b.y) >= 0.5 - 0.001, "\(tag)") } }
+                #expect(r.spots.allSatisfy { !Placement.moveText(for: $0, name: "X", listenerX: lx, listenerY: ly).contains("where you sit") }, "\(tag)")
+                #expect(r.spots.count + r.noSpot.count == n, "\(tag)")
+            }
+        }
+    }
+
+    @Test func theRearSpeakerGetsNoSpotWhenThereIsNoRoomBehind() {
+        for ly in [Float(-1.9), -1.6] {   // against the back wall, and on a couch
+            let r = Placement.place(roomWidth: 4, roomDepth: 4, listenerX: 0, listenerY: ly, speakers: crowd(6))
+            #expect(r.spots.count == 5 && !r.spots.contains { $0.angle == 180 } && r.noSpot.map(\.behind) == [true], "ly \(ly)")
+        }
+        #expect(Placement.noSpotText(name: "Onyx", behind: true) == "Onyx has no good spot behind you. Leave it where it is.")
+        #expect(Placement.noSpotText(name: "Onyx", behind: false) == "Onyx has no good spot in front of you. Leave it where it is.")
+        let roomy = Placement.place(roomWidth: 6, roomDepth: 6, listenerX: 0, listenerY: 0, speakers: crowd(6))
+        #expect(roomy.spots.count == 6 && roomy.noSpot.isEmpty)
+    }
+
+    @Test func rowsKeepTheirDistancesTogetherAndAreSpokenInMetres() {
+        let row = "Move Dell to 1.3 m ahead, 0.4 m left"
+        #expect(Placement.unbroken(row) == "Move Dell to 1.3\u{00A0}m ahead, 0.4\u{00A0}m left")
+        #expect(Placement.spoken(row) == "Move Dell to 1.3 metres ahead, 0.4 metres left")
+        #expect(Placement.spoken("Move Dell to 1.3 m straight ahead") == "Move Dell to 1.3 metres straight ahead")
     }
 
     @Test func oneRadiusForAllWhenTheRoomAllowsAndItIsCapped() {

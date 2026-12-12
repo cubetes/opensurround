@@ -207,6 +207,9 @@ struct RoomWindow: View {
             }
         }
         .navigationTitle("Room")
+        .onChange(of: selection) { _, now in if now != nil { suggesting = false } }   // the ghosts never show without their panel
+        .onChange(of: inspectorShown) { _, shown in if !shown { suggesting = false } }
+        .onChange(of: model.placementSpeakers().isEmpty) { _, none in if none { suggesting = false } }
         .navigationSubtitle(model.statusLine.replacingOccurrences(of: "Timing is the Mac’s guess", with: "Mac’s guess"))   // the long form is cut by the scene picker (design review m2)
         .toolbar { toolbar }
         .background {

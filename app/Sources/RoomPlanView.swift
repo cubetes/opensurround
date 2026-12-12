@@ -379,7 +379,7 @@ struct RoomPlanView: View {
                 for g in ghosts {
                     let to = screen(PlanSpot(x: g.x, y: g.y), size), from = screen(s.spot(of: g.uid), size)
                     var line = Path(); line.move(to: from); line.addLine(to: to)
-                    ctx.stroke(line, with: .color(Style.outline), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                    ctx.stroke(line, with: .color(Style.outline), style: StrokeStyle(lineWidth: high ? 2 : 1, dash: [3, 3]))
                     let ring = Path(ellipseIn: CGRect(x: to.x - 18, y: to.y - 18, width: 36, height: 36))
                     ctx.fill(ring, with: .color(Style.surface.opacity(0.7)))
                     ctx.stroke(ring, with: .color(Color.accentColor), style: StrokeStyle(lineWidth: 2, dash: [4, 3]))

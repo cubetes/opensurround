@@ -218,17 +218,24 @@ struct RoomInspector: View {
     var lineUp: () -> Void
     var usePositions: ([Placement.Spot]) -> Void
 
+    private enum Target { case use, done, suggest }
+    @FocusState private var focus: Target?
+    @AccessibilityFocusState private var axFocus: Target?
+
     /// The placement helper (plan task 17b): the button, then the advice with Use These Positions and Done.
-    @ViewBuilder private func placement(_ spots: [Placement.Spot]) -> some View {
+    @ViewBuilder private func placement(_ plan: (spots: [Placement.Spot], noSpot: [(uid: String, behind: Bool)])) -> some View {
         let s = model.settings
+        let spots = plan.spots
+        let empty = spots.isEmpty && plan.noSpot.isEmpty
         let now = Dictionary(uniqueKeysWithValues: model.placementSpeakers().map { ($0.uid, $0) })
-        if suggesting && !spots.isEmpty {
+        let rows = spots.compactMap { spot in now[spot.uid].map { (spot.uid, Placement.advice(for: spot, name: model.speakerName(spot.uid), from: $0, listenerX: s.listenerX, listenerY: s.listenerY)) } }
+            + plan.noSpot.map { ($0.uid, Placement.noSpotText(name: model.speakerName($0.uid), behind: $0.behind)) }
+        let toMove = spots.filter { sp in now[sp.uid].map { hypot($0.x - sp.x, $0.y - sp.y) > Placement.wellPlaced } ?? false }.count
+        if suggesting && !empty {
             VStack(alignment: .leading, spacing: 4) {
-                ForEach(spots, id: \.uid) { spot in
-                    if let from = now[spot.uid] {
-                        Text(Placement.advice(for: spot, name: model.speakerName(spot.uid), from: from, listenerX: s.listenerX, listenerY: s.listenerY))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                ForEach(rows, id: \.0) { row in
+                    Text(Placement.unbroken(row.1)).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel(Placement.spoken(row.1))
                 }
             }
             .accessibilityElement(children: .contain).accessibilityLabel("Suggested placement")
@@ -236,17 +243,26 @@ struct RoomInspector: View {
             HStack {
                 Button { usePositions(spots); suggesting = false } label: { Text("Use These Positions").frame(maxWidth: .infinity).hitTarget() }
                     .buttonStyle(.borderedProminent).controlSize(s.textScale >= 1.4 ? .large : .regular)
+                    .focused($focus, equals: .use).accessibilityFocused($axFocus, equals: .use)
                     .accessibilityHint("Moves the speakers on the plan to the suggested spots. You can undo it.")
                 Button { suggesting = false } label: { Text("Done").hitTarget() }
                     .buttonStyle(.bordered).controlSize(s.textScale >= 1.4 ? .large : .regular)
+                    .focused($focus, equals: .done).accessibilityFocused($axFocus, equals: .done)
                     .accessibilityHint("Hides the suggested spots.")
             }
+            .onAppear {   // the panel replaced the button: move focus in, and read the advice out
+                let target: Target = toMove > 0 ? .use : .done
+                (focus, axFocus) = (target, target)
+                AccessibilityNotification.Announcement(rows.map { Placement.spoken($0.1) }.joined(separator: ". ")).post()
+            }
+            .onDisappear { Task { @MainActor in (focus, axFocus) = (.suggest, .suggest) } }   // and back to the button when it closes
         } else {
             Button { suggesting = true } label: { Text("Suggest Placement").frame(maxWidth: .infinity).hitTarget() }
                 .buttonStyle(.bordered).controlSize(s.textScale >= 1.4 ? .large : .regular)
-                .disabled(spots.isEmpty)
-                .accessibilityHint(spots.isEmpty ? "Tick a speaker that is connected first." : "Shows where to put your speakers for the best surround.")
-            if spots.isEmpty { Helper("Tick a speaker that is connected, then ask where to put it.") }
+                .focused($focus, equals: .suggest).accessibilityFocused($axFocus, equals: .suggest)
+                .disabled(empty)
+                .accessibilityHint(empty ? "Tick a speaker that is connected first." : "Shows where to put your speakers for the best surround.")
+            if empty { Helper("Tick a speaker that is connected, then ask where to put it.") }
         }
     }
 
@@ -273,7 +289,7 @@ struct RoomInspector: View {
             Section("Room") {
                 sizeRow("Width", \.roomWidth)
                 sizeRow("Depth", \.roomDepth)
-                placement(model.placementSuggestion())
+                placement(model.placement())
                 Helper("The plan is the room seen from above. You are the arrow, facing the front.")
             }
             Section("Lining up") {
