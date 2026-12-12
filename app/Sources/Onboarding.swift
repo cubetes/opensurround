@@ -71,8 +71,8 @@ enum SetUp {
     /// The speaker list's one sentence when no output device is found.
     static let noSpeakers = "No speakers found yet."
 
-    /// Height of the room plan on the place step: 330 pt, less at the larger text sizes.
-    static func planHeight(textScale: Double) -> Double { 330 - (textScale - 1) * 250 }
+    /// Height of the room plan on the place step: 310 pt, so the step fits the window at the standard size; less at the larger text sizes.
+    static func planHeight(textScale: Double) -> Double { 310 - (textScale - 1) * 200 }
 
     static let tickOneHelp = "Tick at least one speaker."
     static let placeNeedsOneHelp = "Go back and tick at least one speaker."

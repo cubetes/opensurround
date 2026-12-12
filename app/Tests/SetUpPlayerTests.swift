@@ -57,7 +57,7 @@ struct SetUpPlayerTests {
     @Test func theListHoldsSixRowsAtTheirScaledHeightAndThePlanShrinksAtTheLargerTextSizes() {
         #expect(SetUp.listHeight(devices: 4, textScale: 1.0) == 152 && SetUp.listHeight(devices: 9, textScale: 1.0) == 224)   // six rows, then it scrolls
         #expect(abs(SetUp.listHeight(devices: 6, textScale: 1.4) - 310.4) < 1e-9 && SetUp.listHeight(devices: 0, textScale: 1.0) == 44)
-        #expect(SetUp.planHeight(textScale: 1.0) == 330 && abs(SetUp.planHeight(textScale: 1.4) - 230) < 1e-9)
+        #expect(SetUp.planHeight(textScale: 1.0) == 310 && abs(SetUp.planHeight(textScale: 1.4) - 230) < 1e-9)
         #expect(SetUp.noSpeakers == "No speakers found yet.")
     }
 

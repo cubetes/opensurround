@@ -386,7 +386,7 @@ enum Problems {
     /// `rolesText`, but a speaker that plays no place of its own says where it stands, so the line is never empty.
     static func rolesText(_ channels: [Int], stereo: Bool, dx: Float, dy: Float) -> String {
         guard roleNames(channels.filter { $0 != 3 }, stereo: stereo).isEmpty else { return rolesText(channels, stereo: stereo) }
-        return ([positionRole(dx: dx, dy: dy)] + (channels.contains(3) ? ["deep bass"] : [])).joined(separator: ", ")
+        return ([positionRole(dx: dx, dy: dy)] + (!stereo && channels.contains(3) ? ["deep bass"] : [])).joined(separator: ", ")   // Stereo sends nothing on the bass channel
     }
 
     /// A marker's one role line with the same fallback: "Front left", or "Centre, deep bass" for a speaker that only plays bass.

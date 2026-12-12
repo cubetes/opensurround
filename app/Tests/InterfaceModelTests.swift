@@ -1,3 +1,4 @@
+import AppKit
 import CoreAudio
 import Foundation
 import Testing
@@ -120,6 +121,29 @@ struct InterfaceModelTests {
         #expect(Problems.mainRole([], stereo: false, dx: 0, dy: -2) == "Behind you")
         #expect(Problems.rolesText([0, 2, 4, 3], stereo: false, dx: 0, dy: 1) == "Front left, centre, deep bass")   // real roles win
         #expect(Problems.mainRole([4], stereo: false, dx: 1, dy: -1) == "Surround left")
+        // Stereo sends nothing on the bass channel: the fallback says where it stands, without deep bass
+        #expect(Problems.rolesText([3], stereo: true, dx: 0.2, dy: 2) == "Centre")
+        #expect(Problems.mainRole([3], stereo: true, dx: 0.2, dy: 2) == "Centre")
+    }
+
+    @Test func aSpeakerThatPlaysNothingHasNoRoleAndTheInspectorSaysADash() {
+        let on = AppModel(sample: UISnapshots.sample())
+        #expect(on.rolesLine("dell") != nil && on.rolesLine("dell", one: true) != nil)   // playing: a role on the plan and in the inspector
+        #expect(on.rolesLine("tv") == nil)                                               // connected, not ticked: plays nothing
+        var s = UISnapshots.sample()
+        s.settings.running = false; s.running = false; s.playing = []; s.roles = [:]
+        #expect(AppModel(sample: s).rolesLine("dell") == nil)                            // Surround off
+    }
+
+    @Test func theFullWidthSegmentsSayTheirValueAndFollowDisabled() {
+        let c = NSSegmentedControl(labels: ["Film", "Music", "Game", "Night"], trackingMode: .selectOne, target: nil, action: nil)
+        FullWidthSegments(label: "Scene", hint: "Changes several sound settings at once.", titles: ["Film", "Music", "Game", "Night"],
+                          selected: nil, value: Scene.custom.title, large: false, onSelect: { _ in }).configure(c, enabled: false)
+        #expect(c.accessibilityLabel() == "Scene" && c.accessibilityValue() as? String == "Custom")   // no segment chosen: VoiceOver still says Custom
+        #expect(c.selectedSegment == -1 && !c.isEnabled)
+        FullWidthSegments(label: "Surround", hint: "How stereo sound is spread around you.", titles: ["Stereo", "Ambience", "3D"],
+                          selected: 2, value: "3D", large: false, onSelect: { _ in }).configure(c, enabled: true)
+        #expect(c.accessibilityValue() as? String == "3D" && c.isEnabled)
     }
 
     @Test func applyingStoresWhenAndHowFarTheSpeakerWas() {

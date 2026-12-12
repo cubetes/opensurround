@@ -46,29 +46,77 @@ enum PlanEdit {
     }
 }
 
-/// The window gives its first focus to the first marker, with no ring and no say from the user (`.defaultFocus` on the list did not stop it).
-/// That one focus is dropped, and keys act on a marker only once the focus is the user's.
+/// SwiftUI hands the plan a first focus on the first marker by itself, with no say from the user (`.defaultFocus` did not stop it).
+/// Measured in a real window: it arrives when the plan is first drawn, whether or not the window is key yet.
+/// The gate decides by when a focus arrives: before the plan's window is key, or in its first turn as key, it is the window's own
+/// and is dropped; after that it is the user's. A focus the plan moves itself (a click, the sidebar's Return, VoiceOver) is always kept.
+/// A ring shows, and keys act, only on a focus the gate let through.
 struct FocusGate: Equatable {
-    private(set) var settled = false
-    private var dropped = false
+    /// lean: the automatic focus came 19 ms after the plan was in a key window; 0.5 s covers a slow first layout. A Tab sooner is lost once.
+    static let turn: TimeInterval = 0.5
+    private var keySince: TimeInterval?   // when the plan was first in a key window
+    private var userGave = false
+    private(set) var admitted: String?    // the last focus let through
 
-    /// A change of focus to `id`: true when it is the automatic first one, which the plan must clear. The change after it (the clearing) settles the gate.
-    mutating func isAutomatic(_ id: String?) -> Bool {
-        if settled { return false }
-        if dropped { settled = true; return false }
-        if id != nil { dropped = true; return true }
-        return false
+    /// The plan is in a key window at `t` (system uptime): it appeared in one, or its window became key.
+    mutating func windowIsKey(at t: TimeInterval) { if keySince == nil { keySince = t } }
+
+    /// The plan itself moved the focus: that focus, and every later one, is the user's.
+    mutating func userMoved() { userGave = true }
+
+    /// A focus that arrives at `t`: true when the plan must clear it, because the user did not give it.
+    func drops(_ id: String?, at t: TimeInterval) -> Bool {
+        guard id != nil, !userGave else { return false }
+        guard let since = keySince else { return true }
+        return t < since + Self.turn
     }
 
-    /// The plan itself moved the focus (a click, the sidebar's Return, VoiceOver): from now on every focus is the user's.
-    mutating func userMoved() { settled = true }
+    /// Records a change of focus to `id` at `t`; false when the plan must clear it.
+    mutating func admit(_ id: String?, at t: TimeInterval) -> Bool {
+        let keep = !drops(id, at: t)
+        admitted = keep ? id : nil
+        return keep
+    }
 
-    /// Whether a key press may act on marker `id`: it is the focused one, and that focus is the user's.
-    func acts(on id: String, focus: String?) -> Bool { settled && focus == id }
+    /// Whether marker `id` shows a ring and takes keys: it is focused, and the gate let that focus through.
+    func acts(on id: String, focus: String?) -> Bool { focus == id && admitted == id }
+}
+
+/// Tells the plan whether its window was key when the plan appeared, and each time that window becomes key.
+private struct KeyWindowWatcher: NSViewRepresentable {
+    var appeared: (Bool) -> Void
+    var becameKey: () -> Void
+
+    func makeNSView(context: Context) -> Watcher { Watcher(self) }
+    func updateNSView(_ view: Watcher, context: Context) { view.owner = self }
+
+    final class Watcher: NSView {
+        var owner: KeyWindowWatcher
+        private var token: NSObjectProtocol?
+
+        init(_ owner: KeyWindowWatcher) {
+            self.owner = owner
+            super.init(frame: .zero)
+        }
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidMoveToWindow() {
+            token.map(NotificationCenter.default.removeObserver)
+            token = nil
+            guard let window else { return }
+            // queue nil: runs at once, while the window becomes key
+            token = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: nil) { [weak self] _ in
+                MainActor.assumeIsolated { self?.owner.becameKey() }
+            }
+            DispatchQueue.main.async { [weak self] in   // not during the view update that added this view
+                MainActor.assumeIsolated { if let self, let w = self.window { self.owner.appeared(w.isKeyWindow) } }
+            }
+        }
+    }
 }
 
 /// Where each marker's name and role line go (design §3.3.4): below its ring, else above, else beside it; always inside the room,
-/// never on another marker or label. Pure, so it can be tested.
+/// and on another marker or label only when no spot inside the room is free. Pure, so it can be tested.
 enum PlanLabels {
     static let ring: CGFloat = 48, gap: CGFloat = 3
 
@@ -79,8 +127,9 @@ enum PlanLabels {
         return CGSize(width: min(wide.rounded(.up), 120 * scale) + 4, height: (11 * scale * 1.25).rounded(.up) * (role == nil ? 1 : 2))
     }
 
-    /// `sizes[i]` is label i's size and `centres[i]` its marker's ring centre. `blocked` are other things a label must not cover.
-    static func place(sizes: [CGSize], centres: [CGPoint], room: CGRect, blocked: [CGRect] = []) -> [CGRect] {
+    /// `sizes[i]` is label i's size and `centres[i]` its marker's ring centre. `blocked` are other things a label must not cover;
+    /// `soft` ones (the sound-field arcs, width-bar ends) it may cover rather than leave the room. Every label stays inside the room.
+    static func place(sizes: [CGSize], centres: [CGPoint], room: CGRect, blocked: [CGRect] = [], soft: [CGRect] = []) -> [CGRect] {
         let inner = room.insetBy(dx: 4, dy: 4)
         let rings = centres.map { CGRect(x: $0.x - ring / 2, y: $0.y - ring / 2, width: ring, height: ring) }
         var placed: [CGRect] = []
@@ -92,8 +141,12 @@ enum PlanLabels {
             let tries = [across(c.y + reach), across(c.y - reach - size.height),
                          CGRect(x: c.x + reach, y: c.y - size.height / 2, width: size.width, height: size.height),
                          CGRect(x: c.x - reach - size.width, y: c.y - size.height / 2, width: size.width, height: size.height)]
-            let avoid = rings.indices.filter { $0 != i }.map { rings[$0] } + blocked + placed
-            placed.append(tries.first { t in inner.contains(t) && !avoid.contains { $0.intersects(t.insetBy(dx: -2, dy: -1)) } } ?? tries[0])
+            let hard = rings.indices.filter { $0 != i }.map { rings[$0] } + blocked + placed
+            func clear(_ t: CGRect, of avoid: [CGRect]) -> Bool { inner.contains(t) && !avoid.contains { $0.intersects(t.insetBy(dx: -2, dy: -1)) } }
+            let first = tries[0], pushedIn = CGRect(x: first.minX, y: min(max(first.minY, inner.minY), max(inner.maxY - size.height, inner.minY)),
+                                                    width: size.width, height: size.height)
+            // rather over an arc, then over another marker or name, than on or past a wall
+            placed.append(tries.first { clear($0, of: hard + soft) } ?? tries.first { clear($0, of: hard) } ?? tries.first { inner.contains($0) } ?? pushedIn)
         }
         return placed
     }
@@ -150,6 +203,7 @@ struct RoomPlanView: View {
         _drag = State(initialValue: dragging.map { Drag(id: $0, origin: model.settings.spot(of: $0), moved: true) })
     }
 
+    private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private var s: Settings { model.settings }
     private var room: (w: Float, d: Float) { (s.roomWidth, s.roomDepth) }
     private var spring: Animation? { reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.9) }
@@ -164,9 +218,8 @@ struct RoomPlanView: View {
         max(1, min((size.width - 2 * margin) / CGFloat(room.w), (size.height - 2 * margin) / CGFloat(room.d)))
     }
 
-    /// The part of a puck's box that takes clicks: the 48 pt column in its middle, so empty sides never hide a neighbour.
-    nonisolated static func puckHit(_ box: CGSize) -> CGRect { CGRect(x: (box.width - 48) / 2, y: 0, width: 48, height: box.height) }
-    nonisolated static let puckBox = CGSize(width: 48, height: 48)   // the ring: names are drawn on their own layer (`labels`)
+    /// A puck's box, which takes its clicks: the ring. Its name is drawn, and takes clicks, on its own layer (`labels`), so empty sides never hide a neighbour.
+    nonisolated static let puckBox = CGSize(width: 48, height: 48)
 
     /// Metres (x right, y ahead) to a point in the view; the view's centre is the room's centre and screen y points down.
     nonisolated static func screen(_ x: Float, _ y: Float, _ size: CGSize, room: (w: Float, d: Float), margin: CGFloat = margin) -> CGPoint {
@@ -259,8 +312,10 @@ struct RoomPlanView: View {
 
     var body: some View {
         GeometryReader { geo in plan(in: geo.size) }
+            .background(KeyWindowWatcher(appeared: { if $0 { gate.windowIsKey(at: Self.now) } },
+                                         becameKey: { gate.windowIsKey(at: Self.now) }))
             .onChange(of: focus) { _, id in   // selection follows the keyboard (§5.3), but not the window's automatic first focus
-                if gate.isAutomatic(id) { focus = nil; return }
+                if !gate.admit(id, at: Self.now) { focus = nil; return }
                 if let id, id != Settings.listenerID { selection = id }
             }
             .onChange(of: focusRequest) { _, id in if let id { gate.userMoved(); focus = id; focusRequest = nil } }
@@ -393,7 +448,7 @@ struct RoomPlanView: View {
     private func roleLine(_ r: SidebarRows.Row) -> String? {
         compact || !s.running ? nil
             : !r.connected ? "Not connected" : model.pausedByScene.contains(r.uid) ? model.speakerState(r.uid).words
-            : model.roles[r.uid] == nil ? nil : model.rolesLine(r.uid, one: true)
+            : model.rolesLine(r.uid, one: true)
     }
 
     private func labels(_ rows: [SidebarRows.Row], size: CGSize, room: CGRect, listener: CGPoint) -> some View {
@@ -403,10 +458,10 @@ struct RoomPlanView: View {
         let ends = widthBars(rows, size: size, listener: listener).flatMap { [$0.0, $0.1] }.map { CGRect(x: $0.x - 6, y: $0.y - 6, width: 12, height: 12) }
         let rects = PlanLabels.place(sizes: lines.map { PlanLabels.size(name: $0.0, role: $0.1, scale: model.settings.textScale) },
                                      centres: rows.map { screen(PlanSpot(x: s.speakers[$0.uid]?.x ?? 0, y: s.speakers[$0.uid]?.y ?? 0), size) },
-                                     room: room, blocked: [CGRect(x: listener.x - 24, y: listener.y - 24, width: 48, height: 48),   // the listener,
-                                                           CGRect(x: listener.x - r / 2, y: listener.y - r - 3, width: r, height: r * 0.134 + 6),   // the front arc (±30° of radius r),
-                                                           CGRect(x: listener.x + r / 2 - 3, y: listener.y - 3, width: side.width, height: side.height),   // both surround arcs,
-                                                           CGRect(x: listener.x - r - 3, y: listener.y - 3, width: side.width, height: side.height)] + ends)   // and the width-bar ends
+                                     room: room, blocked: [CGRect(x: listener.x - 24, y: listener.y - 24, width: 48, height: 48)],   // the listener;
+                                     soft: [CGRect(x: listener.x - r / 2, y: listener.y - r - 3, width: r, height: r * 0.134 + 6),   // the front arc (±30° of radius r),
+                                            CGRect(x: listener.x + r / 2 - 3, y: listener.y - 3, width: side.width, height: side.height),   // both surround arcs,
+                                            CGRect(x: listener.x - r - 3, y: listener.y - 3, width: side.width, height: side.height)] + ends)   // and the width-bar ends
         return ZStack {
             ForEach(rows.indices.filter { rows[$0].uid != drag?.id }, id: \.self) { i in   // the readout stands in for the label being dragged
                 VStack(spacing: 0) {
@@ -415,10 +470,12 @@ struct RoomPlanView: View {
                 }
                 .shadow(color: Style.surface, radius: 1.5).shadow(color: Style.surface, radius: 1.5).shadow(color: Style.surface, radius: 1.5)   // a halo, so lines under the text do not strike through it
                 .frame(width: rects[i].width, height: rects[i].height)
-                .position(x: rects[i].midX, y: rects[i].midY)
+                .contentShape(Rectangle())
+                .onTapGesture { select(rows[i].uid) }   // the name is part of the marker's target (§3.3.4); a drag from it moves nothing
+                .position(x: rects[i].midX, y: rects[i].midY)   // last (see listenerMarker)
             }
         }
-        .allowsHitTesting(false).accessibilityHidden(true).zIndex(3)
+        .accessibilityHidden(true).zIndex(3)
     }
 
     // MARK: markers
@@ -517,7 +574,7 @@ struct RoomPlanView: View {
             .help(r.name)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(r.name)
-            .accessibilityValue(PlanEdit.puckValue(where: place, roles: model.roles[uid] == nil ? nil : model.rolesLine(uid), level: levelWord))
+            .accessibilityValue(PlanEdit.puckValue(where: place, roles: model.rolesLine(uid), level: levelWord))
             .accessibilityHint("Drag or use arrow keys to move it. Press Delete to stop using it.")
             .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction { select(uid) }
@@ -572,6 +629,6 @@ private struct PuckView: View {
             .opacity(paused ? 0.55 : 1)   // 0.4 left the glyph under 3 : 1
         }
         .frame(width: RoomPlanView.puckBox.width, height: RoomPlanView.puckBox.height, alignment: .top)
-        .contentShape(Path(RoomPlanView.puckHit(RoomPlanView.puckBox)))   // a dashed (disconnected) puck is hollow: clicks in its middle must still land
+        .contentShape(Rectangle())   // a dashed (disconnected) puck is hollow: clicks in its middle must still land
     }
 }

@@ -190,6 +190,7 @@ struct PlayerView: View {
         return VStack(spacing: 12) {
             Image(systemName: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor).font(.system(size: 32)).accessibilityHidden(true)
             Text(copy.title).textStyle(.title2).multilineTextAlignment(.center)
+                .lineLimit(2).truncationMode(.middle).help(copy.title)   // a long file name must not push the page past the fixed window
             Text(copy.body).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             Button("Choose Another File…") { model.openFile() }.buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction).focused($focus, equals: .choose)

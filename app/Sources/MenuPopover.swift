@@ -219,7 +219,7 @@ struct MenuPopover: View {
                 Button { openRoom(.speaker(r.uid)) } label: {
                     HStack(spacing: 8 * model.settings.textScale) {
                         DeviceGlyph(transport: r.transport, connected: r.connected, column: 26)
-                        Text(r.name).lineLimit(1).truncationMode(.tail).help(r.name)
+                        Text(r.name).lineLimit(model.settings.textScale >= 1.4 ? 2 : 1).truncationMode(.tail).help(r.name)   // Largest wraps rather than cuts (§8 item 32)
                         Spacer(minLength: 8)
                         if r.showsMeter { LevelMeter(level: r.level, kind: .bar(width: 44, height: 6)) }
                         StatusLabel(state: r.state).frame(width: 20).help(r.state.words)
@@ -332,6 +332,7 @@ struct MenuPopover: View {
                     Image(systemName: p.isPlaying ? "pause.fill" : "play.fill").frame(width: 24, height: 24).contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
+                .disabled(p.isStarting)   // as in the Player window
                 .accessibilityLabel(PlayerView.playLabel(starting: p.isStarting, playing: p.isPlaying, ended: false))
                 Button { model.stopFile() } label: {
                     Image(systemName: "stop.fill").frame(width: 24, height: 24).contentShape(Rectangle())

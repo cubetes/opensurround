@@ -250,12 +250,12 @@ struct RoomInspector: View {
                 Text(InspectorText.lastLineUp(dates: measured.values.compactMap(\.calibratedAt), total: inRoom.count))
                     .textStyle(.callout).foregroundStyle(Style.helper).fixedSize(horizontal: false, vertical: true)
                 Button(action: lineUp) { Text("Line Up Speakers…").frame(maxWidth: .infinity).hitTarget() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.borderedProminent).controlSize(s.textScale >= 1.4 ? .large : .regular)   // grows with the text around it
                     .disabled(!lineUpReady)
                     .accessibilityLabel("Line up speakers")
                     .accessibilityHint(lineUpReady ? "Plays a short sound from each speaker and measures it with a microphone." : "Turn Surround on first.")
                 Button { model.checkSync() } label: { Text("Check Sync").frame(maxWidth: .infinity).hitTarget() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.bordered).controlSize(s.textScale >= 1.4 ? .large : .regular)
                     .disabled(!model.canCheckSync)
                     .accessibilityLabel("Check sync")
                     .accessibilityHint(model.canCheckSync ? "Plays clicks from every speaker and checks they arrive together." : "Line up every speaker first.")
@@ -268,8 +268,9 @@ struct RoomInspector: View {
             Section("Sound") {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Surround").accessibilityHidden(true)
-                    FullWidthSegments(label: "Surround", hint: "How stereo sound is spread around you.", titles: ["Stereo", "Ambience", "3D"],
-                                      selected: min(max(mode, 0), 2), large: s.textScale >= 1.4,
+                    let modes = ["Stereo", "Ambience", "3D"]
+                    FullWidthSegments(label: "Surround", hint: "How stereo sound is spread around you.", titles: modes,
+                                      selected: min(max(mode, 0), 2), value: modes[min(max(mode, 0), 2)], large: s.textScale >= 1.4,
                                       onSelect: { if (0...2).contains($0) { model.settings.upmixMode = $0 } })
                     Helper(["Plays left and right only. No surround.",
                             "Adds the room’s echo behind you. Voices stay in front.",
@@ -351,7 +352,7 @@ struct SpeakerInspector: View {
         let stutter = model.stuttering[uid]
         let toneKnown = sp.hasTone
         let eq = sp.eqDb
-        let dropouts = InspectorText.dropouts(total: s.running && connected ? (model.underruns[uid] ?? 0) : nil,
+        let dropouts = InspectorText.dropouts(total: s.running && connected && sp.enabled ? (model.underruns[uid] ?? 0) : nil,   // "—" for one that does not play
                                               lastMinute: model.dropoutsLastMinute[uid] ?? 0, stuttering: stutter != nil)
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 8 * scale) {
@@ -426,7 +427,7 @@ struct SpeakerInspector: View {
                 }
                 Section("Placement") {
                     LabeledContent("Plays") {
-                        Text(model.rolesLine(uid)).multilineTextAlignment(.trailing)
+                        Text(model.rolesLine(uid) ?? "—").multilineTextAlignment(.trailing)   // "—" while it plays nothing (§3.3.7)
                     }
                     LabeledContent("Where") {
                         Text(Problems.whereText(dx: sp.x - s.listenerX, dy: sp.y - s.listenerY)).multilineTextAlignment(.trailing)

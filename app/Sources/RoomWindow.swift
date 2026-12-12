@@ -55,7 +55,7 @@ enum SidebarRows {
     /// The second line of a ticked row: the state, then the delay in use for a measured or guessed speaker.
     static func detail(_ state: Problems.SpeakerState, delayMs: Int) -> String {
         switch state {
-        case .measured, .guess, .moved: "\(state.words) · \(delayMs) ms"
+        case .measured, .guess, .moved: "\(state.words) ·\u{00A0}\(delayMs) ms"   // no-break space: a wrapped line takes the dot down with the number
         default: state.words
         }
     }
@@ -68,6 +68,7 @@ struct FullWidthSegments: NSViewRepresentable {
     var titles: [String]
     var tips: [String] = []
     var selected: Int?
+    var value: String   // VoiceOver's value (design §5.6): what is chosen, also when no segment is ("Custom")
     var large: Bool
     var onSelect: (Int) -> Void
 
@@ -86,10 +87,17 @@ struct FullWidthSegments: NSViewRepresentable {
 
     func updateNSView(_ c: NSSegmentedControl, context: Context) {
         context.coordinator.onSelect = onSelect
+        configure(c, enabled: context.environment.isEnabled)
+    }
+
+    /// Everything but the action, so a test can check it on a real control. `enabled` follows SwiftUI's `.disabled`.
+    func configure(_ c: NSSegmentedControl, enabled: Bool) {
         c.controlSize = large ? .large : .regular
         c.selectedSegment = selected ?? -1
+        c.isEnabled = enabled
         for (i, tip) in tips.enumerated() { c.setToolTip(tip, forSegment: i) }
         c.setAccessibilityLabel(label)
+        c.setAccessibilityValue(value)
         c.setAccessibilityHelp(hint)
     }
 
@@ -105,7 +113,7 @@ struct ScenePicker: View {
     var body: some View {
         let scenes = Scene.allCases.filter { $0 != .custom }
         FullWidthSegments(label: "Scene", hint: "Changes several sound settings at once.", titles: scenes.map(\.title), tips: scenes.map(\.helper),
-                          selected: scenes.firstIndex(of: model.settings.scene), large: model.settings.textScale >= 1.4,
+                          selected: scenes.firstIndex(of: model.settings.scene), value: model.settings.scene.title, large: model.settings.textScale >= 1.4,
                           onSelect: { if scenes.indices.contains($0) { model.choose(scenes[$0]) } })
     }
 }
@@ -353,7 +361,7 @@ struct RoomWindow: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(r.name)
-        .accessibilityValue(on ? detail.replacingOccurrences(of: " · \(delay) ms", with: ", delay \(delay) milliseconds") : "Not in use")
+        .accessibilityValue(on ? detail.replacingOccurrences(of: " ·\u{00A0}\(delay) ms", with: ", delay \(delay) milliseconds") : "Not in use")
         .accessibilityHint("Select to see its details.")
     }
 }

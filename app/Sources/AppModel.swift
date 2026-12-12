@@ -1355,9 +1355,11 @@ final class AppModel {
     /// A 5.1 file is playing (or starting).
     var fileIsSurround: Bool { player?.channels == 6 }
 
-    /// A speaker's roles as the plan and the inspector say them: never empty while it plays (it says where it stands).
-    func rolesLine(_ uid: String, one: Bool = false) -> String {
-        let sp = settings.speakers[uid] ?? SpeakerSettings(), ch = roles[uid] ?? []
+    /// A speaker's roles as the plan and the inspector say them: nil while it plays nothing (Surround off, unticked, unplugged),
+    /// never empty while it plays (it says where it stands).
+    func rolesLine(_ uid: String, one: Bool = false) -> String? {
+        guard let ch = roles[uid] else { return nil }
+        let sp = settings.speakers[uid] ?? SpeakerSettings()
         let (dx, dy) = (sp.x - settings.listenerX, sp.y - settings.listenerY), stereo = settings.upmixMode == 0 && !fileIsSurround
         return one ? Problems.mainRole(ch, stereo: stereo, dx: dx, dy: dy) : Problems.rolesText(ch, stereo: stereo, dx: dx, dy: dy)
     }

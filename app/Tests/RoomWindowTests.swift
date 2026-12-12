@@ -149,9 +149,9 @@ struct RoomWindowTests {
     }
 
     @Test func aRowsSecondLineAddsTheDelayForMeasuredAndGuessedSpeakersOnly() {
-        #expect(SidebarRows.detail(.measured, delayMs: 32) == "Lined up · 32 ms")
-        #expect(SidebarRows.detail(.guess, delayMs: 90) == "Mac’s guess · 90 ms")
-        #expect(SidebarRows.detail(.moved, delayMs: 228) == "Moved since lining up · 228 ms")
+        #expect(SidebarRows.detail(.measured, delayMs: 32) == "Lined up ·\u{00A0}32 ms")   // the dot and the number never part at a line end
+        #expect(SidebarRows.detail(.guess, delayMs: 90) == "Mac’s guess ·\u{00A0}90 ms")
+        #expect(SidebarRows.detail(.moved, delayMs: 228) == "Moved since lining up ·\u{00A0}228 ms")
         #expect(SidebarRows.detail(.stuttering(6), delayMs: 228) == "Stuttering")
         #expect(SidebarRows.detail(.disconnected, delayMs: 0) == "Not connected")
     }
@@ -284,27 +284,57 @@ struct RoomWindowTests {
         #expect(Problems.whereText(dx: p.x - m.settings.listenerX, dy: p.y - m.settings.listenerY, readout: true) == "1.5 m left · 1.3 m behind you")
     }
 
-    @Test func puckTakesClicksOnlyInItsMiddleColumn() {
-        let hit = RoomPlanView.puckHit(CGSize(width: 120, height: 72))
-        #expect(hit == CGRect(x: 36, y: 0, width: 48, height: 72))
-        #expect(hit.midX == 60)   // centred, so a puck 60 pt away is clear of it
-        #expect(RoomPlanView.puckHit(RoomPlanView.puckBox) == CGRect(x: 0, y: 0, width: 48, height: 48))   // the puck's own box is just its ring
+    @Test func aSpeakersClickTargetIsItsRingPlusItsLabelAndNeverANeighbours() {
+        #expect(RoomPlanView.puckBox == CGSize(width: 48, height: 48))   // the puck takes clicks on its ring only, so a puck 60 pt away is clear of it
+        let room = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let size = PlanLabels.size(name: "Dell U2724DE", role: "Front left", scale: 1)
+        let centres = [CGPoint(x: 150, y: 100), CGPoint(x: 210, y: 100)]
+        let labels = PlanLabels.place(sizes: [size, size], centres: centres, room: room)
+        for (i, c) in centres.enumerated() {
+            let ring = CGRect(x: c.x - 24, y: c.y - 24, width: 48, height: 48)
+            #expect(labels[i].minY - ring.maxY == PlanLabels.gap || ring.minY - labels[i].maxY == PlanLabels.gap)   // the label (its own tap target) touches its ring:
+            #expect(ring.union(labels[i]).height >= 72)                                   // ring plus label is at least 48 × 72 (§3.3.4)
+            let other = centres[1 - i]
+            #expect(!labels[i].intersects(CGRect(x: other.x - 24, y: other.y - 24, width: 48, height: 48)))   // and never on a neighbour's ring
+        }
     }
 
-    @Test func theWindowsAutomaticFirstFocusIsDroppedAndKeysNeedAFocusTheUserGave() {
+    @Test func aFocusBeforeTheWindowIsKeyOrInItsFirstTurnIsDroppedAndALaterOneIsKept() {
         var gate = FocusGate()
-        #expect(!gate.acts(on: "a", focus: "a"))     // before anything: a focused marker takes no keys
-        let first = gate.isAutomatic("a")
-        #expect(first)                               // the window's own first focus is dropped
-        #expect(!gate.acts(on: "a", focus: "a"))     // ...and still takes no keys
-        let clearing = gate.isAutomatic(nil), tab = gate.isAutomatic("b")
-        #expect(!clearing && !tab)                   // the clearing, and a later Tab, are the user's
-        #expect(gate.acts(on: "b", focus: "b") && !gate.acts(on: "a", focus: "b"))
+        let automatic = gate.admit("dell", at: 5)
+        #expect(!automatic)                           // the plan was drawn in a window that is not key yet: SwiftUI's own focus
+        #expect(!gate.acts(on: "dell", focus: "dell")) // shows no ring and takes no keys
+        let clearing = gate.admit(nil, at: 5.01)
+        #expect(clearing)                             // the clearing
+        gate.windowIsKey(at: 10)                      // the window becomes key
+        #expect(gate.drops("dell", at: 10.02))        // in that turn: still the window's own
+        #expect(!gate.drops(nil, at: 10.02))
+        let tab = gate.admit("onyx", at: 10 + FocusGate.turn + 0.1)
+        #expect(tab)                                  // later: the user's Tab
+        #expect(gate.acts(on: "onyx", focus: "onyx") && !gate.acts(on: "dell", focus: "onyx"))
+        gate.windowIsKey(at: 30)                      // back from another app: the turn does not start again
+        #expect(!gate.drops("dell", at: 30.01))
+    }
 
-        var clicked = FocusGate()
-        clicked.userMoved()                          // a click or the sidebar's Return came first
-        let auto = clicked.isAutomatic("a")
-        #expect(!auto && clicked.acts(on: "a", focus: "a"))
+    @Test func aPlanThatAppearsInAKeyWindowKeepsTheUsersFirstTab() {
+        var gate = FocusGate()
+        gate.windowIsKey(at: 10)                      // set-up → Room in the same window, or set-up step 3
+        #expect(gate.drops("dell", at: 10.02))        // the automatic focus SwiftUI gives when the plan is first drawn
+        let firstTab = gate.admit("dell", at: 10 + FocusGate.turn + 0.1)
+        #expect(firstTab)                             // the user's first Tab is not swallowed
+        #expect(gate.acts(on: "dell", focus: "dell"))
+    }
+
+    @Test func aClickOrTheSidebarsReturnIsAlwaysTheUsers() {
+        var gate = FocusGate()
+        gate.userMoved()                              // a click before the window was key (it makes the window key)
+        let clicked = gate.admit("dell", at: 1)
+        #expect(clicked && gate.acts(on: "dell", focus: "dell"))
+        var keyed = FocusGate()
+        keyed.windowIsKey(at: 10)
+        keyed.userMoved()                             // the sidebar's Return, in the first turn
+        let returned = keyed.admit("onyx", at: 10.01)
+        #expect(returned && keyed.acts(on: "onyx", focus: "onyx"))
     }
 
     // MARK: marker labels
@@ -319,6 +349,22 @@ struct RoomWindowTests {
         let room = CGRect(x: 0, y: 0, width: 400, height: 300)
         let r = PlanLabels.place(sizes: [CGSize(width: 100, height: 28)], centres: [CGPoint(x: 20, y: 285)], room: room)
         #expect(r[0].maxY <= 285 - 24 && room.contains(r[0]))   // above the ring, and pushed in from the left wall
+    }
+
+    @Test func aLabelAgainstTheBottomWallGoesOverAnArcRatherThanThroughTheWall() {
+        let room = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let arc = CGRect(x: 180, y: 240, width: 40, height: 10)   // a surround arc's end, right where "above" would go
+        let r = PlanLabels.place(sizes: [CGSize(width: 100, height: 28)], centres: [CGPoint(x: 200, y: 285)], room: room, soft: [arc])
+        #expect(room.insetBy(dx: 4, dy: 4).contains(r[0]) && r[0].maxY <= 285 - 24)   // above its ring, over the arc, inside the room
+    }
+
+    @Test func aLabelInACrowdedCornerStaysInsideTheRoom() {
+        let room = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let size = CGSize(width: 100, height: 28)
+        // the corner marker's only spot inside the room is above it, where its neighbour's ring is
+        let r = PlanLabels.place(sizes: [size, size], centres: [CGPoint(x: 390, y: 290), CGPoint(x: 350, y: 240)], room: room,
+                                 blocked: [CGRect(x: 0, y: 0, width: 10, height: 10)])
+        for label in r { #expect(room.insetBy(dx: 4, dy: 4).contains(label)) }
     }
 
     @Test func labelsDoNotCoverEachOtherOrAMarker() {
