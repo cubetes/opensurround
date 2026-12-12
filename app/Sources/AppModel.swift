@@ -57,7 +57,7 @@ final class AppModel {
     @ObservationIgnored private var sourceSwitch: Task<Void, Never>?   // the last queued switch; they run one at a time
     @ObservationIgnored private var playerWatch: Task<Void, Never>?
     @ObservationIgnored private var mixTotalMs = 0.0           // base + the latest speaker, without upmix latency
-    @ObservationIgnored private var syncedPicture: (runStartNs: UInt64, delayMs: Double)?
+    @ObservationIgnored private var syncedPicture: (runStartNs: UInt64, delayMs: Double, atNs: UInt64)?
 
     init() {
         devices = audio.outputs()
@@ -93,6 +93,10 @@ final class AppModel {
 
     /// Measures every playing speaker's latency and loudness and stores them. Playback pauses meanwhile.
     func calibrate() {
+        if let refusal = Self.calibrationRefusal(fileActive: fileSource || pendingFile != nil || player != nil) {
+            message = refusal
+            return
+        }
         guard calibrationTask == nil, let engine, tap != nil, !outputs.isEmpty else { return }
         calibrationTask = Task {
             await runCalibration(engine: engine)
@@ -193,7 +197,10 @@ final class AppModel {
 
     /// Plays `url` instead of the Mac's sound. Surround turns on first if it is off, as with its switch.
     @discardableResult func open(_ url: URL) -> Bool {
-        guard !calibrating else { return false }
+        if let refusal = Self.openRefusal(calibrating: calibrating) {
+            message = refusal
+            return false
+        }
         if !settings.running { settings.running = true }   // starts the ticked speakers, or sets the message
         guard engine != nil, !outputs.isEmpty else {
             if message == nil { message = Self.noSpeakerMessage }
@@ -252,9 +259,21 @@ final class AppModel {
         picture?.pause()
         picture = nil
         player = nil
+        refreshTotalDelay()
         syncedPicture = nil
         playerWatch?.cancel()
         playerWatch = nil
+    }
+
+    /// The menu's total delay is the picture's: no 3D upmix latency while a 5.1 file plays.
+    private func refreshTotalDelay() { if totalDelayMs != nil { totalDelayMs = pictureDelayMs } }
+
+    nonisolated static func calibrationRefusal(fileActive: Bool) -> String? {
+        fileActive ? "Stop the file before lining up the speakers." : nil
+    }
+
+    nonisolated static func openRefusal(calibrating: Bool) -> String? {
+        calibrating ? "Wait for the speaker check to finish, then open the file." : nil
     }
 
     /// Long enough for every block already pushed (up to the start lead ahead) to be heard and fade out, so the next
@@ -285,12 +304,14 @@ final class AppModel {
             let p = AVPlayer(url: url)
             p.isMuted = true
             p.automaticallyWaitsToMinimizeStalling = false
+            p.sourceClock = CMClockGetHostTimeClock()   // the sound follows host time; the default audio clock would drift
             picture = p
             await preroll(p)
         }
         guard pendingFile === file, self.engine == engine, fileSource else { return }
         pendingFile = nil
         filePlayer = file   // from here play/pause works
+        refreshTotalDelay()
         masterHeld = false
         engine_set_master(engine, Self.clampedVolume(settings.master))
         file.play(engine: engine, startHostNs: hostNanos(mach_absolute_time()) + FilePlayer.startLeadNs) { [weak self] in
@@ -333,7 +354,7 @@ final class AppModel {
         for _ in 0..<100 where p.currentItem?.status == .unknown {
             try? await Task.sleep(for: .milliseconds(20))
         }
-        guard p.currentItem?.status == .readyToPlay else { return }
+        guard p.status == .readyToPlay, p.currentItem?.status == .readyToPlay else { return }   // preroll throws otherwise
         _ = await p.preroll(atRate: 1)
     }
 
@@ -341,9 +362,11 @@ final class AppModel {
     private func syncPicture() {
         guard let file = filePlayer, file.isPlaying else { return }
         let run = file.run, delay = pictureDelayMs
-        syncedPicture = (run.startHostNs, delay)
+        let now = hostNanos(mach_absolute_time())
+        syncedPicture = (run.startHostNs, delay, now)
         guard let picture else { return }
-        let start = FilePlayer.pictureStart(nowNs: hostNanos(mach_absolute_time()) + Calibrator.second / 20,
+        // lean: display latency (1–2 frames) is not compensated; subtract it if lips lead.
+        let start = FilePlayer.pictureStart(nowNs: now + Calibrator.second / 20,
                                             runStartNs: run.startHostNs, runPosition: run.positionSeconds, delayMs: delay)
         picture.setRate(1, time: CMTime(seconds: start.seconds, preferredTimescale: 1_000_000_000),
                         atHostTime: FilePlayer.hostTime(ns: start.hostNs))
@@ -357,10 +380,17 @@ final class AppModel {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard let self, !Task.isCancelled, let file = self.filePlayer, var p = self.player else { return }
                 let run = file.run, delay = self.pictureDelayMs
-                if file.isPlaying, self.syncedPicture.map({ $0.runStartNs != run.startHostNs || $0.delayMs != delay }) ?? true {
-                    self.syncPicture()
+                let now = hostNanos(mach_absolute_time())
+                if file.isPlaying, let synced = self.syncedPicture, synced.runStartNs == run.startHostNs, synced.delayMs == delay {
+                    if let picture = self.picture,
+                       FilePlayer.shouldResync(pictureSeconds: picture.currentTime().seconds, nowNs: now, runStartNs: run.startHostNs,
+                                               runPosition: run.positionSeconds, delayMs: delay, lastSyncNs: synced.atNs) {
+                        self.syncPicture()   // drifted (a missed start, a stutter)
+                    }
+                } else if file.isPlaying {
+                    self.syncPicture()   // a new run after a stall, or the delay changed
                 }
-                let heard = FilePlayer.pictureStart(nowNs: hostNanos(mach_absolute_time()), runStartNs: run.startHostNs,
+                let heard = FilePlayer.pictureStart(nowNs: now, runStartNs: run.startHostNs,
                                                     runPosition: run.positionSeconds, delayMs: delay).seconds
                 p.position = min(file.isPlaying ? min(heard, file.positionSeconds) : file.positionSeconds, p.duration)
                 self.player = p
@@ -565,8 +595,9 @@ final class AppModel {
         // Surround (or 3D strength) is off when nothing is behind the listener.
         engine_set_surround_level(engine, mix.behind ? Self.clampedVolume(settings.surroundLevel) : 0)
         noSurroundBehind = !mix.behind
-        totalDelayMs = result.totalMs + Self.upmixLatencyMs(mode: settings.upmixMode, rate: engineRate)
         mixTotalMs = result.totalMs   // the picture follows a change within a poll (watchPlayer)
+        totalDelayMs = pictureDelayMs   // the Mac's sound counts as stereo
+
     }
 
     /// Gives each ticked, present speaker that was never placed its spot on the default circle, and a bass default by name.

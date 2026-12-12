@@ -26,6 +26,38 @@ final class TestFiles {
         return url
     }
 
+    /// Six channels with no channel names (16-bit, `freqs[c]` in file channel c), as a bare WAV or a CAF that
+    /// AVAudioFile marks "discrete in order".
+    func unlabelled(_ name: String, rate: Double = 48_000) throws -> URL {
+        let url = folder.appendingPathComponent(name)
+        let file = try AVAudioFile(forWriting: url, settings: [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate,
+                                                              AVNumberOfChannelsKey: 6, AVLinearPCMBitDepthKey: 16,
+                                                              AVLinearPCMIsFloatKey: false],
+                                   commonFormat: .pcmFormatFloat32, interleaved: true)
+        let n = AVAudioFrameCount(rate)
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: n))
+        buffer.frameLength = n
+        let p = buffer.floatChannelData![0]
+        for i in 0..<Int(n) { for c in 0..<6 { p[i * 6 + c] = Float(0.25 * sin(2 * .pi * Self.freqs[c] * Double(i) / rate)) } }
+        try file.write(from: buffer)
+        return url
+    }
+
+    /// `source`'s sound placed `seconds` into a movie (an empty stretch first), exported without re-encoding.
+    func lateStart(_ source: URL, by seconds: Double) async throws -> URL {
+        let url = folder.appendingPathComponent("late.mov")
+        let composition = AVMutableComposition()
+        let track = try #require(composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid))
+        let asset = AVURLAsset(url: source)   // kept: a track does not keep its asset alive
+        let audio = try #require(try await asset.loadTracks(withMediaType: .audio).first)
+        try track.insertTimeRange(CMTimeRange(start: .zero, duration: CMTime(value: 1, timescale: 1)), of: audio,
+                                  at: CMTime(seconds: seconds, preferredTimescale: 600))
+        let export = try #require(AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough))
+        try await export.export(to: url, as: .mov)
+        withExtendedLifetime(asset) {}
+        return url
+    }
+
     /// A few frames of picture and no sound.
     func silentMovie() async throws -> URL {
         let url = folder.appendingPathComponent("picture-only.mov")
@@ -94,6 +126,58 @@ struct FileScheduleTests {
         #expect(abs(later.seconds - 14.5) < 1e-9 && later.hostNs == 102_309_000_000)
     }
 
+    @Test func lateOrEarlyFirstBufferIsPaddedOrTrimmed() {
+        #expect(FilePlayer.leadFrames(firstPresentationSeconds: 0.5, rate: 48_000) == 24_000)    // starts late: pad
+        #expect(FilePlayer.leadFrames(firstPresentationSeconds: -0.05, rate: 44_100) == -2_205)  // before 0: drop
+        #expect(FilePlayer.leadFrames(firstPresentationSeconds: 0, rate: 48_000) == 0)
+        #expect(FilePlayer.leadFrames(firstPresentationSeconds: .nan, rate: 48_000) == 0)
+    }
+
+    @Test func pictureIsResyncedOnlyWhenItDrifts() {
+        // Run from 12.5 s stamped 100 s, heard 309 ms later; at 102.309 s the sound is at 14.5 s.
+        let now: UInt64 = 102_309_000_000
+        func resync(_ picture: Double, now: UInt64 = now, last: UInt64 = 100_000_000_000) -> Bool {
+            FilePlayer.shouldResync(pictureSeconds: picture, nowNs: now, runStartNs: 100_000_000_000, runPosition: 12.5,
+                                    delayMs: 309, lastSyncNs: last)
+        }
+        #expect(!resync(14.5 + 0.029) && !resync(14.5 - 0.029))   // within 30 ms
+        #expect(resync(14.5 + 0.031) && resync(14.5 - 0.2))
+        #expect(!resync(14.0, last: now - 999_000_000))              // at most once a second
+        #expect(resync(14.0, last: now - 1_000_000_000))
+        #expect(!resync(0, now: 100_200_000_000))                    // not heard yet: the picture is waiting to start
+    }
+
+    @Test func onlyNamedChannelLayoutsAreMappedByName() {
+        func check(_ tag: AudioChannelLayoutTag, bitmap: AudioChannelBitmap = [], _ expected: Bool) {
+            var l = AudioChannelLayout()
+            (l.mChannelLayoutTag, l.mChannelBitmap) = (tag, bitmap)
+            #expect(FilePlayer.isLabelled(&l) == expected, "tag \(tag)")
+        }
+        check(kAudioChannelLayoutTag_MPEG_5_1_A, true)
+        check(kAudioChannelLayoutTag_MPEG_5_1_D, true)
+        check(kAudioChannelLayoutTag_Stereo, true)
+        check(kAudioChannelLayoutTag_DiscreteInOrder | 6, false)
+        check(kAudioChannelLayoutTag_Unknown | 6, false)
+        check(kAudioChannelLayoutTag_UseChannelBitmap, false)
+        check(kAudioChannelLayoutTag_UseChannelBitmap, bitmap: [.bit_Left, .bit_Right], true)
+        #expect(!FilePlayer.isLabelled(nil))
+        // One description per channel: a discrete label is not a name, Left is.
+        for (label, expected) in [(kAudioChannelLabel_Discrete_0, false), (kAudioChannelLabel_Unknown, false), (kAudioChannelLabel_Left, true)] {
+            var l = AudioChannelLayout()
+            l.mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions
+            l.mNumberChannelDescriptions = 1
+            l.mChannelDescriptions.mChannelLabel = label
+            #expect(FilePlayer.isLabelled(&l) == expected, "label \(label)")
+        }
+    }
+
+    @Test func calibrationAndFilesRefuseEachOther() {
+        #expect(AppModel.calibrationRefusal(fileActive: true) == "Stop the file before lining up the speakers.")
+        #expect(AppModel.calibrationRefusal(fileActive: false) == nil)
+        #expect(AppModel.openRefusal(calibrating: true) == "Wait for the speaker check to finish, then open the file.")
+        #expect(AppModel.openRefusal(calibrating: false) == nil)
+    }
+
     @Test func hostTimeIsTheHostClock() {
         let ticks = mach_absolute_time()
         let mine = FilePlayer.hostTime(ns: hostNanos(ticks))
@@ -146,6 +230,45 @@ struct FileReadingTests {
         #expect(dominant(wide.samples, channels: 6, sources: 8, rate: 44_100) == [0, 1, 2, 3, 4, 5])
         #expect(abs(amplitude(wide.samples, channel: 4, of: 6, freq: TestFiles.freqs[6], rate: 44_100) - 0.25 * 0.7071) < 0.01)
         #expect(abs(amplitude(wide.samples, channel: 5, of: 6, freq: TestFiles.freqs[7], rate: 44_100) - 0.25 * 0.7071) < 0.01)
+    }
+
+    @Test func unnamedSixChannelsAreTakenInWavOrder() throws {
+        let files = try TestFiles()
+        for name in ["bare.wav", "discrete.caf"] {   // no layout at all; a "discrete in order" layout
+            let r = try read(try files.unlabelled(name))
+            #expect(r.player.channels == 6 && r.player.sourceChannels == 6)
+            #expect(dominant(r.samples, channels: 6, sources: 6, rate: 44_100) == [0, 1, 2, 3, 4, 5], "\(name)")
+        }
+    }
+
+    @Test func soundStartingLateKeepsItsMediaTime() async throws {
+        let files = try TestFiles()
+        let movie = try await files.lateStart(try files.audio("stereo.caf", tag: kAudioChannelLayoutTag_Stereo), by: 0.5)
+        let r = try read(movie, rate: 48_000)
+        #expect(abs(r.player.duration - 1.5) < 0.01)
+        let frames = r.samples.count / 2
+        #expect(abs(frames - 72_000) < 100, "\(frames) frames")
+        let before = Array(r.samples[0..<(2 * 23_000)]), after = Array(r.samples[(2 * 25_000)..<(2 * 70_000)])
+        #expect(before.allSatisfy { abs($0) < 1e-4 })   // silence until 0.5 s
+        #expect(abs(amplitude(after, channel: 0, of: 2, freq: TestFiles.freqs[0], rate: 48_000) - 0.25) < 0.01)
+        // The sine's phase shows where it starts: the file's frame 0 lands on frame 24,000.
+        let onset = r.samples.indices.first { $0 % 2 == 0 && abs(r.samples[$0]) > 1e-3 }.map { $0 / 2 } ?? -1
+        #expect(abs(onset - 24_000) <= 2, "starts at frame \(onset)")
+    }
+
+    @Test func aLateFirstBlockStartsANewRun() throws {
+        let files = try TestFiles()
+        let engine = try #require(engine_new(48_000))   // no speakers: nothing is heard
+        defer { engine_free(engine) }
+        let player = try FilePlayer(url: try files.audio("bed.caf", tag: kAudioChannelLayoutTag_MPEG_5_1_A), engineRate: 48_000)
+        let now = hostNanos(mach_absolute_time())
+        player.play(engine: engine, startHostNs: now - Calibrator.second) { }
+        defer { player.stop() }   // before the engine is freed
+        Thread.sleep(forTimeInterval: 0.02)
+        #expect(player.stalls == 1)
+        #expect(player.run.startHostNs > now && player.run.positionSeconds == 0)   // re-stamped from the same place
+        Thread.sleep(forTimeInterval: 0.4)
+        #expect(player.stalls == 1 && player.positionSeconds > 0)   // the new run plays on time
     }
 
     @Test func stereoAndMonoGiveTwoChannels() throws {

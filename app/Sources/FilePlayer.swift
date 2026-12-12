@@ -63,12 +63,31 @@ final class FilePlayer: @unchecked Sendable {
         blockFrames = Self.blockFrames(rate: engineRate)
         do { reader = try AVAssetReader(asset: info.asset) } catch { throw FilePlayerError.unreadable(error.localizedDescription) }
         // More than six channels (7.1) come folded to 5.1 by AVFoundation: back and side pairs to Ls/Rs at −3 dB each.
-        output = AVAssetReaderTrackOutput(track: info.track, outputSettings: Self.outputSettings(channels: channels, rate: engineRate))
+        output = AVAssetReaderTrackOutput(track: info.track, outputSettings: Self.outputSettings(channels: channels, rate: engineRate,
+                                                                                                 labelled: info.labelled))
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw FilePlayerError.unreadable("the reader refused the output format") }
         reader.add(output)
         guard reader.startReading() else { throw FilePlayerError.unreadable(reader.error?.localizedDescription ?? "start failed") }
         decoded.reserveCapacity((2 * Int(engineRate) + 16_384) * channels)
+        // The first buffer now, so a codec AVFoundation cannot decode fails here, before the app switches source.
+        guard let first = decodeFirst() else {
+            throw FilePlayerError.unreadable(reader.error?.localizedDescription ?? "no audio decoded")
+        }
+        // Audio media time must equal the picture's: pad a late start with silence, drop what lies before 0.
+        // lean: gaps inside the audio track are not padded; honour every buffer's timestamp if a file drifts.
+        let lead = Self.leadFrames(firstPresentationSeconds: first, rate: engineRate)
+        if lead > 0 {
+            // lean: the padding sits in memory (6 ch: 1.1 MB a second); stream it if files start minutes late.
+            decoded.insert(contentsOf: repeatElement(0, count: lead * channels), at: 0)
+        }
+        var drop = -lead
+        while drop > 0 {
+            let n = min(drop, (decoded.count - readPos) / channels)
+            readPos += n * channels
+            drop -= n
+            if drop > 0, !decodeNext() { break }
+        }
     }
 
     deinit { reader.cancelReading() }
@@ -173,13 +192,22 @@ final class FilePlayer: @unchecked Sendable {
         }
     }
 
+    /// Decodes the first sample buffer; its presentation time in seconds, nil if the reader failed.
+    private func decodeFirst() -> Double? {
+        var pts: Double?
+        let more = decodeNext { pts = CMSampleBufferGetPresentationTimeStamp($0).seconds }
+        guard more || reader.status != .failed else { return nil }
+        return pts.flatMap { $0.isFinite ? $0 : nil } ?? 0
+    }
+
     /// Appends one decoded sample buffer; false at the end of the file or on a read failure.
-    private func decodeNext() -> Bool {
+    private func decodeNext(_ inspect: (CMSampleBuffer) -> Void = { _ in }) -> Bool {
         if readPos > Int(rate) / 2 * channels {   // drop pushed samples now and then, not on every block
             decoded.removeSubrange(0..<readPos)
             readPos = 0
         }
         guard let sample = output.copyNextSampleBuffer() else { return false }
+        inspect(sample)
         guard let data = CMSampleBufferGetDataBuffer(sample) else { return true }
         let count = CMBlockBufferGetDataLength(data) / 4 / channels * channels
         let old = decoded.count
@@ -199,17 +227,43 @@ final class FilePlayer: @unchecked Sendable {
 
     // MARK: opening
 
-    private static func outputSettings(channels: Int, rate: Double) -> [String: Any] {
+    /// Labelled sources are mapped by name to the bed layout. Unlabelled ones are taken in file order (the WAV convention:
+    /// L R C LFE Ls Rs), because asking AVFoundation to map them to 5.1 gives silence.
+    // lean: unlabelled sources of more than six channels keep their first six; map them by count if such files turn up.
+    private static func outputSettings(channels: Int, rate: Double, labelled: Bool) -> [String: Any] {
+        var settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
+                                       AVLinearPCMIsNonInterleaved: false, AVLinearPCMIsBigEndianKey: false, AVSampleRateKey: rate,
+                                       AVNumberOfChannelsKey: channels]
+        guard labelled else { return settings }
         var layout = AudioChannelLayout()
         layout.mChannelLayoutTag = channels == 6 ? kAudioChannelLayoutTag_MPEG_5_1_A : kAudioChannelLayoutTag_Stereo
-        return [AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
-                AVLinearPCMIsNonInterleaved: false, AVLinearPCMIsBigEndianKey: false, AVSampleRateKey: rate,
-                AVNumberOfChannelsKey: channels,
-                AVChannelLayoutKey: Data(bytes: &layout, count: MemoryLayout<AudioChannelLayout>.size)]
+        settings[AVChannelLayoutKey] = Data(bytes: &layout, count: MemoryLayout<AudioChannelLayout>.size)
+        return settings
+    }
+
+    /// Whether a channel layout names its channels (speaker positions), so AVFoundation can map them by name.
+    /// No layout, an unknown or discrete tag, an empty bitmap, or descriptions without a speaker label do not.
+    static func isLabelled(_ layout: UnsafePointer<AudioChannelLayout>?) -> Bool {
+        guard let layout else { return false }
+        let tag = layout.pointee.mChannelLayoutTag
+        switch tag {
+        case kAudioChannelLayoutTag_UseChannelBitmap: return layout.pointee.mChannelBitmap.rawValue != 0
+        case kAudioChannelLayoutTag_UseChannelDescriptions:
+            let offset = MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelDescriptions)!
+            let first = (UnsafeRawPointer(layout) + offset).assumingMemoryBound(to: AudioChannelDescription.self)
+            return (0..<Int(layout.pointee.mNumberChannelDescriptions)).contains { i in
+                let label = first[i].mChannelLabel
+                return label != kAudioChannelLabel_Unknown && label != kAudioChannelLabel_Unused && label != kAudioChannelLabel_Discrete
+                    && label < kAudioChannelLabel_Discrete_0
+            }
+        default:
+            let family = tag & 0xFFFF_0000
+            return family != kAudioChannelLayoutTag_DiscreteInOrder && family != kAudioChannelLayoutTag_Unknown
+        }
     }
 
     private struct Info: @unchecked Sendable {   // AVFoundation objects handed back once, then used by one thread
-        let asset: AVURLAsset, track: AVAssetTrack, sourceChannels: Int, duration: Double, hasVideo: Bool
+        let asset: AVURLAsset, track: AVAssetTrack, sourceChannels: Int, labelled: Bool, duration: Double, hasVideo: Bool
     }
 
     private final class Outcome: @unchecked Sendable { var result: Result<Info, Error>? }   // written before the signal, read after
@@ -244,7 +298,8 @@ final class FilePlayer: @unchecked Sendable {
         let formats = (try? await track.load(.formatDescriptions)) ?? []
         let channels = formats.first.flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee.mChannelsPerFrame } ?? 0
         guard channels > 0 else { throw FilePlayerError.unreadable("no audio format") }
-        return Info(asset: asset, track: track, sourceChannels: Int(channels), duration: duration.seconds.isFinite ? duration.seconds : 0,
+        let labelled = formats.first.map { f in isLabelled(CMAudioFormatDescriptionGetChannelLayout(f, sizeOut: nil)) } ?? false
+        return Info(asset: asset, track: track, sourceChannels: Int(channels), labelled: labelled, duration: duration.seconds.isFinite ? duration.seconds : 0,
                     hasVideo: !video.isEmpty)
     }
 
@@ -277,6 +332,21 @@ final class FilePlayer: @unchecked Sendable {
     static func pictureStart(nowNs: UInt64, runStartNs: UInt64, runPosition: Double, delayMs: Double) -> (seconds: Double, hostNs: UInt64) {
         let heard = runStartNs + UInt64((max(delayMs, 0) * 1e6).rounded())
         return nowNs <= heard ? (runPosition, heard) : (runPosition + Double(nowNs - heard) / 1e9, nowNs)
+    }
+
+    /// Frames of silence to put before the first decoded buffer (positive) or to drop from it (negative), so audio
+    /// media time 0 is frame 0. A non-finite time counts as 0.
+    static func leadFrames(firstPresentationSeconds pts: Double, rate: Double) -> Int {
+        pts.isFinite && rate > 0 ? Int((pts * rate).rounded()) : 0
+    }
+
+    /// Whether the playing picture has wandered from the sound: once the run is heard, more than 30 ms from the media
+    /// time heard now, and at most one re-sync a second.
+    static func shouldResync(pictureSeconds: Double, nowNs: UInt64, runStartNs: UInt64, runPosition: Double, delayMs: Double,
+                             lastSyncNs: UInt64) -> Bool {
+        let expected = pictureStart(nowNs: nowNs, runStartNs: runStartNs, runPosition: runPosition, delayMs: delayMs)
+        guard expected.hostNs == nowNs else { return false }   // not heard yet: the picture waits for its start
+        return abs(pictureSeconds - expected.seconds) > 0.03 && nowNs >= lastSyncNs + Calibrator.second
     }
 
     /// Host nanoseconds as a time on the host clock (`CMClockGetHostTimeClock`), for `AVPlayer.setRate(_:time:atHostTime:)`.

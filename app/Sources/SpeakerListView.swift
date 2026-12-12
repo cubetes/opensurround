@@ -47,7 +47,7 @@ struct SpeakerListView: View {
                 }
                 .accessibilityLabel("Microphone for calibration")
                 Button("Calibrate") { model.calibrate() }
-                    .disabled(!model.isRunning || model.calibrating)
+                    .disabled(!model.isRunning || model.calibrating || model.player != nil)
                     .accessibilityLabel("Calibrate speakers")
             }
             Text("For best results put your iPhone where you sit and pick its microphone.")
