@@ -22,11 +22,14 @@ pub struct Upmix3d {
     fill: usize,        // frames of the current hop received so far
     ready: Vec<f32>,    // HOP finished bed frames, played out while the next hop fills
     acc: [Vec<f32>; 5], // overlap-add, per entry of OUT
-    spec: [Vec<f32>; 4], // L re, L im, R re, R im
+    spec: [[Vec<f32>; 4]; 2], // the last two frames' spectra: L re, L im, R re, R im
     pll: Vec<f32>,
     prr: Vec<f32>,
     plr: Vec<f32>, // Re(L·conj R); only the real part is used
-    gain: [Vec<f32>; 3],
+    gain: [[Vec<f32>; 3]; 2], // the last two frames' gains
+    cur: usize,  // index of the latest frame in `spec` and `gain`
+    hops: usize, // frames analysed since the last reset, up to 2
+    synth: bool, // the output is being synthesised
     xr: Vec<f32>,
     xi: Vec<f32>,
 }
@@ -43,11 +46,14 @@ impl Upmix3d {
             fill: 0,
             ready: v(HOP * BED),
             acc: std::array::from_fn(|_| v(WINDOW)),
-            spec: std::array::from_fn(|_| v(WINDOW)),
+            spec: std::array::from_fn(|_| std::array::from_fn(|_| v(WINDOW))),
             pll: v(BINS),
             prr: v(BINS),
             plr: v(BINS),
-            gain: std::array::from_fn(|_| v(BINS)),
+            gain: std::array::from_fn(|_| std::array::from_fn(|_| v(BINS))),
+            cur: 0,
+            hops: 0,
+            synth: true,
             xr: v(WINDOW),
             xi: v(WINDOW),
         }
@@ -55,8 +61,8 @@ impl Upmix3d {
 
     /// Forget all history, as if new. No allocation.
     pub fn reset(&mut self) {
-        let Upmix3d { inp, fill, ready, acc, pll, prr, plr, .. } = self;
-        *fill = 0;
+        let Upmix3d { inp, fill, ready, acc, pll, prr, plr, hops, .. } = self;
+        (*fill, *hops) = (0, 0);
         for v in inp.iter_mut().chain(acc.iter_mut()).chain([ready, pll, prr, plr]) {
             v.fill(0.0);
         }
@@ -64,6 +70,21 @@ impl Upmix3d {
 
     pub fn latency_frames(&self) -> usize {
         WINDOW
+    }
+
+    /// Whether `process` synthesises its output (on by default). Off, it only analyses (the inverse
+    /// transforms, two thirds of the cost, are skipped) and its output is stale. Turning it back on
+    /// re-synthesises the last two analysed frames, so the output is bit for bit what it would have
+    /// been had it stayed on. No allocation.
+    pub fn set_synthesis(&mut self, on: bool) {
+        if on && !self.synth {
+            self.acc.iter_mut().for_each(|a| a.fill(0.0));
+            // Older first; only frames since the last reset, which cleared the overlap-add.
+            for b in [1 - self.cur, self.cur].into_iter().skip(2 - self.hops) {
+                self.synthesise(b);
+            }
+        }
+        self.synth = on;
     }
 
     /// stereo → bed, any block size. strength 0..=1 blends from plain stereo (0) to full 3D (1).
@@ -82,17 +103,20 @@ impl Upmix3d {
         }
     }
 
-    /// One STFT frame over `inp`: steer, overlap-add, and refill `ready` with the next HOP frames.
+    /// One STFT frame over `inp`: analyse and steer into the next `spec` and `gain`, then (when on)
+    /// synthesise it.
     // lean: no zero padding, so per-bin gains wrap in time within the frame (pre-echo on transients); zero-pad to 2×WINDOW if cymbals or applause smear
     fn hop(&mut self, s: f32) {
-        let Upmix3d { fft, win, alpha, cut, inp, ready, acc, spec, pll, prr, plr, gain, xr, xi, .. } = self;
-        let [lr, li, rr, ri] = spec;
+        self.cur = 1 - self.cur;
+        self.hops = (self.hops + 1).min(2);
+        let Upmix3d { fft, win, alpha, cut, inp, spec, pll, prr, plr, gain, cur, .. } = self;
+        let [lr, li, rr, ri] = &mut spec[*cur];
         for i in 0..WINDOW {
             (lr[i], li[i], rr[i], ri[i]) = (inp[0][i] * win[i], 0.0, inp[1][i] * win[i], 0.0);
         }
         fft.forward(lr, li);
         fft.forward(rr, ri);
-        let [gf, gc, gs] = gain;
+        let [gf, gc, gs] = &mut gain[*cur];
         for k in 0..BINS {
             pll[k] += *alpha * (lr[k] * lr[k] + li[k] * li[k] - pll[k]);
             prr[k] += *alpha * (rr[k] * rr[k] + ri[k] * ri[k] - prr[k]);
@@ -116,8 +140,20 @@ impl Upmix3d {
             gc[k] = s * (phi * c).sqrt() * 0.7071;
             gs[k] = s * ((1.0 - phi) * 0.5).sqrt();
         }
+        for x in inp.iter_mut() {
+            x.copy_within(HOP.., 0);
+        }
+        if self.synth {
+            self.synthesise(self.cur);
+        }
+    }
+
+    /// Frame `b` of `spec` and `gain` into the overlap-add, and the next HOP frames into `ready`.
+    fn synthesise(&mut self, b: usize) {
+        let Upmix3d { fft, win, ready, acc, spec, gain, xr, xi, .. } = self;
+        let [lr, li, rr, ri] = &spec[b];
         for ((ch, row, wl, wr), acc) in OUT.into_iter().zip(acc.iter_mut()) {
-            let g: &[f32] = [&gf[..], &gc[..], &gs[..]][row];
+            let g: &[f32] = &gain[b][row];
             for k in 0..WINDOW {
                 let gk = g[if k < BINS { k } else { WINDOW - k }]; // real gains keep the spectrum Hermitian
                 xr[k] = gk * (wl * lr[k] + wr * rr[k]);
@@ -132,9 +168,6 @@ impl Upmix3d {
             }
             acc.copy_within(HOP.., 0);
             acc[WINDOW - HOP..].fill(0.0);
-        }
-        for x in inp.iter_mut() {
-            x.copy_within(HOP.., 0);
         }
     }
 }
@@ -291,6 +324,32 @@ pub(crate) mod tests {
         u.reset();
         u.process(&st, 0.7, &mut a);
         assert!(a == run(&st, 0.7, st.len() / 2), "reset differs from new");
+    }
+
+    #[test]
+    fn synthesis_back_on_is_bit_exact() {
+        let (a, b) = (speech(5), noise(6));
+        let st = stereo(&a, &a.iter().zip(&b).map(|(s, n)| 0.6 * s + 0.4 * n).collect::<Vec<f32>>());
+        // Synthesis off for some 480-frame blocks: one block alone (within one hop), across a reset
+        // (back on one hop after it), and through a reset back on before its first hop.
+        let off = |k: usize| matches!(k, 3..=9 | 20 | 39..=41 | 60..=70);
+        let run = |gate: bool| {
+            let mut u = Upmix3d::new(FS);
+            let mut bed = vec![7.0; st.len() / 2 * BED];
+            for (k, (s, b)) in st.chunks(960).zip(bed.chunks_mut(480 * BED)).enumerate() {
+                if k == 40 || k == 70 {
+                    u.reset();
+                }
+                u.set_synthesis(!(gate && off(k)));
+                u.process(s, 0.9, b);
+            }
+            bed
+        };
+        let (base, gated) = (run(false), run(true));
+        assert!(base.iter().any(|v| v.abs() > 0.1));
+        for (k, (x, y)) in base.chunks(480 * BED).zip(gated.chunks(480 * BED)).enumerate().filter(|(k, _)| !off(*k)) {
+            assert!(x.iter().zip(y).all(|(x, y)| x.to_bits() == y.to_bits()), "block {k} differs");
+        }
     }
 
     #[test]

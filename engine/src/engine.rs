@@ -420,14 +420,15 @@ impl Engine {
                     // lean: every resume starts with ~42 ms of silence and fade in all modes; shorten for Off/Ambience if resumes feel late
                     *wake = upmix.settle_frames().max(upmix3d.latency_frames()) + flen;
                 }
-                let level = f32_of(&self.surround);
-                upmix.process(&st[..n * 2], level, &mut bed[..n * BED]);
-                // lean: 3D upmix runs in every mode so switching is seamless; gate it if CPU matters
-                upmix3d.process(&st[..n * 2], level, &mut bed3[..n * BED]);
                 if *fade == 0 && want != *mode {
                     // A switch during a fade waits for it to end, so the output never jumps.
                     (*prev, *mode, *fade) = (*mode, want, flen);
                 }
+                let level = f32_of(&self.surround);
+                upmix.process(&st[..n * 2], level, &mut bed[..n * BED]);
+                // The 3D upmix always analyses, so a switch to it is seamless; it synthesises only while heard.
+                upmix3d.set_synthesis(*mode == UpmixMode::Spatial || (*fade > 0 && *prev == UpmixMode::Spatial));
+                upmix3d.process(&st[..n * 2], level, &mut bed3[..n * BED]);
                 let len = flen as f32;
                 for ((b, b3), x) in bed[..n * BED].chunks_exact_mut(BED).zip(bed3.chunks_exact(BED)).zip(st.chunks_exact(2)) {
                     let pick = |md: UpmixMode| -> [f32; BED] {
