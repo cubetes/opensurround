@@ -66,6 +66,7 @@ final class AppModel {
     private(set) var lineUpOutcome: LineUpOutcome?
     private(set) var checkingSync = false
     private(set) var syncCheck: SyncCheck?
+    private(set) var syncFailure: CalibrationFailure?   // why the last sync check gave no result; nil while it has one
 
     struct AudibleApp: Identifiable, Equatable {
         let bundleID: String
@@ -181,6 +182,7 @@ final class AppModel {
         var lineUpOutcome: LineUpOutcome?
         var checkingSync = false
         var syncCheck: SyncCheck?
+        var syncFailure: CalibrationFailure?
         var player: PlayerState?
         var audibleApps: [AudibleApp] = []
     }
@@ -195,7 +197,7 @@ final class AppModel {
         noSurroundBehind = s.noSurroundBehind; roles = s.roles; lostDuringPlay = s.lostDuringPlay
         hasHeardSound = s.hasHeardSound; calibrating = s.calibrating; calibrationStatus = s.calibrationStatus
         calibrationPhase = s.calibrationPhase; calibrationOrder = s.calibrationOrder; lineUpOutcome = s.lineUpOutcome
-        checkingSync = s.checkingSync; syncCheck = s.syncCheck; player = s.player; audibleApps = s.audibleApps
+        checkingSync = s.checkingSync; syncCheck = s.syncCheck; syncFailure = s.syncFailure; player = s.player; audibleApps = s.audibleApps
     }
 
     /// Whether capture and outputs are live.
@@ -321,6 +323,8 @@ final class AppModel {
         showsMicHint = false
         calibrationStatus = nil
         lineUpOutcome = nil
+        syncCheck = nil   // it described the old line-up
+        syncFailure = nil
         guard await MicInput.allowed() else {
             calibrationStatus = Self.micHint
             showsMicHint = true
@@ -366,7 +370,7 @@ final class AppModel {
             lineUpOutcome = .failed(.silentMicrophone)
         } catch {
             calibrationStatus = error.localizedDescription
-            lineUpOutcome = .failed(CalibrationFailure(error, name: speakerName))
+            lineUpOutcome = .failed(CalibrationFailure(error, name: speakerName, microphone: mic.name))
         }
         finishCalibration(engine: engine)
     }
@@ -423,20 +427,37 @@ final class AppModel {
         }
     }
 
+    /// The speakers among `uids` with no measured delay, by name: the sync check cannot judge them.
+    nonisolated static func notLinedUp(_ uids: some Sequence<String>, in settings: Settings) -> [String] {
+        uids.filter { settings.speakers[$0]?.measuredLatencyMs == nil }.sorted()
+    }
+
+    /// Stop button of the line-up sheet: the run ends through its normal cancellation path and keeps every old value.
+    func stopLineUp() { calibrationTask?.cancel() }
+
+    /// The sheet closed: the next one starts at its first page. The sync result stays; the Room inspector shows it too.
+    func lineUpSheetClosed() {
+        guard !calibrating else { return }
+        lineUpOutcome = nil
+        syncFailure = nil
+    }
+
     /// What the sync check's clicks need: plain stereo at full master (the `--selftest` setup).
     nonisolated static let syncCheckSetup: (upmixMode: Int, master: Float) = (0, 1)
 
     /// The same envelope as `runCalibration`: capture off, `calibrating` holds the mixing; every exit resumes it.
     private func runSyncCheck(engine: OpaquePointer) async {
         syncCheck = nil
+        syncFailure = nil
         showsMicHint = false
-        guard await MicInput.allowed() else { calibrationStatus = Self.micHint; showsMicHint = true; return }
-        guard let mic = microphone else { calibrationStatus = "No microphone found."; return }
+        guard await MicInput.allowed() else { calibrationStatus = Self.micHint; showsMicHint = true; syncFailure = .micNotAllowed; return }
+        guard let mic = microphone else { calibrationStatus = "No microphone found."; syncFailure = .noMicrophone; return }
         guard self.engine == engine, !outputs.isEmpty else { return }
+        let unmeasured = Self.notLinedUp(outputs.keys, in: settings)   // every playing speaker needs a measured delay
+        guard unmeasured.isEmpty else { syncFailure = .notLinedUp(Problems.list(unmeasured.map(speakerName))); return }
         let speakers = outputs.compactMap { uid, output in
             settings.speakers[uid]?.measuredLatencyMs.map { (uid: uid, slot: output.slot, latencyMs: Double($0)) }
         }
-        guard speakers.count == outputs.count else { return }   // every playing speaker needs a measured delay
         calibrating = true
         checkingSync = true
         toneAtCalibrationStart = settings.matchTone
@@ -459,6 +480,7 @@ final class AppModel {
         } catch is CancellationError {
         } catch {
             calibrationStatus = error.localizedDescription
+            syncFailure = CalibrationFailure(error, name: speakerName, microphone: mic.name)
         }
         checkingSync = false
         finishCalibration(engine: engine)

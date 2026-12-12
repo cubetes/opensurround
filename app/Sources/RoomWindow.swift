@@ -149,7 +149,7 @@ struct RoomWindow: View {
             shortcuts
             WindowVisibility { model.watchLevels($0) }   // meters poll only while the window is open
         }
-        .sheet(isPresented: $showLineUp) { LineUpPanel(model: model) }
+        .sheet(isPresented: $showLineUp, onDismiss: { model.lineUpSheetClosed() }) { LineUpPanel(model: model) }
     }
 
     @ViewBuilder private var inspector: some View {

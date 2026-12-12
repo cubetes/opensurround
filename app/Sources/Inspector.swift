@@ -290,6 +290,11 @@ struct RoomInspector: View {
                     .accessibilityHint("Plays clicks from every speaker and checks they arrive together.")
                 if model.checkingSync {
                     HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Checking sync…") }.textStyle(.callout)
+                } else if let failure = model.syncFailure {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor).accessibilityHidden(true)
+                        (Text(failure.copy.title).fontWeight(.semibold) + Text(" " + failure.copy.body)).textStyle(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
                 } else if let check = model.syncCheck {
                     let r = InspectorText.syncResult(check, name: model.speakerName)
                     HStack(alignment: .firstTextBaseline, spacing: 8) {

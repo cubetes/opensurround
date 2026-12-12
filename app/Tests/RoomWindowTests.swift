@@ -248,7 +248,7 @@ struct RoomWindowTests {
     // MARK: snapshot rows 13 to 26
 
     @Test func theRoomRowsHaveTheDesignsNames() {
-        #expect(UISnapshots.table.dropFirst(12).map(\.file) == [
+        #expect(UISnapshots.table.dropFirst(12).prefix(14).map(\.file) == [
             "13-room-healthy-light-std.png", "14-room-healthy-dark-std.png", "15-room-speaker-light-std.png",
             "16-room-speaker-dark-largest.png", "17-room-guess-light-std.png", "18-room-lost-light-std.png",
             "19-room-norear-light-std.png", "20-room-moved-dark-std.png", "21-room-notheard-light-std.png",
@@ -256,7 +256,7 @@ struct RoomWindowTests {
             "25-room-healthy-contrast-std.png", "26-room-dragging-light-std.png"])
         #expect(Set(UISnapshots.table.map(\.file)).count == UISnapshots.table.count)
         #expect(UISnapshots.shot(named: "15")?.screen == "room" && UISnapshots.shot(named: "26-room-dragging-light-std.png")?.number == 26)
-        for shot in UISnapshots.table.dropFirst(12) {
+        for shot in UISnapshots.table.dropFirst(12).prefix(14) {
             let largest = shot.textSize == "largest"
             #expect(shot.size == (largest ? CGSize(width: 1280, height: 800) : CGSize(width: 1120, height: 720)))
         }

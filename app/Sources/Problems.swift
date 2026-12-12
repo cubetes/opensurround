@@ -138,16 +138,19 @@ enum Problem: Equatable {
 enum CalibrationFailure: Equatable {
     case micNotAllowed, silentMicrophone, droppedAudio, noUsableAudio, lateFeed, noMicrophone
     case deviceGone(String)   // the speaker's name
+    case notLinedUp(String)   // the names of playing speakers with no measured delay: a sync check needs one for each
     case other(String)        // the error's own text
 
     struct Copy: Equatable { var symbol: String; var title: String; var body: String; var button: ProblemButton? }
 
-    init(_ error: Error, name: (String) -> String) {
+    /// `microphone` is the chosen microphone's name: `MicInput` reports its own disappearance by name, a speaker by UID.
+    init(_ error: Error, name: (String) -> String, microphone: String? = nil) {
         switch error {
         case CalibrationError.silentMicrophone: self = .silentMicrophone
         case CalibrationError.droppedAudio: self = .droppedAudio
         case CalibrationError.noUsableAudio: self = .noUsableAudio
         case CalibrationError.lateFeed: self = .lateFeed
+        case AudioError.deviceGone(let id) where id == microphone: self = .noMicrophone
         case AudioError.deviceGone(let uid): self = .deviceGone(name(uid))
         default: self = .other(error.localizedDescription)
         }
@@ -170,6 +173,9 @@ enum CalibrationFailure: Equatable {
                  body: "Results for the other speakers are kept. Reconnect it and line up again.", button: .tryAgain)
         case .noMicrophone:
             Copy(symbol: "mic.slash.fill", title: "No microphone found", body: "Connect a microphone, or bring your iPhone near the Mac.", button: nil)
+        case .notLinedUp(let names):
+            Copy(symbol: "exclamationmark.triangle.fill", title: "Line up \(names) first",
+                 body: "Sync is only checked for speakers that have been lined up.", button: .lineUpAgain)
         case .other(let text):
             Copy(symbol: "exclamationmark.octagon.fill", title: "Lining up didn’t finish", body: text, button: .tryAgain)
         }

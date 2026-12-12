@@ -167,6 +167,9 @@ enum UISnapshots {
 
     private static func notHeard(_ s: inout AppModel.SampleState) { s.notHeard = ["stage"] }
 
+    /// Onyx, which has an older measured delay, was not heard in this run.
+    private static func onyxNotHeard(_ s: inout AppModel.SampleState) { s.notHeard = ["onyx"] }
+
     /// No speaker has been lined up: delays are the Mac's guess and no tone is known.
     private static func unmeasured(_ s: inout AppModel.SampleState) {
         for uid in s.settings.speakers.keys {
@@ -181,6 +184,33 @@ enum UISnapshots {
                                                     name: s.devices.first { $0.uid == "tv" }?.name)
         s.playing.insert("tv"); s.levels["tv"] = 0.4
         s.roles = roles(of: s)
+    }
+
+    // MARK: line-up sheet states
+
+    private static let order = ["dell", "mba", "onyx", "stage"]
+
+    /// The sheet's earlier pages: a run is on, or has ended.
+    private static func running(_ s: inout AppModel.SampleState) {
+        s.calibrating = true; s.calibrationOrder = order; s.calibrationPhase = .playing(1)
+    }
+
+    private static func finished(_ s: inout AppModel.SampleState) {
+        s.calibrationOrder = order; s.lineUpOutcome = .finished
+    }
+
+    private static func syncPass(_ s: inout AppModel.SampleState) {
+        let at = Calendar.current.date(bySettingHour: 14, minute: 5, second: 0, of: Date()) ?? Date()
+        s.syncCheck = SyncCheck(passed: true, maxOffsetMs: 3, worstUID: "mba", worstOffsetMs: 3, unheard: [], at: at)
+    }
+
+    private static func syncFail(_ s: inout AppModel.SampleState) {
+        let at = Calendar.current.date(bySettingHour: 14, minute: 5, second: 0, of: Date()) ?? Date()
+        s.syncCheck = SyncCheck(passed: false, maxOffsetMs: 9, worstUID: "onyx", worstOffsetMs: 9, unheard: [], at: at)
+    }
+
+    private static func failed(_ failure: CalibrationFailure) -> Edit {
+        { s in s.calibrationOrder = order; s.lineUpOutcome = .failed(failure); s.showsMicHint = failure == .micNotAllowed }
     }
 
     // MARK: the table
@@ -224,7 +254,14 @@ enum UISnapshots {
              view: { AnyView(RoomWindow(model: $0, selection: selected, dragging: dragging)) })
     }
 
-    /// Design §7.3, rows 01 to 26 so far.
+    /// The line-up sheet, 520 pt wide, as tall as its content. It is a sheet over the Room window; drawn alone, on the window colour.
+    private static func lineUp(_ n: Int, _ state: String, _ appearance: String, _ textSize: String = "std", edits: [Edit] = []) -> Shot {
+        Shot(number: n, screen: "lineup", state: state, appearance: appearance, textSize: textSize, size: CGSize(width: 520, height: 0),
+             titled: false, sample: { var s = sample(); for e in edits { e(&s) }; return s },
+             view: { AnyView(LineUpPanel(model: $0)) })
+    }
+
+    /// Design §7.3, rows 01 to 35 so far.
     static let table: [Shot] = [
         icons(1, "light"),
         icons(2, "dark"),
@@ -252,6 +289,15 @@ enum UISnapshots {
         room(24, "healthy", "light", "largest", edits: [healthy]),
         room(25, "healthy", "contrast", edits: [healthy]),
         room(26, "dragging", "light", dragging: "stage", edits: [healthy]),
+        lineUp(27, "prepare", "light", edits: [healthy]),
+        lineUp(28, "running", "light", edits: [healthy, running]),
+        lineUp(29, "running", "dark", edits: [healthy, running]),
+        lineUp(30, "results", "light", edits: [healthy, finished, onyxNotHeard]),
+        lineUp(31, "syncpass", "light", edits: [healthy, finished, syncPass]),
+        lineUp(32, "syncfail", "dark", edits: [healthy, finished, syncFail]),
+        lineUp(33, "micblocked", "light", edits: [healthy, failed(.micNotAllowed)]),
+        lineUp(34, "micdropped", "light", edits: [healthy, failed(.droppedAudio)]),
+        lineUp(35, "results", "light", "largest", edits: [healthy, finished, onyxNotHeard]),
     ]
 
     /// The shot a `--show-ui` argument names: its number ("04"), its `screen-state` ("popover-on", the first), or its file name.
