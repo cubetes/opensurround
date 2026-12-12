@@ -2,6 +2,7 @@
 //! Threads: one control thread (add/remove/set_*), one capture thread (push_*), and one audio
 //! thread per slot (render). Everything reachable from push_* and render is allocation- and
 //! lock-free; each side's private state is guarded by a try-flag that never waits.
+use crate::dynamics::{Dialogue, NightMode};
 use crate::eq::{Eq, EQ_BANDS, EQ_WORDS};
 use crate::resample::Resampler;
 use crate::ring::Ring;
@@ -139,6 +140,8 @@ struct PushState {
     last: [[f32; 2]; MAX_SPEAKERS], // last frame pushed to each ring
     solo: bool,                     // the last block was push_solo
     stereo: bool,                   // the last block was push_stereo
+    night: NightMode,
+    dialogue: Dialogue,
 }
 
 #[derive(Clone, Copy)]
@@ -163,6 +166,8 @@ pub struct Engine {
     master: AtomicU32,
     surround: AtomicU32,
     mode: AtomicU32, // UpmixMode
+    night: AtomicU32,    // f32 bits, 0..=1
+    dialogue: AtomicU32, // f32 bits, 0..=1
     anchor: Seq<3>, // [global frame of the block's first frame, its host ns, run start]
     busy: AtomicBool,
     push: UnsafeCell<PushState>,
@@ -253,6 +258,8 @@ impl Engine {
             master: AtomicU32::new(1f32.to_bits()),
             surround: AtomicU32::new(1f32.to_bits()),
             mode: AtomicU32::new(UpmixMode::Ambience as u32),
+            night: AtomicU32::new(0),
+            dialogue: AtomicU32::new(0),
             anchor: Seq::new(),
             busy: AtomicBool::new(false),
             push: UnsafeCell::new(PushState {
@@ -274,6 +281,8 @@ impl Engine {
                 last: [[0.0; 2]; MAX_SPEAKERS],
                 solo: false,
                 stereo: false,
+                night: NightMode::new(capture_rate),
+                dialogue: Dialogue::new(capture_rate),
             }),
         }
     }
@@ -336,6 +345,18 @@ impl Engine {
         }
     }
 
+    /// Night mode, 0..=1 (NaN → 0): compresses loud moments (cut-only), trims bass. Applied by push
+    /// to the bed after the upmix, before the per-speaker mix; a change ramps over 200 ms. 0 is a bypass.
+    pub fn set_night(&self, amount: f32) {
+        self.night.store(clean(amount, 0.0, 1.0).to_bits(), Relaxed);
+    }
+
+    /// Dialogue lift, 0..=1 (NaN → 0): every bed channel except C is cut by up to 6 dB. Applied like
+    /// set_night, before it; ramps over 200 ms. No useful effect when the bed's centre is empty.
+    pub fn set_dialogue(&self, amount: f32) {
+        self.dialogue.store(clean(amount, 0.0, 1.0).to_bits(), Relaxed);
+    }
+
     pub fn underruns(&self, id: u32) -> u64 {
         self.slots.get(id as usize).map_or(0, |s| s.underruns.load(Relaxed))
     }
@@ -377,8 +398,9 @@ impl Engine {
         if n == 0 {
             return;
         }
-        let PushState { frames, next_host, run, upmix, upmix3d, bed, bed3, mode, prev, fade, wake, st, gen, gains, m, last, solo, stereo } =
-            ps;
+        let PushState {
+            frames, next_host, run, upmix, upmix3d, bed, bed3, mode, prev, fade, wake, st, gen, gains, m, last, solo, stereo, night, dialogue,
+        } = ps;
         let h = host as f64;
         let new_run = next_host.is_nan() || (h - *next_host).abs() > GAP_S * 1e9;
         if new_run {
@@ -387,7 +409,7 @@ impl Engine {
         *next_host = h + n as f64 * 1e9 / self.rate;
         let flen = (FADE_S * self.rate) as usize;
         // One bad sample would poison the upmix filter and every mix that touches it.
-        let input: &[f32] = match src {
+        let len = match src {
             Src::Stereo => {
                 sanitise(&data[..n * 2], &mut st[..n * 2]);
                 if new_run || !*stereo {
@@ -431,17 +453,24 @@ impl Engine {
                     }
                     b.copy_from_slice(&v);
                 }
-                &bed[..n * BED]
+                n * BED
             }
             Src::Bed => {
                 sanitise(&data[..n * BED], &mut bed[..n * BED]);
-                &bed[..n * BED]
+                n * BED
             }
             Src::Solo(_) => {
                 sanitise(&data[..n * 2], &mut bed[..n * 2]);
-                &bed[..n * 2]
+                n * 2
             }
         };
+        if !matches!(src, Src::Solo(_)) {
+            // Once, on the bed, so every speaker gets the same dynamics; state carries across runs,
+            // starvation and mode switches (a resume starts from the last gain, never from a reset).
+            dialogue.process(&mut bed[..len], f32_of(&self.dialogue));
+            night.process(&mut bed[..len], f32_of(&self.night));
+        }
+        let input: &[f32] = &bed[..len];
         let entering_solo = matches!(src, Src::Solo(_)) && !*solo;
         *solo = matches!(src, Src::Solo(_));
         *stereo = matches!(src, Src::Stereo);
@@ -1205,6 +1234,99 @@ mod tests {
         s.run(1000.0, &mut stereo(sine(1000.0, 0.5)));
         let p = peak(s.devs[0].left().skip(s.devs[0].rec.len() / 2 - 14_400));
         assert!((p - 0.5).abs() < 0.005, "peak {p}");
+    }
+
+    /// Two slots hearing L, R and C, in Spatial mode (so C carries the centre), a 230 Hz tone plus a
+    /// 1.1 kHz tone panned left; `control` runs before each source block.
+    fn treated(control: &mut dyn FnMut(&Engine, u64), until_ms: f64) -> Sim {
+        let mut s = sim(&[(48e3, 48e3, 0.0), (44_100.0, 44_100.0, 1.3)]);
+        for id in 0..2 {
+            s.e.set_matrix(id, &lrc());
+        }
+        s.e.set_upmix_mode(UpmixMode::Spatial);
+        let (a, b) = (sine(230.0, 0.4), sine(1100.0, 0.3));
+        let mut tone = stereo(move |n| [a(n)[0] + b(n)[0], a(n)[0]]);
+        s.run(until_ms, &mut |e: &Engine, blk: u64, t: u64| {
+            control(e, blk);
+            tone(e, blk, t)
+        });
+        s
+    }
+
+    #[test]
+    fn night_and_dialogue_at_zero_are_bit_identical() {
+        let base = treated(&mut |_, _| {}, 3000.0);
+        // Set to 0 explicitly: the same output, sample for sample.
+        let zero = treated(&mut |e, _| (e.set_night(0.0), e.set_dialogue(0.0)).1, 3000.0);
+        // On for the first second, then 0: once the 200 ms ramp has played out, a bypass again.
+        let after = treated(&mut |e, b| (e.set_night((b < 100) as u8 as f32), e.set_dialogue((b < 100) as u8 as f32)).1, 3000.0);
+        for k in 0..2 {
+            let (b, z, a) = (&base.devs[k], &zero.devs[k], &after.devs[k]);
+            assert_eq!(b.rec.len(), z.rec.len());
+            assert!(b.rec.iter().zip(&z.rec).all(|(x, y)| x.to_bits() == y.to_bits()), "slot {k}: set to 0 is not a bypass");
+            // Source 1000 ms + 200 ms ramp, heard 60 ms (+ the spatial window) later; compare from 1500 ms.
+            let from = ((1500.0 * MS + T0 as f64 - b.rec_start) * b.rate / 1e9) as usize * 2;
+            assert!(peak(b.rec[from..].iter().copied()) > 0.3);
+            let same = b.rec[from..].iter().zip(&a.rec[from..]).all(|(x, y)| x.to_bits() == y.to_bits());
+            assert!(same, "slot {k}: back at 0 is not a bypass");
+            assert!(b.rec[..from].iter().zip(&a.rec[..from]).any(|(x, y)| x != y), "slot {k}: the treatment never applied");
+        }
+    }
+
+    #[test]
+    fn night_change_does_not_click() {
+        // Night and dialogue switched on, part way, off and on again while a tone plays.
+        let at = [(100, 1.0, 1.0), (150, 0.4, 0.0), (170, 0.0, 1.0), (190, 1.0, 0.3), (250, 0.0, 0.0)];
+        let s = treated(&mut |e, b| at.iter().filter(|c| c.0 == b).for_each(|&(_, n, d)| (e.set_night(n), e.set_dialogue(d)).1), 3000.0);
+        // The engine's click bound, against the largest step of the same scenario untreated.
+        let base = treated(&mut |_, _| {}, 3000.0);
+        for (d, b) in s.devs.iter().zip(&base.devs) {
+            let (step, bound) = (max_step(d.left()), 1.5 * max_step(b.left()));
+            eprintln!("night change, slot {}: step {step} vs bound {bound}", d.id);
+            assert!(step <= bound, "slot {}: step {step}", d.id);
+        }
+    }
+
+    #[test]
+    fn night_resume_does_not_burst() {
+        // Night on throughout; capture stops for 1 s, then for 150 ms (an underrun), then resumes.
+        let f = 190.3;
+        let gap = |b: u64| (100..200).contains(&b) || (300..315).contains(&b);
+        let mut s = sim(&[(48e3, 48e3, 0.0)]);
+        s.e.set_night(1.0);
+        let mut tone = stereo(sine(f, 0.5));
+        s.run(4000.0, &mut |e: &Engine, b: u64, t: u64| if !gap(b) { tone(e, b, t) });
+        let d = &s.devs[0];
+        let l: Vec<f32> = d.left().collect();
+        let at = |ms: f64| ((ms * MS + T0 as f64 - d.rec_start) * 48e-6) as usize;
+        let settled = peak(l[at(800.0)..at(990.0)].iter().copied());
+        let step = max_step(l.iter().copied());
+        let resumed = [peak(l[at(2000.0)..at(2600.0)].iter().copied()), peak(l[at(3150.0)..at(3700.0)].iter().copied())];
+        eprintln!("night resume: settled peak {settled}, after resumes {resumed:?}; step {step} vs bound {}", 1.5 * sine_step(f, 0.5));
+        assert!(settled < 0.15, "night did not apply: {settled}");
+        assert!(step <= 1.5 * sine_step(f, 0.5), "step {step}");
+        // No burst: nothing after a resume is more than 1 dB above the settled level.
+        assert!(resumed.iter().all(|p| *p <= settled * 1.122), "burst after resume: {resumed:?} vs {settled}");
+    }
+
+    #[test]
+    fn push_with_night_and_dialogue_does_not_allocate() {
+        use crate::upmix3d::tests::ALLOCS;
+        let e = Engine::new(48_000.0);
+        let id = e.add_speaker(48_000.0).unwrap();
+        e.set_matrix(id, &lrc());
+        let mut x = 1u64;
+        let st: Vec<f32> = (0..2 * 9000).map(|_| xorshift(&mut x) * 0.5).collect();
+        let bed: Vec<f32> = (0..BED * 600).map(|_| xorshift(&mut x) * 0.5).collect();
+        e.push_stereo(&st[..960], T0); // first push: the slot goes live
+        e.set_night(1.0);
+        e.set_dialogue(0.7);
+        let before = ALLOCS.with(std::cell::Cell::get);
+        for (k, n) in [1usize, 480, 512, 4096, 5000].into_iter().enumerate() {
+            e.push_stereo(&st[..2 * n], T0 + (k as u64 + 1) * SNS);
+        }
+        e.push_bed(&bed, T0 + 9 * SNS);
+        assert_eq!(ALLOCS.with(std::cell::Cell::get) - before, 0, "push allocated");
     }
 
     fn xorshift(x: &mut u64) -> f32 {
