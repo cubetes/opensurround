@@ -39,6 +39,7 @@ How AI agents build this, and where a person is needed.
 | 7 app shell | sonnet | sonnet | standard SwiftUI and build setup |
 | 8 tap + output, 10 calibration | opus | opus | Core Audio, Swift 6 threading |
 | 9, 11, 12 | sonnet | sonnet | glue and UI on proven parts |
+| 11b 3D upmix | opus | opus | signal processing with subtle audible failure modes |
 
 **What each agent receives:** this header through "File Structure", its own task, and the spec path. Nothing else. It works only in the files its task lists.
 
@@ -402,6 +403,63 @@ Procedure. The model stops the tap first (the engine and outputs keep running) a
 - [ ] **Step 3: Agent check:** `--selftest` still exits 0 with the plan active.
 - [ ] **Step 4: 👂 Owner sitting 3** (speakers front-left, front-right, rear-left, rear-right, matched on the plan; iPhone at the seat as microphone): calibrate; a metronome click is single from the seat; a left-only tone comes from the front left; a centred voice comes from the front, sounds natural (no swishing) and is absent behind; music has ambience behind that goes away at surround level 0; dragging a speaker moves the sound smoothly with no clicks; loud music never crackles.
 - [ ] **Step 5:** Commit "app: room plan and surround mix".
+
+### Task 11b: 3D surround simulation from stereo (active upmix)
+
+Added 2026-12-12 at the owner's request. The existing upmix (Task 4) is passive: it only puts the L−R difference behind the listener. This task adds an active upmix that analyses the stereo signal in frequency bands and decides, band by band, where each part belongs: sound common to both channels goes to the centre, sound panned to one side stays on that side, and sound the two channels do not share (reverb, crowd, room) goes to the surrounds.
+
+**Files:** Create `engine/src/fft.rs`, `engine/src/upmix3d.rs`; modify `engine/src/engine.rs`, `engine/src/ffi.rs`, `engine/include/engine.h`, `engine/src/lib.rs`, `app/Sources/Settings.swift`, `AppModel.swift`, `SpeakerListView.swift`
+
+**Interfaces — Produces:**
+```rust
+// fft.rs — no crates
+pub struct Fft;                                   // radix-2, size fixed at construction, tables preallocated
+impl Fft { pub fn new(size: usize) -> Fft;        // size must be a power of two
+           pub fn forward(&self, re: &mut [f32], im: &mut [f32]);
+           pub fn inverse(&self, re: &mut [f32], im: &mut [f32]); }   // inverse(forward(x)) == x within 1e-4
+// upmix3d.rs
+pub const WINDOW: usize = 1024; pub const HOP: usize = 512;   // sqrt-Hann analysis and synthesis, 50% overlap
+pub struct Upmix3d;
+impl Upmix3d {
+    pub fn new(sample_rate: f64) -> Upmix3d;                  // all buffers allocated here
+    pub fn latency_frames(&self) -> usize;                    // WINDOW
+    /// stereo → bed, any block size. strength 0..=1 blends from plain stereo (0) to full 3D (1).
+    /// Every output channel carries the same latency, including at strength 0.
+    pub fn process(&mut self, stereo: &[f32], strength: f32, bed: &mut [f32]);
+}
+// engine.rs
+pub enum UpmixMode { Off = 0, Ambience = 1, Spatial = 2 }     // Off: L,R only; Ambience: Task 4's Upmix; Spatial: Upmix3d
+impl Engine { pub fn set_upmix_mode(&self, mode: UpmixMode); }   // control thread; push applies it with a 20 ms crossfade
+```
+```c
+void engine_set_upmix_mode(Engine*, uint32_t mode);   // 0 off, 1 ambience, 2 spatial; other values ignored
+```
+`engine_set_surround_level` doubles as the strength for Spatial. `Settings` gains `var upmixMode: Int = 2`.
+
+**Algorithm (per frequency bin k, per hop).** With L(k), R(k) the spectra and a one-pole smoothing of about 50 ms across hops: `Pll = ⟨|L|²⟩`, `Prr = ⟨|R|²⟩`, `Plr = ⟨L·conj(R)⟩`. Coherence `φ = |Plr| / sqrt(Pll·Prr + ε)` (0..1). Pan `p = (Prr − Pll) / (Pll + Prr + ε)` (−1 left … +1 right). The shared ("primary") part of each channel is `φ`, the unshared ("ambient") part is `1 − φ`, as power fractions. Output spectra, with `c = (1 − |p|)` and `s = strength`:
+- `C  = s · sqrt(φ · c) · (L + R) · 0.7071`
+- `L' = L · sqrt(1 − s·(φ·c + (1−φ)·0.5))`, `R'` likewise (what stays in front: the panned primary plus half the ambience)
+- `Ls = s · sqrt((1−φ) · 0.5) · L`, `Rs = s · sqrt((1−φ) · 0.5) · R` (ambience from each side; naturally different from each other, so no added delay or polarity trick is needed)
+- LFE stays empty. Bins below 120 Hz are not steered: they stay in L and R unchanged (steering bass smears it).
+Negative real part of `Plr` (out-of-phase content) counts as ambient: use `φ = max(0, Re(Plr)) / sqrt(…)`.
+
+- [ ] **Step 1: Failing tests** (48 kHz, results measured after 0.5 s of settling, energies summed over 1 s):
+  - `fft_round_trip`; `fft_finds_a_sine_bin`.
+  - `strength_zero_is_delayed_stereo`: noise in; L and R out equal the input delayed by exactly 1,024 frames (±1e-4); C, Ls, Rs are zero.
+  - `mono_goes_to_centre`: L = R = 1 kHz sine + speech-band noise; ≥ 85% of output energy in C; Ls + Rs < 2%.
+  - `hard_left_stays_left`: R = 0; ≥ 90% of output energy in L; C < 5%.
+  - `uncorrelated_goes_behind`: independent noise on L and R; Ls + Rs between 35% and 60% of output energy; C < 15%.
+  - `out_of_phase_is_ambient`: R = −L; C < 2%.
+  - `energy_is_preserved`: for each of the four signals above, total output energy within ±1 dB of input energy.
+  - `bass_is_not_steered`: 60 Hz mono sine; ≥ 95% of output energy stays in L + R.
+  - `block_size_does_not_matter`: the same input in blocks of 64, 480, 512 and 4,096 frames gives identical output (±1e-5).
+  - `process_does_not_allocate`: structural — a counting global allocator in the test module shows zero allocations during `process`.
+  - Engine: `mode_switch_is_crossfaded` (click bound as in Task 5 when switching Ambience ↔ Spatial under a steady sine); `spatial_mode_keeps_alignment` (two slots, burst onsets still 100 ms ± 0.1 ms apart; both slots later by exactly the same amount).
+- [ ] **Step 2:** Run; expect failure. **Step 3:** Implement. The engine adds `latency_frames` to nothing by hand: every slot receives the same delayed bed, so alignment between speakers is unchanged and the whole system is 21 ms later in Spatial mode. In Off and Ambience modes no latency is added. **Step 4:** Rust suite green; app builds.
+- [ ] **Step 5:** App: a three-way picker above the Surround level slider — "Stereo", "Ambience", "3D" — bound to `settings.upmixMode`; the slider's label reads "3D strength" in 3D mode. "Total delay" in the menu adds 21 ms in 3D mode.
+- [ ] **Step 6: Agent check:** `--selftest` exits 0 in each mode.
+- [ ] **Step 7: 👂 (owner sitting 4):** with four speakers around the seat, compare the three modes on a film scene with speech and on two songs. 3D should put voices firmly in front, spread instruments across the front, and wrap reverb, crowds and rain around and behind. Listen for a "watery" or "phasey" quality on cymbals and applause; if present, lower the strength and report at which value it goes away.
+- [ ] **Step 8:** Commit "engine: active 3D upmix" and "app: upmix mode picker".
 
 ### Task 12: Real 5.1 experiment, hot-plug, finish
 

@@ -288,3 +288,25 @@ An independent reviewer attacked the plan. These decisions replace earlier text 
   closed at launch. The owner's Mac runs macOS 27.
 - **A pause is not a fault.** The Mac sends no sound data at all while nothing plays (measured).
   The engine fades out and back in; only a gap shorter than half a second counts as a dropout.
+
+## 3D surround simulation from stereo (added 2026-12-12 at Adrián's request)
+
+Three modes, chosen in the app: **Stereo** (no upmix), **Ambience** (the simple passive upmix
+already built) and **3D** (new, the default).
+
+- **How 3D works.** The engine splits the stereo sound into about 500 narrow pitch bands, a
+  hundred times a second. For each band it compares left and right. Sound that is the same in
+  both (voices, lead instruments) is sent to the centre. Sound louder on one side stays on that
+  side. Sound the two channels do not share (reverb, crowds, rain, room tone) is sent around and
+  behind the listener. This is the same family of technique as Dolby Pro Logic II and DTS Neo.
+- **What it gives.** Voices locked in front, a wide front stage, and a surrounding atmosphere
+  behind, from any stereo source: music, YouTube, games, streaming.
+- **What it cannot do.** It is an educated guess, not the film-maker's real mix. It cannot place
+  one chosen sound (a helicopter) behind you unless the stereo mix already hints at it. It adds
+  no height: nothing comes from above. On some music it can sound slightly "watery"; the
+  strength slider turns it down.
+- **Cost.** 21 thousandths of a second of extra delay for the whole system in 3D mode. Speakers
+  stay aligned with each other.
+- **Left out.** Splitting music into separate instruments with machine learning and placing each
+  one in the room. It is far too heavy to run live on this Mac and adds seconds of delay.
+  Headphone-style 3D tricks (HRTF) do not work reliably over loudspeakers in a room.
