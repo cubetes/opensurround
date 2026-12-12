@@ -78,6 +78,12 @@ struct DelayTests {
         #expect(r.totalMs == engine_base_ms())
     }
 
+    @Test func hugeLatencyIsCapped() {
+        let r = AppModel.delays(latenciesMs: [1e30, 0], nudgesMs: [0, 0])
+        expect(r.addedMs, [0, 2000])
+        #expect(abs(r.totalMs - (engine_base_ms() + 2000)) < 0.001)
+    }
+
     @Test func volumeIsClamped() {
         #expect(AppModel.clampedVolume(2) == 1 && AppModel.clampedVolume(-1) == 0)
         #expect(AppModel.clampedVolume(.nan) == 0 && AppModel.clampedVolume(0.4) == 0.4)

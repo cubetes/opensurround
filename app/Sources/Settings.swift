@@ -17,16 +17,22 @@ struct SpeakerSettings: Codable, Equatable {
         self.width = width; self.hasBass = hasBass; self.measuredLatencyMs = measuredLatencyMs; self.trimDb = trimDb
     }
 
+    private static func bounded(_ v: Float?, _ range: ClosedRange<Float>, default d: Float?) -> Float? {
+        guard let v else { return d }
+        return v.isFinite ? min(max(v, range.lowerBound), range.upperBound) : d
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
-        volume = try c.decodeIfPresent(Float.self, forKey: .volume) ?? 1
-        nudgeMs = try c.decodeIfPresent(Float.self, forKey: .nudgeMs) ?? 0
+        // Stored values are bounded here so no view or sum downstream sees a wild number.
+        volume = Self.bounded(try c.decodeIfPresent(Float.self, forKey: .volume), 0...1, default: 1) ?? 1
+        nudgeMs = Self.bounded(try c.decodeIfPresent(Float.self, forKey: .nudgeMs), -100...300, default: 0) ?? 0
         x = try c.decodeIfPresent(Float.self, forKey: .x) ?? 0
         y = try c.decodeIfPresent(Float.self, forKey: .y) ?? 2
         width = try c.decodeIfPresent(Float.self, forKey: .width) ?? 0.3
         hasBass = try c.decodeIfPresent(Bool.self, forKey: .hasBass) ?? false
-        measuredLatencyMs = try c.decodeIfPresent(Float.self, forKey: .measuredLatencyMs)
+        measuredLatencyMs = Self.bounded(try c.decodeIfPresent(Float.self, forKey: .measuredLatencyMs), 0...2000, default: nil)
         trimDb = try c.decodeIfPresent(Float.self, forKey: .trimDb)
     }
 }

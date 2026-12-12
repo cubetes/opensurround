@@ -226,7 +226,7 @@ final class AppModel {
     nonisolated static func delays(latenciesMs: [Double], nudgesMs: [Double]) -> (addedMs: [Double], totalMs: Double) {
         let n = min(latenciesMs.count, nudgesMs.count)
         guard n > 0 else { return ([], engine_base_ms()) }
-        let latencies = latenciesMs.prefix(n).map { $0.isFinite ? Float(max($0, 0)) : 0 }
+        let latencies = latenciesMs.prefix(n).map { $0.isFinite ? Float(min(max($0, 0), 2000)) : 0 }
         var added = [Float](repeating: 0, count: n)
         engine_alignment(latencies, [Float](repeating: 0, count: n), n, &added)   // nudges added below, unfloored
         var raw = (0..<n).map { Double(added[$0]) + clampedNudge(nudgesMs[$0]) }

@@ -30,6 +30,14 @@ struct SettingsTests {
         #expect(Settings.load(from: suite()) == Settings())
     }
 
+    @Test func wildStoredValuesAreBoundedAtLoad() throws {
+        let json = #"{"nudgeMs":1e30,"volume":-5,"measuredLatencyMs":1e30}"#
+        let sp = try JSONDecoder().decode(SpeakerSettings.self, from: Data(json.utf8))
+        #expect(sp.nudgeMs == 300 && sp.volume == 0 && sp.measuredLatencyMs == 2000)
+        let low = try JSONDecoder().decode(SpeakerSettings.self, from: Data(#"{"nudgeMs":-1e30,"measuredLatencyMs":-3}"#.utf8))
+        #expect(low.nudgeMs == -100 && low.measuredLatencyMs == 0)
+    }
+
     @Test func hostNanosIsMonotonic() {
         let a = hostNanos(mach_absolute_time())
         let b = hostNanos(mach_absolute_time())
