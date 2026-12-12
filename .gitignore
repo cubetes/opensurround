@@ -1,0 +1,5 @@
+target/
+app/*.xcodeproj
+DerivedData/
+.DS_Store
+.superpowers/
