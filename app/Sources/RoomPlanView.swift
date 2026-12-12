@@ -6,6 +6,7 @@ struct RoomPlanView: View {
     @Bindable var model: AppModel
 
     private static let step: Float = 0.1   // metres per arrow key
+    @State private var dragStart: (x: Float, y: Float)?   // the dragged marker's spot when the drag began
     private var s: Settings { model.settings }
 
     var body: some View {
@@ -20,7 +21,7 @@ struct RoomPlanView: View {
                 Text("m")
             }
             GeometryReader { geo in plan(in: geo.size) }
-            if model.noSurroundBehind {
+            if model.noSurroundBehind, model.settings.upmixMode != 0 {
                 Text("No speakers behind you — surround is off").font(.caption).foregroundStyle(.orange)
             }
         }
@@ -29,18 +30,26 @@ struct RoomPlanView: View {
 
     // MARK: plan <-> metres (the only place screen and room coordinates meet)
 
-    /// Pixels per metre, and the screen point of the room's centre.
-    private func scale(_ size: CGSize) -> CGFloat {
-        max(1, min((size.width - 40) / CGFloat(s.roomWidth), (size.height - 40) / CGFloat(s.roomDepth)))
+    /// Pixels per metre for a room of `room` metres (width, depth) drawn in `size`.
+    nonisolated static func scale(_ size: CGSize, room: (w: Float, d: Float)) -> CGFloat {
+        max(1, min((size.width - 40) / CGFloat(room.w), (size.height - 40) / CGFloat(room.d)))
     }
 
-    private func screen(_ x: Float, _ y: Float, _ size: CGSize) -> CGPoint {
-        CGPoint(x: size.width / 2 + CGFloat(x) * scale(size), y: size.height / 2 - CGFloat(y) * scale(size))
+    /// Metres (x right, y ahead) to a point in the view; the view's centre is the room's centre and screen y points down.
+    nonisolated static func screen(_ x: Float, _ y: Float, _ size: CGSize, room: (w: Float, d: Float)) -> CGPoint {
+        let k = scale(size, room: room)
+        return CGPoint(x: size.width / 2 + CGFloat(x) * k, y: size.height / 2 - CGFloat(y) * k)
     }
 
-    private func metres(_ p: CGPoint, _ size: CGSize) -> (x: Float, y: Float) {
-        (Float((p.x - size.width / 2) / scale(size)), Float((size.height / 2 - p.y) / scale(size)))
+    /// The inverse of `screen`.
+    nonisolated static func metres(_ p: CGPoint, _ size: CGSize, room: (w: Float, d: Float)) -> (x: Float, y: Float) {
+        let k = scale(size, room: room)
+        return (Float((p.x - size.width / 2) / k), Float((size.height / 2 - p.y) / k))
     }
+
+    private var room: (w: Float, d: Float) { (s.roomWidth, s.roomDepth) }
+    private func scale(_ size: CGSize) -> CGFloat { Self.scale(size, room: room) }
+    private func screen(_ x: Float, _ y: Float, _ size: CGSize) -> CGPoint { Self.screen(x, y, size, room: room) }
 
     /// Inside the room, to 1 cm.
     private func clamped(_ x: Float, _ y: Float) -> (x: Float, y: Float) {
@@ -84,9 +93,12 @@ struct RoomPlanView: View {
         .contentShape(Rectangle())
         .position(screen(x, y, size))
         .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("plan")).onChanged {
-            let m = metres($0.location, size)
-            go(m.x, m.y)
-        })
+            // Move by the drag's own distance, so a click on the label does not snap the marker's centre to the pointer.
+            let o = dragStart ?? (x, y)
+            dragStart = o
+            let k = Float(scale(size))
+            go(o.x + Float($0.translation.width) / k, o.y - Float($0.translation.height) / k)
+        }.onEnded { _ in dragStart = nil })
         .focusable()
         .onMoveCommand { dir in
             switch dir {
@@ -116,15 +128,7 @@ struct RoomPlanView: View {
         Binding(get: { s[keyPath: key] }, set: { v in
             update { copy in
                 copy[keyPath: key] = v.isFinite ? min(max(v, 1), 20) : copy[keyPath: key]
-                let (hw, hd) = (copy.roomWidth / 2, copy.roomDepth / 2)
-                copy.listenerX = min(max(copy.listenerX, -hw), hw)
-                copy.listenerY = min(max(copy.listenerY, -hd), hd)
-                copy.speakers = copy.speakers.mapValues {
-                    var sp = $0
-                    sp.x = min(max(sp.x, -hw), hw)
-                    sp.y = min(max(sp.y, -hd), hd)
-                    return sp
-                }
+                copy.fitToRoom()
             }
         })
     }

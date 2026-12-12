@@ -16,6 +16,15 @@ struct SelfTestReport: Sendable {
 /// Plays eight sweeps per speaker through the normal aligned path and checks they arrive together.
 enum SelfTest {
     static let clicks = 8
+    static let bedChannels = [0, 1, 2, 4, 5]   // L R C Ls Rs; the bass stays empty
+
+    /// Factor for the bed so no driver's sum over `bedChannels` (all fed the same sweep) exceeds 0.5; at most 1.
+    /// lean: judged on the sum, not the real sweep peak; measure the peak if this ever hides a quiet speaker.
+    static func bedScale(_ matrices: [[Float]]) -> Float {
+        let sums = matrices.flatMap { m in [0, 6].map { row in bedChannels.reduce(0) { $0 + (m.count == 12 ? m[row + $1] : 0) } } }
+        let top = sums.max() ?? 0
+        return top > 0.5 ? 0.5 / top : 1
+    }
 
     /// `speakers` latencies come from a calibration just before. Sets the mixing; the caller restores it.
     /// `matrices` (one per speaker) puts the room plan's mix in play: the sweep goes to every bed channel but the bass
@@ -25,6 +34,7 @@ enum SelfTest {
                     progress: @Sendable (String) -> Void) async throws -> SelfTestReport {
         let input = try MicInput(device: mic)
         // Nudge 0 and volume 1: this checks alignment only.
+        let bedGain = matrices.map(bedScale) ?? 1
         let matrix = { (i: Int) in matrices?[i] ?? AppModel.passThrough(volume: 1) }
         let mix = applyMixing(engine: engine, speakers: speakers.enumerated().map {
             (slot: $1.slot, latencyMs: $1.latencyMs, nudgeMs: 0, matrix: matrix($0))
@@ -46,7 +56,7 @@ enum SelfTest {
             }
             if matrices == nil { engine_push_stereo(engine, p, n, ns); return }
             var bed = [Float](repeating: 0, count: n * 6)   // mono sweep on L R C Ls Rs
-            for f in 0..<n { for c in [0, 1, 2, 4, 5] { bed[f * 6 + c] = p[f * 2] } }
+            for f in 0..<n { for c in bedChannels { bed[f * 6 + c] = p[f * 2] * bedGain } }
             engine_push_bed(engine, bed, n, ns)
         }
         let underruns = zip(speakers, before).map { engine_underruns(engine, $0.slot) &- $1 }

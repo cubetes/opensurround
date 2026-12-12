@@ -50,6 +50,7 @@ final class AppModel {
     init() {
         devices = audio.outputs()
         inputs = audio.inputs()
+        placeNewSpeakers()   // a settings file from before the plan has speakers ticked and never placed
         audio.onChange = { [weak self] in
             MainActor.assumeIsolated { self?.devicesChanged() }   // onChange fires on the main queue
         }
@@ -169,6 +170,7 @@ final class AppModel {
     private func devicesChanged() {
         devices = audio.outputs()
         inputs = audio.inputs()
+        placeNewSpeakers()   // a speaker that appears later (replug) gets its spot too
         guard !calibrating else { return }   // the run checks its own devices; its end calls this again
         if engine != nil, tap?.sampleRate != engineRate || defaultOutputDevice() != defaultOutput { stopAll() }
         apply()
@@ -319,17 +321,29 @@ final class AppModel {
 
     /// Gives each ticked, present speaker that was never placed its spot on the default circle, and a bass default by name.
     private func placeNewSpeakers() {
-        let present = Set(devices.map(\.uid))
-        let on = settings.speakers.filter { $0.value.enabled && present.contains($0.key) }.keys.sorted()
         var copy = settings
-        for (i, uid) in on.enumerated() where copy.speakers[uid]?.placed == false {
-            let p = Self.circlePosition(index: i, count: on.count)
+        for (uid, p) in Self.placements(speakers: settings.speakers, present: Set(devices.map(\.uid))) {
             copy.speakers[uid]!.x = p.x
             copy.speakers[uid]!.y = p.y
             copy.speakers[uid]!.hasBass = devices.first { $0.uid == uid }?.name.contains("Creative") == true
             copy.speakers[uid]!.placed = true
         }
         if copy != settings { settings = copy }   // one write; the re-entry finds nothing left to place
+    }
+
+    /// Spots for the ticked, present speakers never placed: each takes the first slot of the default circle
+    /// that is at least 0.5 m from every speaker already on the plan (placed, dragged, or given a spot a moment ago).
+    nonisolated static func placements(speakers: [String: SpeakerSettings], present: Set<String>) -> [String: (x: Float, y: Float)] {
+        let on = speakers.filter { $0.value.enabled && present.contains($0.key) }
+        var taken = on.values.filter(\.placed).map { ($0.x, $0.y) }
+        var result: [String: (x: Float, y: Float)] = [:]
+        for uid in on.filter({ !$0.value.placed }).keys.sorted() {
+            let slots = (0..<on.count).map { circlePosition(index: $0, count: on.count) }
+            let spot = slots.first { c in taken.allSatisfy { hypot($0.0 - c.x, $0.1 - c.y) >= 0.5 } } ?? slots[0]   // full circle: stack
+            taken.append((spot.x, spot.y))
+            result[uid] = spot
+        }
+        return result
     }
 
     private func enabledUIDs(_ s: Settings) -> Set<String> { Set(s.speakers.filter(\.value.enabled).keys) }

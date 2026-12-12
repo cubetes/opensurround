@@ -326,3 +326,65 @@ struct SteeringTests {
         #expect(AppModel.upmixLatencyMs(mode: 1, rate: 48000) == 0 && AppModel.upmixLatencyMs(mode: 2, rate: 0) == 0)
     }
 }
+
+struct PlanFixTests {
+    private func sp(placed: Bool, _ x: Float = 0, _ y: Float = 2) -> SpeakerSettings {
+        SpeakerSettings(enabled: true, x: x, y: y, placed: placed)
+    }
+
+    @Test func unplacedSpeakersAtLaunchGetDistinctSpots() {
+        // An old settings file: two ticked speakers, `placed` missing, both at the default (0, 2).
+        let r = AppModel.placements(speakers: ["a": sp(placed: false), "b": sp(placed: false)], present: ["a", "b"])
+        #expect(r.count == 2)
+        let (a, b) = (r["a"]!, r["b"]!)
+        #expect(hypot(a.x - b.x, a.y - b.y) > 0.5)
+        // A speaker that is not plugged in is not placed; a placed one is left alone.
+        #expect(AppModel.placements(speakers: ["a": sp(placed: false), "c": sp(placed: true)], present: ["c"]).isEmpty)
+    }
+
+    @Test func aLaterSpeakerAvoidsOnesAlreadyPlacedOrDragged() {
+        // "a" was dragged onto the circle's first slot (front-left, 2 m); "b" is new.
+        let first = AppModel.circlePosition(index: 0, count: 2)
+        let r = AppModel.placements(speakers: ["a": sp(placed: true, first.x + 0.1, first.y), "b": sp(placed: false)], present: ["a", "b"])
+        let b = r["b"]!
+        #expect(hypot(b.x - first.x, b.y - first.y) >= 0.5)
+    }
+
+    @Test func geometryMapsScreenToMetresWithYUp() {
+        let size = CGSize(width: 440, height: 440), room = (w: Float(4), d: Float(4))   // 100 px per metre
+        let m = RoomPlanView.metres(CGPoint(x: 150, y: 150), size, room: room)   // left of and above the centre
+        #expect(abs(m.x + 0.7) < 1e-4 && abs(m.y - 0.7) < 1e-4)
+        for p in [CGPoint(x: 10, y: 400), CGPoint(x: 300, y: 80), CGPoint(x: 220, y: 220)] {
+            let back = RoomPlanView.screen(RoomPlanView.metres(p, size, room: room).x, RoomPlanView.metres(p, size, room: room).y, size, room: room)
+            #expect(abs(back.x - p.x) < 0.5 && abs(back.y - p.y) < 0.5)
+        }
+        let up = RoomPlanView.screen(0, 1, size, room: room)
+        #expect(up.y < 220 && abs(up.x - 220) < 0.5)   // +y is toward the top
+        #expect(RoomPlanView.screen(1, 0, size, room: room).x > 220)   // +x is to the right
+    }
+
+    @Test func wrongTypedNewFieldsDoNotWipeSettings() throws {
+        let s = try JSONDecoder().decode(Settings.self, from: Data(#"{"master":0.4,"upmixMode":2.5}"#.utf8))
+        #expect(s.master == 0.4 && s.upmixMode == 2)
+        #expect(try JSONDecoder().decode(Settings.self, from: Data(#"{"master":0.4,"upmixMode":"x"}"#.utf8)).master == 0.4)
+        let sp = try JSONDecoder().decode(SpeakerSettings.self, from: Data(#"{"volume":0.3,"placed":"yes"}"#.utf8))
+        #expect(sp.volume == 0.3 && !sp.placed)
+    }
+
+    @Test func positionsAreClampedIntoTheRoom() throws {
+        let json = #"{"roomWidth":2,"roomDepth":4,"listenerX":5,"speakers":{"a":{"x":-8,"y":9}}}"#
+        let s = try JSONDecoder().decode(Settings.self, from: Data(json.utf8))
+        #expect(s.listenerX == 1 && s.speakers["a"]?.x == -1 && s.speakers["a"]?.y == 2)
+        var t = s
+        t.roomWidth = 1
+        t.fitToRoom()
+        #expect(t.listenerX == 0.5 && t.speakers["a"]?.x == -0.5)
+    }
+
+    @Test func bedIsScaledSoNoDriverSumPassesHalf() {
+        let wide: [Float] = [1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0]   // left driver sums to 5
+        #expect(abs(SelfTest.bedScale([wide]) - 0.1) < 1e-6)
+        #expect(SelfTest.bedScale([AppModel.passThrough(volume: 0.2)]) == 1)   // already quiet: unchanged
+        #expect(SelfTest.bedScale([]) == 1)
+    }
+}

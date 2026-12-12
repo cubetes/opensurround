@@ -36,7 +36,7 @@ struct SpeakerSettings: Codable, Equatable {
         hasBass = try c.decodeIfPresent(Bool.self, forKey: .hasBass) ?? false
         measuredLatencyMs = Self.bounded(try c.decodeIfPresent(Float.self, forKey: .measuredLatencyMs), 0...2000, default: nil)
         trimDb = Self.bounded(try c.decodeIfPresent(Float.self, forKey: .trimDb), -60...0, default: nil)
-        placed = try c.decodeIfPresent(Bool.self, forKey: .placed) ?? false
+        placed = (try? c.decodeIfPresent(Bool.self, forKey: .placed)) ?? false   // a wrong type must not wipe the file
     }
 }
 
@@ -63,10 +63,24 @@ struct Settings: Codable, Equatable {
         roomDepth = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .roomDepth), 1...20, default: 4) ?? 4
         master = try c.decodeIfPresent(Float.self, forKey: .master) ?? 1
         surroundLevel = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .surroundLevel), 0...1, default: 0.7) ?? 0.7
-        let mode = try c.decodeIfPresent(Int.self, forKey: .upmixMode) ?? 2
+        let mode = (try? c.decodeIfPresent(Int.self, forKey: .upmixMode)) ?? 2   // a wrong type must not wipe the file
         upmixMode = (0...2).contains(mode) ? mode : 2
         micUID = try c.decodeIfPresent(String.self, forKey: .micUID)
         running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        fitToRoom()
+    }
+
+    /// Pulls the listener and every speaker inside the room (origin at its centre).
+    mutating func fitToRoom() {
+        let (hw, hd) = (roomWidth / 2, roomDepth / 2)
+        listenerX = min(max(listenerX, -hw), hw)
+        listenerY = min(max(listenerY, -hd), hd)
+        speakers = speakers.mapValues {
+            var sp = $0
+            sp.x = min(max(sp.x, -hw), hw)
+            sp.y = min(max(sp.y, -hd), hd)
+            return sp
+        }
     }
 
     private static let key = "settings"

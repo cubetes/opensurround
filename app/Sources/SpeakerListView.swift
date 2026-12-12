@@ -27,6 +27,7 @@ struct SpeakerListView: View {
                 Text("3D").tag(2)
             }
             .pickerStyle(.segmented)
+            if mode == 0 { Text("Stereo plays only the front left and right channels.").font(.caption).foregroundStyle(.secondary) }
             HStack {
                 Text(label)
                 Slider(value: $model.settings.surroundLevel, in: 0...1)
