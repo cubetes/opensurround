@@ -2,8 +2,9 @@
 //! No wrapper indexes or unwraps in a way that can panic, so nothing unwinds across the boundary.
 use crate::calib;
 use crate::engine::{Engine, UpmixMode};
+use crate::eq::EQ_BANDS;
 use crate::steer::{self, Matrix, Pos, SpeakerGeom};
-use crate::{BASE_MS, BED};
+use crate::{BASE_MS, BED, MAX_SPEAKERS};
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 #[repr(C)]
@@ -206,6 +207,66 @@ pub unsafe extern "C" fn engine_trims_db(level_db: *const f32, count: usize, out
         }
     }
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_set_eq(e: *const Engine, slot: u32, gains_db10: *const f32) {
+    if let Some(g) = input(gains_db10, EQ_BANDS) {
+        let g: [f32; EQ_BANDS] = std::array::from_fn(|b| g[b]);
+        with(e, |e| e.set_eq(slot as usize, &g));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_band_response(
+    rec: *const f32,
+    n: u32,
+    rate: f64,
+    delay_samples: f64,
+    out_db10: *mut f32,
+    valid10: *mut u8,
+) -> u32 {
+    let (Some(r), Some(db), Some(ok)) = (input(rec, n as usize), output(out_db10, EQ_BANDS), output(valid10, EQ_BANDS)) else {
+        return 0;
+    };
+    let resp = calib::band_response(r, rate, delay_samples);
+    for ((d, v), b) in db.iter_mut().zip(ok.iter_mut()).zip(resp) {
+        (*d, *v) = (b.unwrap_or(0.0), b.is_some() as u8);
+    }
+    resp.iter().flatten().count() as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_match_gains(
+    db: *const f32,
+    valid: *const u8,
+    speakers: u32,
+    out_gains: *mut f32,
+    out_level_db: *mut f32,
+    out_loss_db: *mut f32,
+) {
+    if speakers as usize > MAX_SPEAKERS {
+        return;
+    }
+    let n = speakers as usize * EQ_BANDS;
+    if let (Some(d), Some(v), Some(o)) = (input(db, n), input(valid, n), output(out_gains, n)) {
+        let resp: Vec<[Option<f32>; EQ_BANDS]> = d
+            .chunks_exact(EQ_BANDS)
+            .zip(v.chunks_exact(EQ_BANDS))
+            .map(|(d, v)| std::array::from_fn(|b| (v[b] != 0).then_some(d[b])))
+            .collect();
+        let m = calib::match_gains(&resp);
+        for (o, t) in o.chunks_exact_mut(EQ_BANDS).zip(&m) {
+            o.copy_from_slice(&t.gains_db);
+        }
+        if let Some(l) = output(out_level_db, speakers as usize) {
+            l.iter_mut().zip(&m).for_each(|(l, t)| *l = t.level_db);
+        }
+        if let Some(l) = output(out_loss_db, speakers as usize) {
+            l.iter_mut().zip(&m).for_each(|(l, t)| *l = t.loss_db);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,6 +489,103 @@ mod tests {
     }
 
     #[test]
+    fn set_eq_through_c_api() {
+        unsafe {
+        engine_set_eq(null_mut(), 0, [-12.0f32; EQ_BANDS].as_ptr());
+        let e = engine_new(48000.0);
+        let id = engine_add_speaker(e, 48000.0) as u32;
+        let mut m = [0f32; 12];
+        m[0] = 1.0;
+        m[6 + 1] = 1.0;
+        engine_set_matrix(e, id, m.as_ptr());
+        let st: Vec<f32> = (0..480).flat_map(|n| [(0.5 * (std::f64::consts::TAU * 1000.0 * n as f64 / 48000.0).sin()) as f32; 2]).collect();
+        let mut out = vec![0f32; 960];
+        let mut k = 0u64;
+        // Half a second of push and render; the peak of its last 0.2 s.
+        let mut play = || {
+            let mut p = 0f32;
+            for j in 0..50 {
+                engine_push_stereo(e, st.as_ptr(), 480, k * 10_000_000);
+                engine_render(e, id, out.as_mut_ptr(), 480, k * 10_000_000);
+                if j >= 30 {
+                    p = out.iter().fold(p, |p, v| p.max(v.abs()));
+                }
+                k += 1;
+            }
+            p
+        };
+        let flat = play();
+        let mut g = [0f32; EQ_BANDS];
+        g[5] = -12.0;
+        engine_set_eq(e, id, g.as_ptr());
+        let cut = play();
+        engine_set_eq(e, id, null()); // ignored
+        engine_set_eq(e, 99, [0f32; EQ_BANDS].as_ptr()); // ignored
+        engine_set_eq(e, u32::MAX, [0f32; EQ_BANDS].as_ptr()); // ignored
+        let still = play();
+        eprintln!("eq via C: flat {flat}, -12 dB at 1 kHz {cut}, still {still}");
+        assert!((flat - 0.5).abs() < 0.005, "flat {flat}");
+        assert!((20.0 * (cut / flat).log10() + 12.0).abs() < 0.5, "cut {cut}");
+        assert_eq!(cut, still);
+        engine_free(e);
+        }
+    }
+
+    #[test]
+    fn tone_wrappers_match_rust() {
+        unsafe {
+        let sw = crate::calib::sweep(48000.0);
+        let mut rec = vec![0f32; 4800];
+        rec.extend(sw.iter().map(|v| v * 0.5));
+        rec.extend(vec![0f32; 4800]);
+        // A faint room: band_response needs some noise before the sweep.
+        rec.iter_mut().enumerate().for_each(|(i, v)| *v += 1e-4 * ((i * 7919 % 1000) as f32 / 500.0 - 1.0));
+        let (mut db, mut ok) = ([7f32; EQ_BANDS], [7u8; EQ_BANDS]);
+        let n = engine_band_response(rec.as_ptr(), rec.len() as u32, 48000.0, 4800.0, db.as_mut_ptr(), ok.as_mut_ptr());
+        let want = crate::calib::band_response(&rec, 48000.0, 4800.0);
+        assert_eq!(n as usize, want.iter().flatten().count());
+        assert!(n > 0);
+        for b in 0..EQ_BANDS {
+            assert_eq!((db[b], ok[b]), (want[b].unwrap_or(0.0), want[b].is_some() as u8), "band {b}");
+        }
+        // Bad input: 0, and nothing written.
+        let (mut db, mut ok) = ([7f32; EQ_BANDS], [7u8; EQ_BANDS]);
+        assert_eq!(engine_band_response(null(), 100, 48000.0, 0.0, db.as_mut_ptr(), ok.as_mut_ptr()), 0);
+        assert_eq!(engine_band_response(rec.as_ptr(), 0, 48000.0, 0.0, db.as_mut_ptr(), ok.as_mut_ptr()), 0);
+        assert_eq!(engine_band_response(rec.as_ptr(), rec.len() as u32, 48000.0, 4800.0, null_mut(), ok.as_mut_ptr()), 0);
+        assert_eq!(engine_band_response(rec.as_ptr(), rec.len() as u32, 48000.0, 4800.0, db.as_mut_ptr(), null_mut()), 0);
+        assert!(db.iter().all(|v| *v == 7.0) && ok.iter().all(|v| *v == 7));
+        assert_eq!(engine_band_response(rec.as_ptr(), rec.len() as u32, f64::NAN, 4800.0, db.as_mut_ptr(), ok.as_mut_ptr()), 0);
+        assert_eq!(engine_band_response(rec.as_ptr(), rec.len() as u32, 48000.0, f64::INFINITY, db.as_mut_ptr(), ok.as_mut_ptr()), 0);
+        assert!(ok.iter().all(|v| *v == 0), "rejected bands are marked invalid");
+
+        let levels = [[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0], [-1.0, 0.0, 1.0, -2.0, 3.0, -4.0, 5.0, 0.0, 0.0, 0.0]];
+        let valid = [[1u8; EQ_BANDS], [0, 0, 1, 1, 1, 1, 1, 1, 1, 0]];
+        let (mut out, mut level, mut loss) = ([[7f32; EQ_BANDS]; 2], [7f32; 2], [7f32; 2]);
+        let (lp, vp) = (levels.as_flattened().as_ptr(), valid.as_flattened().as_ptr());
+        engine_match_gains(lp, vp, 2, out.as_flattened_mut().as_mut_ptr(), level.as_mut_ptr(), loss.as_mut_ptr());
+        let resp: Vec<[Option<f32>; EQ_BANDS]> =
+            (0..2).map(|s| std::array::from_fn(|b| (valid[s][b] != 0).then_some(levels[s][b]))).collect();
+        let want = crate::calib::match_gains(&resp);
+        for s in 0..2 {
+            assert_eq!((out[s], level[s], loss[s]), (want[s].gains_db, want[s].level_db, want[s].loss_db), "speaker {s}");
+        }
+        let mut again = [[7f32; EQ_BANDS]; 2];
+        engine_match_gains(lp, vp, 2, again.as_flattened_mut().as_mut_ptr(), null_mut(), null_mut()); // neither wanted
+        assert_eq!(again, out);
+        let (mut out, mut lo) = ([7f32; 9 * EQ_BANDS], [7f32; 9]);
+        let (d, v) = ([0f32; 9 * EQ_BANDS], [1u8; 9 * EQ_BANDS]);
+        engine_match_gains(d.as_ptr(), v.as_ptr(), 9, out.as_mut_ptr(), lo.as_mut_ptr(), lo.as_mut_ptr()); // more than 8 speakers
+        engine_match_gains(d.as_ptr(), v.as_ptr(), 0, out.as_mut_ptr(), lo.as_mut_ptr(), lo.as_mut_ptr());
+        engine_match_gains(null(), v.as_ptr(), 2, out.as_mut_ptr(), lo.as_mut_ptr(), lo.as_mut_ptr());
+        engine_match_gains(d.as_ptr(), null(), 2, out.as_mut_ptr(), lo.as_mut_ptr(), lo.as_mut_ptr());
+        engine_match_gains(d.as_ptr(), v.as_ptr(), 2, null_mut(), lo.as_mut_ptr(), lo.as_mut_ptr());
+        engine_match_gains(d.as_ptr(), v.as_ptr(), u32::MAX, out.as_mut_ptr(), lo.as_mut_ptr(), lo.as_mut_ptr());
+        assert!(out.iter().chain(&lo).all(|v| *v == 7.0), "nothing written");
+        }
+    }
+
+    #[test]
     fn header_declares_every_exported_function() {
         let h = include_str!("../include/engine.h");
         for name in [
@@ -436,7 +594,8 @@ mod tests {
             "engine_set_surround_level", "engine_underruns", "engine_base_ms",
             "engine_push_stereo", "engine_push_bed", "engine_push_solo", "engine_render",
             "engine_steer", "engine_sweep", "engine_measure", "engine_alignment",
-            "engine_trims_db", "EngineSpeakerGeom",
+            "engine_trims_db", "EngineSpeakerGeom", "engine_set_eq", "engine_band_response",
+            "engine_match_gains",
         ] {
             assert!(h.contains(name), "header misses {name}");
         }

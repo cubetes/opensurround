@@ -1,5 +1,6 @@
 pub mod calib;
 pub mod engine;
+pub mod eq;
 pub mod ffi;
 pub mod fft;
 pub mod resample;
