@@ -385,7 +385,7 @@ struct SpeakerInspector: View {
                     .accessibilityValue(InspectorText.delaySpoken(ms: delay, measured: measured, moved: moved))
                     Helper("How late this speaker plays. Surround holds the others back to match. ms = thousandths of a second.")
                     HStack(spacing: 4) {
-                        Text("Fine-tune").accessibilityHidden(true)
+                        Text("Fine-tune").lineLimit(1).fixedSize().accessibilityHidden(true)
                         Button { field(\.nudgeMs).wrappedValue = max(sp.nudgeMs - 1, -100) } label: {
                             Image(systemName: "minus").frame(minWidth: 24, minHeight: 24).contentShape(Rectangle())
                         }

@@ -272,7 +272,7 @@ struct RoomPlanView: View {
                 }
                 Text("1 m").textStyle(.callout).foregroundStyle(Style.helper)
             }
-            .fixedSize().position(x: centre.x - roomW / 2 + (k + 40) / 2, y: centre.y + roomH / 2 + 8 + 6).accessibilityHidden(true)
+            .fixedSize().position(x: centre.x - roomW / 2 + (k + 40) / 2, y: centre.y + roomH / 2 + 46).accessibilityHidden(true)
             if rows.isEmpty { emptyState.position(x: centre.x, y: centre.y - roomH / 4) }
             listenerMarker(size: size, at: listener)
             ForEach(rows) { puck($0, size: size) }
@@ -293,7 +293,8 @@ struct RoomPlanView: View {
             Text("No speakers in the room yet").textStyle(.headline)
             Text("Tick a speaker in the list to place it here.").textStyle(.callout).foregroundStyle(Style.helper)
         }
-        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true).frame(width: 260)
+        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true).frame(width: 300)
+        .padding(8).background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .windowBackgroundColor).opacity(0.9)))   // the sound-field arc must not cross the words
         .allowsHitTesting(false)
     }
 
@@ -461,6 +462,8 @@ private struct PuckView: View {
                 Text(name).textStyle(.captionMedium).lineLimit(1).truncationMode(.middle)
                 if let role { Text(role).textStyle(.caption).foregroundStyle(Style.helper).lineLimit(1) }
             }
+            .padding(.horizontal, 3)
+            .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: .windowBackgroundColor).opacity(0.85)))   // keeps walls and arcs from striking through the text
             .frame(maxWidth: 120)
             .padding(.top, 52)
         }

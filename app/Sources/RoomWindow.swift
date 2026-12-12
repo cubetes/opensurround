@@ -101,7 +101,7 @@ struct RoomWindow: View {
             if model.settings.onboarded { room } else { Onboarding(model: model) }
         }
         .animation(.easeInOut(duration: reduceMotion ? 0.2 : 0.3), value: model.settings.onboarded)
-        .frame(minWidth: 900 + (scale - 1) * 225, minHeight: 600 + (scale - 1) * 100)   // 990 × 640 at Largest
+        .frame(minWidth: 900 + (scale - 1) * 480, minHeight: 600 + (scale - 1) * 100)   // 1092 × 640 at Largest
         .textStyle(.body)
         .environment(\.textScale, scale)
         .onChange(of: router?.request, initial: true) { _, request in
@@ -128,9 +128,10 @@ struct RoomWindow: View {
 
     // MARK: the window
 
-    private var room: some View {
+    @ViewBuilder private var room: some View {
+        let scale = model.settings.textScale
         NavigationSplitView {
-            sidebar.navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 280)
+            sidebar.navigationSplitViewColumnWidth(min: 200 * scale, ideal: 220 * scale, max: 280 * scale)
         } detail: {
             VStack(spacing: 0) {
                 bannerArea
@@ -138,7 +139,7 @@ struct RoomWindow: View {
                              showDetails: { inspectorShown = true })
             }
             .inspector(isPresented: $inspectorShown) {
-                inspector.inspectorColumnWidth(min: 280, ideal: 300, max: 360)
+                inspector.inspectorColumnWidth(min: 280 * scale, ideal: 300 * scale, max: 360 * scale)
             }
         }
         .navigationTitle("Room")
