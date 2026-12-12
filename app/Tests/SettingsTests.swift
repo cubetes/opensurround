@@ -186,7 +186,7 @@ struct SceneSettingsTests {
     }
 
     @Test func decodingIsTolerantAndBounded() throws {
-        #expect(try decode("{}").scene == .custom)
+        #expect(try decode("{}").scene == .music)   // the defaults are the Music scene
         #expect(try decode(#"{"scene":"film"}"#).scene == .film)
         #expect(try decode(#"{"scene":"party"}"#).scene == .custom)
         let wrong = try decode(#"{"master":0.4,"scene":7,"dialogue":"x","night":[1],"wiredOnly":"yes"}"#)
@@ -194,5 +194,50 @@ struct SceneSettingsTests {
         let wild = try decode(#"{"dialogue":5,"night":-2,"wiredOnly":true}"#)
         #expect(wild.dialogue == 1 && wild.night == 0 && wild.wiredOnly)
         #expect(try decode(#"{"dialogue":1e999,"night":1e999}"#).night == 0)   // not finite: the default
+    }
+
+    @Test func sceneIsInferredFromValuesWhenTheKeyIsMissing() throws {
+        #expect(try decode(#"{"upmixMode":2,"surroundLevel":0.8,"dialogue":0.5}"#).scene == .film)
+        #expect(try decode(#"{"upmixMode":1,"surroundLevel":0.6,"wiredOnly":true}"#).scene == .game)
+        #expect(try decode(#"{"surroundLevel":0.33}"#).scene == .custom)
+        #expect(try decode(#"{"surroundLevel":0.33,"scene":"film"}"#).scene == .film)   // a stored name wins
+        #expect(Settings().scene == .music && Settings().surroundLevel == 0.5)
+    }
+
+    @Test func onboardedIsTrueForAnInstallWithSpeakersTicked() throws {
+        #expect(try decode("{}").onboarded == false)
+        #expect(try decode(#"{"speakers":{"a":{"enabled":true}}}"#).onboarded)
+        #expect(try decode(#"{"speakers":{"a":{"enabled":false}}}"#).onboarded == false)
+        #expect(try decode(#"{"speakers":{"a":{"enabled":true}},"onboarded":false}"#).onboarded == false)
+        #expect(try decode(#"{"onboarded":true}"#).onboarded)
+        #expect(try decode(#"{"onboarded":"yes"}"#).onboarded == false)   // wrong type: the default
+    }
+
+    @Test func textScaleAllowsOnlyThreeValues() throws {
+        #expect(try decode(#"{"textScale":1.2}"#).textScale == 1.2)
+        #expect(try decode(#"{"textScale":1.4}"#).textScale == 1.4)
+        #expect(try decode(#"{"textScale":1.3}"#).textScale == 1)
+        #expect(try decode(#"{"textScale":"big"}"#).textScale == 1)
+        #expect(try decode("{}").textScale == 1)
+    }
+
+    @Test func lineUpFactsDecodeBoundedAndRoundTrip() throws {
+        let sp = try JSONDecoder().decode(SpeakerSettings.self, from: Data(#"{"name":"Dell","calibratedAt":1e30,"calibratedDistance":99}"#.utf8))
+        #expect(sp.name == "Dell" && sp.calibratedDistance == 30 && sp.calibratedAt != nil)
+        let bad = try JSONDecoder().decode(SpeakerSettings.self, from: Data(#"{"name":7,"calibratedAt":"x","calibratedDistance":-1e999,"volume":0.5}"#.utf8))
+        #expect(bad.name == nil && bad.calibratedAt == nil && bad.calibratedDistance == nil && bad.volume == 0.5)
+        #expect(try JSONDecoder().decode(SpeakerSettings.self, from: Data(#"{"name":""}"#.utf8)).name == nil)
+        #expect(SpeakerSettings.cleanedName(String(repeating: "a", count: 500))?.count == 200)
+        let s = SpeakerSettings(name: "Dell", calibratedAt: Date(timeIntervalSinceReferenceDate: 1000), calibratedDistance: 2.5)
+        #expect(try JSONDecoder().decode(SpeakerSettings.self, from: JSONEncoder().encode(s)) == s)
+    }
+
+    @Test func staleMeansMovedMoreThanHalfAMetre() {
+        let s = SpeakerSettings(x: 0, y: 3, calibratedDistance: 3)
+        #expect(!s.isStale(listenerX: 0, listenerY: 0))
+        #expect(!s.isStale(listenerX: 0, listenerY: -0.4))   // 3.4 m: 0.4 away from 3
+        #expect(s.isStale(listenerX: 0, listenerY: -0.6))
+        #expect(s.isStale(listenerX: 0, listenerY: 0.6))
+        #expect(!SpeakerSettings(x: 0, y: 9).isStale(listenerX: 0, listenerY: 0))   // never lined up
     }
 }
