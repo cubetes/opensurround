@@ -324,3 +324,18 @@ already built) and **3D** (new, the default).
 - **Limits of the first version.** Files macOS can open (MP4, MOV, M4A and similar; not MKV; not
   copy-protected streams). Play, pause, stop; no jumping around yet. While a file plays, other Mac
   sounds use the normal output.
+
+## Tone matching, scenes and interface (added 2026-12-12 at Adrián's request)
+
+- **Tone matching.** During calibration the microphone also hears each speaker's tonal balance in
+  ten pitch bands. The app then turns down whatever each speaker over-plays so that all speakers
+  share one sound. It only ever turns bands down, never up, so nothing distorts. A band a small
+  speaker cannot play at all (deep bass) is left alone rather than forced.
+- **Scenes.** Film, Music, Game and Night, one click each. Film lifts speech a little. Game pauses
+  Bluetooth speakers so sound is not late. Night evens out loud and quiet and cuts bass. Changing
+  any setting by hand turns the scene into "Custom".
+- **Interface.** Designed as a whole before it is built (see the interface design document). The
+  app can save pictures of its own screens so that a reviewer can check them without anyone at the
+  Mac.
+- **"Lifting speech" is done by turning everything else down,** in keeping with the rule that the
+  app never boosts.

@@ -41,6 +41,10 @@ How AI agents build this, and where a person is needed.
 | 9, 11, 12 | sonnet | sonnet | glue and UI on proven parts |
 | 11b 3D upmix | opus | opus | signal processing with subtle audible failure modes |
 | 13 file player | opus | opus | AVFoundation reader, host-time video sync, feeder threading |
+| 14 per-app capture | sonnet | sonnet | small change on a proven path |
+| 15 tone matching | opus | opus | filter design and measurement maths |
+| 16 scenes | opus (engine) / sonnet (app) | opus | dynamics processing is easy to get audibly wrong |
+| 17 interface | opus design, sonnet build | opus visual review from snapshots | quality bar set by the owner |
 
 **What each agent receives:** this header through "File Structure", its own task, and the spec path. Nothing else. It works only in the files its task lists.
 
@@ -520,4 +524,92 @@ Added 2026-12-12 at the owner's request (Spotify to the surround system, the res
 - [ ] **Step 2:** Implement. **Step 3: Agent check:** with the afplay loop running, `--run-seconds 5 --capture-app com.apple.afplay` (or whatever identifier `afplay` reports — check the process list; if it has none, use a small app that has one) gives `peakIn` > 0; `--capture-app com.example.none` gives `peakIn` 0 and the loop stays audible on the normal output.
 - [ ] **Step 4: 👂:** Spotify chosen: music from the speakers, a system alert from the Mac's normal output.
 - [ ] **Step 5:** Commit "app: choose which apps play".
+
+### Task 15: Tone matching (make different speakers sound alike)
+
+Added 2026-12-12 at the owner's request. Each speaker gets a 10-band equaliser set from a microphone measurement so that all speakers share one tonal balance.
+
+**Files:** Create `engine/src/eq.rs`; modify `engine/src/calib.rs`, `engine.rs`, `ffi.rs`, `include/engine.h`, `lib.rs`; app: `Calibrator.swift`, `Settings.swift`, `AppModel.swift`, `SpeakerListView.swift`
+
+**Interfaces — Produces:**
+```rust
+// eq.rs
+pub const EQ_BANDS: usize = 10;
+pub const EQ_FREQS: [f32; EQ_BANDS] = [31.5, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
+pub const EQ_Q: f32 = 1.41;                                  // one octave wide peaking filters (RBJ cookbook)
+pub struct Eq;                                               // cascade of EQ_BANDS biquads × 2 channels, transposed direct form II
+impl Eq { pub fn new(rate: f64) -> Eq;
+          pub fn set_gains_db(&mut self, gains: &[f32; EQ_BANDS]);     // each clamped −12…0; bands above 0.45·rate bypassed
+          pub fn process(&mut self, stereo: &mut [f32]); }              // in place; no allocation; flushes denormals
+// calib.rs
+/// Level in dB of each octave band of `recording` relative to the same band of the reference sweep,
+/// measured on the part of the recording aligned by `delay_samples`. None for a band whose level is
+/// less than 10 dB above the recording's noise floor in that band (measured before the sweep).
+pub fn band_response(recording: &[f32], sample_rate: f64, delay_samples: f64) -> [Option<f32>; EQ_BANDS];
+/// Per-speaker cut-only gains that bring every speaker to the common target.
+/// target[b] = median over speakers that have band b; gain = target − measured, smoothed across
+/// neighbouring bands (±1 band, weights 1-2-1), bands a speaker cannot reproduce (None) get 0;
+/// then each speaker's gains are shifted down so its largest is 0 and clamped to −12…0.
+pub fn match_gains(responses: &[[Option<f32>; EQ_BANDS]]) -> Vec<[f32; EQ_BANDS]>;
+// engine.rs
+impl Engine { pub fn set_eq(&self, slot: usize, gains_db: &[f32; EQ_BANDS]); }   // control thread; render applies after the mix, before the soft clip; gain changes cross-fade over 20 ms
+```
+```c
+void engine_set_eq(Engine*, uint32_t slot, const float* gains_db10);          // NULL or bad slot ignored
+uint32_t engine_band_response(const float* rec, uint32_t n, double rate, double delay_samples, float* out_db10, uint8_t* valid10);
+void engine_match_gains(const float* db, const uint8_t* valid, uint32_t speakers, float* out_gains);   // speakers × 10 each
+```
+- [ ] **Step 1: Failing tests** (48 kHz): `flat_gains_are_identity` (output == input within 1e-6); `a_cut_band_cuts_its_frequency` (−6 dB at 1 kHz: a 1 kHz sine drops 6 ± 0.5 dB, 125 Hz and 8 kHz sines change < 1 dB); `gains_are_clamped` (+6 → 0, −30 → −12); `bands_above_nyquist_are_bypassed` (rate 22,050: 16 kHz band has no effect, no NaN); `eq_change_does_not_click` (engine, existing click bound); `eq_survives_non_finite_and_silence` (no NaN out, no denormal slowdown: 10 s of silence processes in < 50 ms); `band_response_of_the_sweep_is_flat` (reference through an identity path: every band within ±1 dB of 0); `band_response_sees_a_filter` (sweep through a −6 dB shelf above 2 kHz: bands ≥ 4 kHz read −6 ± 1.5 dB, bands ≤ 1 kHz within ±1 dB); `quiet_bands_are_none` (sweep high-passed at 500 Hz with noise at −60 dB: 31.5–125 Hz are None); `match_makes_speakers_equal` (two synthetic speakers, one bright one dull: after applying the gains, their band levels differ by < 1.5 dB in every band both have); `match_never_boosts` (all gains ≤ 0, one equals 0 per speaker); `match_ignores_missing_bass` (a speaker with None below 125 Hz gets 0 there and does not drag the target).
+- [ ] **Step 2:** Implement engine part; suite green in release and debug. Commit "engine: per-speaker tone matching".
+- [ ] **Step 3:** App: calibration also computes each speaker's band response from the same recording (no extra sweeps), stores `eqDb: [Float]?` per speaker (bounded −12…0 at load), calls `engine_set_eq` after adding a slot and after calibration. Room window: "Match speaker tone" switch (default on) and a small bar graph per speaker showing its ten gains. Headless `--calibrate` prints `bandDb` and `eqDb` per speaker.
+- [ ] **Step 4: Agent checks:** unit tests; with microphone permission, `--calibrate` twice: each speaker's `eqDb` repeats within ±1.5 dB per band. **Step 5: 👂:** pink noise moved from speaker to speaker keeps the same colour; music does not sound thinner than before. Commit "app: tone matching".
+
+### Task 16: Scenes — Film, Music, Game, Night
+
+Added 2026-12-12 at the owner's request. A scene is a named bundle of settings chosen with one click; Night adds two engine effects.
+
+**Files:** Create `engine/src/dynamics.rs`; modify `engine.rs`, `ffi.rs`, `include/engine.h`, `lib.rs`; app: create `Scene.swift`; modify `Settings.swift`, `AppModel.swift`, `SurroundApp.swift`, room views
+
+**Interfaces — Produces:**
+```rust
+// dynamics.rs — applied to the bed in push, after the upmix, before the ring
+pub struct NightMode;      // feed-forward compressor linked across all bed channels + bass shelf
+impl NightMode { pub fn new(rate: f64) -> NightMode;
+    /// amount 0..=1. At 1: threshold −30 dBFS (RMS, 10 ms), ratio 4:1, attack 10 ms, release 250 ms,
+    /// make-up +9 dB applied before a limiter at −1 dBFS; low shelf −9 dB at 120 Hz on every channel; LFE −12 dB.
+    /// At 0: bit-exact bypass. In between: parameters interpolate linearly in dB.
+    pub fn process(&mut self, bed: &mut [f32], amount: f32); }
+impl Engine { pub fn set_night(&self, amount: f32);            // control thread; ramps over 200 ms
+              pub fn set_dialogue(&self, amount: f32); }        // 0..=1: every bed channel except C is cut by up to 6 dB (cut-only "lift"); ramped 200 ms
+```
+```c
+void engine_set_night(Engine*, float amount);  void engine_set_dialogue(Engine*, float amount);
+```
+```swift
+enum Scene: String, Codable, CaseIterable { case film, music, game, night, custom }
+struct SceneValues { var upmixMode: Int; var surroundLevel: Float; var dialogue: Float; var night: Float; var wiredOnly: Bool }
+extension Scene { var values: SceneValues? { get } }     // nil for custom
+// film:  3D, level 0.8, dialogue 0.5, night 0,   wiredOnly false
+// music: 3D, level 0.5, dialogue 0,   night 0,   wiredOnly false
+// game:  Ambience, level 0.6, dialogue 0.2, night 0, wiredOnly true   (Bluetooth and AirPlay outputs are paused, so total delay is the wired minimum)
+// night: 3D, level 0.6, dialogue 0.7, night 1.0, wiredOnly false
+```
+Choosing a scene writes its values into settings; changing any of those values by hand switches the scene to `custom`. `wiredOnly` uses the device transport type (`kAudioDevicePropertyTransportType`): Bluetooth, Bluetooth LE and AirPlay are not wired.
+- [ ] **Step 1: Failing tests:** engine — `night_zero_is_bypass` (bit-exact); `night_tames_loud_and_lifts_quiet` (a −6 dBFS burst after −40 dBFS speech-band noise: the loud/quiet level difference shrinks from 34 dB to ≤ 16 dB; nothing exceeds −1 dBFS); `night_cuts_bass` (60 Hz down ≥ 8 dB, 1 kHz within ±1 dB of the compressed level); `night_channels_stay_linked` (a loud L does not shift the image: L/R gain equal at every sample); `night_change_does_not_click`; `dialogue_cuts_everything_but_centre` (at 1: C unchanged, others −6 ± 0.1 dB); no allocation; non-finite safe. App — scene values table; hand edit → custom; `wiredOnly` filter pure function; settings decode tolerant and bounded.
+- [ ] **Step 2:** Implement engine; commit "engine: night mode and dialogue lift". **Step 3:** Implement app; scene picker in the menu and the room window; commit "app: scenes".
+- [ ] **Step 4: Agent check:** `--run-seconds 10 --scene night` and `--scene game` run with 0 underruns; game lists only wired speakers and a smaller `totalDelayMs`. **Step 5: 👂:** each scene on a film clip and a song.
+
+### Task 17: Interface redesign
+
+Added 2026-12-12 at the owner's request ("an amazing UI UX interface … quality is of the utmost importance"). Runs last, when every feature exists.
+
+**Design source:** `docs/superpowers/specs/2026-12-12-interface-design.md` (written by a design agent before this task starts; it is this task's binding spec).
+
+**Files:** as the design doc lists; plus `app/Sources/UISnapshots.swift`
+
+- [ ] **Step 1: Snapshot tool.** `Surround --render-ui <dir>`: renders every screen and state the design doc lists (menu popover, room window, player window, onboarding, calibration in progress, error states; light and dark; default and largest Dynamic Type-equivalent text size) to PNG with `ImageRenderer` using sample data (no audio, no permissions, no saved settings), plus `index.json` naming each file's screen and state.
+- [ ] **Step 2: Build** the design, screen by screen, behind the existing model (no model rewrites): native SwiftUI for macOS 15+, system materials and SF Symbols, no third-party UI code, every control keyboard reachable with accessibility label, value and hint, respects Reduce Motion and Increase Contrast, text contrast ≥ 4.5:1, hit targets ≥ 24 pt.
+- [ ] **Step 3: Visual review loop** (at most 3 rounds): a design reviewer reads the PNGs against the design doc and reports defects by file; the builder fixes; snapshots are regenerated.
+- [ ] **Step 4:** Accessibility audit (labels, order, contrast from the snapshots) and a lean review. **Step 5: 👂/👀 owner:** first-run flow from a clean install to hearing sound in under two minutes without reading anything.
+- [ ] **Step 6:** Commit "app: interface redesign".
 
