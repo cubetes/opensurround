@@ -1,7 +1,9 @@
+pub mod calib;
 pub mod resample;
 pub mod ring;
 pub mod steer;
 pub mod tracker;
+pub mod upmix;
 
 pub const BED: usize = 6;
 pub const MAX_SPEAKERS: usize = 8;
