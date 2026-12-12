@@ -118,11 +118,13 @@ struct DeviceGlyph: View {
     var transport: UInt32
     var connected = true
     var size = 16.0
+    var column: Double?   // a fixed slot that grows with the text size, so a wide glyph (a laptop) never touches the name beside it
     @Environment(\.textScale) private var scale
 
     var body: some View {
         Image(systemName: Style.deviceSymbol(transport: transport, connected: connected))
             .font(.system(size: size * scale))
+            .frame(width: column.map { $0 * scale })
             .foregroundStyle(Style.helper)
             .accessibilityHidden(true)
     }
@@ -134,6 +136,7 @@ struct LevelMeter: View {
     enum Kind { case ring(Double), bar(width: Double, height: Double) }
     var level: Float
     var kind: Kind
+    var tint = Color.accentColor   // a selected puck is accent-filled, so its ring uses the text colour to stay readable
 
     var body: some View {
         let level = Double(min(max(level, 0), 1))
@@ -142,7 +145,7 @@ struct LevelMeter: View {
             case .ring(let diameter):
                 ZStack {
                     Circle().stroke(Style.decorative, lineWidth: 3)
-                    Circle().trim(from: 0, to: level).stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    Circle().trim(from: 0, to: level).stroke(tint, style: StrokeStyle(lineWidth: 3, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                 }
                 .frame(width: diameter, height: diameter)

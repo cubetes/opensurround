@@ -114,9 +114,11 @@ struct RoomWindowTests {
         #expect(Problems.mainRole([4], stereo: false) == "Surround left")
         #expect(Problems.mainRole([0, 1], stereo: true) == "Left and right")
         #expect(Problems.mainRole([], stereo: false) == nil)
-        #expect(PlanEdit.puckValue(where: "1.3 m ahead, 0.4 m left", roles: [0, 2], stereo: false, level: "playing")
-                == "1.3 m ahead, 0.4 m left. Plays front left, centre. playing.")
-        #expect(PlanEdit.puckValue(where: "Right where you sit", roles: [], stereo: false, level: nil) == "Right where you sit.")
+        #expect(PlanEdit.puckValue(where: "1.3 m ahead, 0.4 m left", roles: Problems.rolesText([0, 2], stereo: false), level: "playing")
+                == "1.3 m ahead, 0.4 m left. Plays Front left, centre. playing.")
+        #expect(PlanEdit.puckValue(where: "Right where you sit", roles: nil, level: nil) == "Right where you sit.")
+        // the spoken value carries deep bass too, as the inspector's line does
+        #expect(PlanEdit.puckValue(where: "x", roles: Problems.rolesText([0, 2, 4, 3], stereo: false), level: nil) == "x. Plays Front left, centre, deep bass.")
         #expect(PlanEdit.summary(speakers: 4, running: true, effectsOff: false) == "4 speakers. Surround is on.")
         #expect(PlanEdit.summary(speakers: 1, running: true, effectsOff: true) == "1 speaker. Surround effects are off, no speaker is behind you.")
         #expect(PlanEdit.summary(speakers: 2, running: false, effectsOff: false) == "2 speakers. Surround is off.")
@@ -283,9 +285,26 @@ struct RoomWindowTests {
     }
 
     @Test func puckTakesClicksOnlyInItsMiddleColumn() {
-        let hit = RoomPlanView.puckHit(RoomPlanView.puckBox)
+        let hit = RoomPlanView.puckHit(CGSize(width: 120, height: 72))
         #expect(hit == CGRect(x: 36, y: 0, width: 48, height: 72))
         #expect(hit.midX == 60)   // centred, so a puck 60 pt away is clear of it
+        #expect(RoomPlanView.puckHit(RoomPlanView.puckBox) == CGRect(x: 0, y: 0, width: 48, height: 48))   // the puck's own box is just its ring
+    }
+
+    @Test func theWindowsAutomaticFirstFocusIsDroppedAndKeysNeedAFocusTheUserGave() {
+        var gate = FocusGate()
+        #expect(!gate.acts(on: "a", focus: "a"))     // before anything: a focused marker takes no keys
+        let first = gate.isAutomatic("a")
+        #expect(first)                               // the window's own first focus is dropped
+        #expect(!gate.acts(on: "a", focus: "a"))     // ...and still takes no keys
+        let clearing = gate.isAutomatic(nil), tab = gate.isAutomatic("b")
+        #expect(!clearing && !tab)                   // the clearing, and a later Tab, are the user's
+        #expect(gate.acts(on: "b", focus: "b") && !gate.acts(on: "a", focus: "b"))
+
+        var clicked = FocusGate()
+        clicked.userMoved()                          // a click or the sidebar's Return came first
+        let auto = clicked.isAutomatic("a")
+        #expect(!auto && clicked.acts(on: "a", focus: "a"))
     }
 
     // MARK: marker labels

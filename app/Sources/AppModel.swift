@@ -820,6 +820,7 @@ final class AppModel {
         }
         syncPicture()
         player?.isStarting = false
+        syncMixing()   // a 5.1 file's surround roles show now
         watchPlayer()
     }
 
@@ -852,6 +853,7 @@ final class AppModel {
         masterHeld = true
         engine_set_master(engine, 0)
         resumeCapture(engine: engine)
+        syncMixing()   // back to the Mac's stereo: the roles follow
         if let text { message = text }
         devicesChanged()   // a missing or mismatched tap restarts everything here
     }
@@ -1289,7 +1291,8 @@ final class AppModel {
         syncScene(engine: engine)
         noSurroundBehind = !mix.behind
         let found = Dictionary(uniqueKeysWithValues: zip(running.map { $0.uid }, Self.roleChannels(listenerX: settings.listenerX, listenerY: settings.listenerY, speakers: running.map {
-            MixInput(x: $0.s.x, y: $0.s.y, width: $0.s.width, hasBass: $0.s.hasBass, volume: 1, trimDb: nil) })))
+            MixInput(x: $0.s.x, y: $0.s.y, width: $0.s.width, hasBass: $0.s.hasBass, volume: 1, trimDb: nil) },
+            surroundSource: fileIsSurround)))
         if found != roles { roles = found }
         dismissedInfos.formIntersection(Set(allProblems.map(\.id)))   // an info that went away comes back un-dismissed
         mixTotalMs = result.totalMs   // the picture follows a change within a poll (watchPlayer)
@@ -1349,6 +1352,16 @@ final class AppModel {
     /// Volume limited to 0...1; a non-finite value is silence.
     nonisolated static func clampedVolume(_ v: Float) -> Float { v.isFinite ? min(max(v, 0), 1) : 0 }
 
+    /// A 5.1 file is playing (or starting).
+    var fileIsSurround: Bool { player?.channels == 6 }
+
+    /// A speaker's roles as the plan and the inspector say them: never empty while it plays (it says where it stands).
+    func rolesLine(_ uid: String, one: Bool = false) -> String {
+        let sp = settings.speakers[uid] ?? SpeakerSettings(), ch = roles[uid] ?? []
+        let (dx, dy) = (sp.x - settings.listenerX, sp.y - settings.listenerY), stereo = settings.upmixMode == 0 && !fileIsSurround
+        return one ? Problems.mainRole(ch, stereo: stereo, dx: dx, dy: dy) : Problems.rolesText(ch, stereo: stereo, dx: dx, dy: dy)
+    }
+
     /// Matrix gain: volume × the calibration trim as a gain (cut only), never above 1.
     nonisolated static func loudness(volume: Float, trimDb: Float?) -> Float {
         clampedVolume(clampedVolume(volume) * powf(10, min(trimDb ?? 0, 0) / 20))
@@ -1381,12 +1394,13 @@ final class AppModel {
     }
 
     /// Each speaker's main bed channels by direction alone (before volume and loudness), strongest first.
-    nonisolated static func roleChannels(listenerX: Float, listenerY: Float, speakers: [MixInput]) -> [[Int]] {
+    /// `surroundSource`: a 5.1 file plays, and the engine pans its surround channels onto the nearest speakers unscaled.
+    nonisolated static func roleChannels(listenerX: Float, listenerY: Float, speakers: [MixInput], surroundSource: Bool = false) -> [[Int]] {
         let geoms = speakers.map { EngineSpeakerGeom(x: $0.x, y: $0.y, width: $0.width, has_bass: $0.hasBass) }
         var m = [Float](repeating: 0, count: speakers.count * 12)
         let behind = engine_steer(listenerX, listenerY, geoms, speakers.count, &m, nil)
-        // With nobody behind, the surround level is 0: the surround channels carry nothing, so they are no speaker's role.
-        return speakers.indices.map { Problems.roles(matrix: Array(m[$0 * 12..<($0 + 1) * 12]), hasBass: speakers[$0].hasBass).filter { behind || $0 < 4 } }
+        // With nobody behind, the surround level is 0 and the upmixed surrounds carry nothing, so they are no speaker's role; a 5.1 file keeps them.
+        return speakers.indices.map { Problems.roles(matrix: Array(m[$0 * 12..<($0 + 1) * 12]), hasBass: speakers[$0].hasBass).filter { behind || surroundSource || $0 < 4 } }
     }
 
     /// Plain stereo into one speaker at `volume`.

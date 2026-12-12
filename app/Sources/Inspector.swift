@@ -241,59 +241,12 @@ struct RoomInspector: View {
                 sizeRow("Depth", \.roomDepth)
                 Helper("The plan is the room seen from above. You are the arrow, facing the front.")
             }
-            Section("Sound") {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Surround").accessibilityHidden(true)
-                    Picker("Surround", selection: $model.settings.upmixMode) {
-                        Text("Stereo").tag(0)
-                        Text("Ambience").tag(1)
-                        Text("3D").tag(2)
-                    }
-                    .pickerStyle(.segmented).labelsHidden()
-                    .accessibilityLabel("Surround")
-                    .accessibilityValue(["Stereo", "Ambience", "3D"][min(max(mode, 0), 2)])
-                    .accessibilityHint("How stereo sound is spread around you.")
-                    Helper(["Plays left and right only. No surround.",
-                            "Adds the room’s echo behind you. Voices stay in front.",
-                            "Puts voices in front and atmosphere around you. Adds 21 ms of delay."][min(max(mode, 0), 2)])
-                    if model.noSurroundBehind && mode != 0 { Helper("No speaker is behind you, so surround is off.") }
-                }
-                if mode != 0 {
-                    SliderRow(label: strength, value: $model.settings.surroundLevel, text: InspectorText.percent(s.surroundLevel),
-                              spoken: InspectorText.percentSpoken(s.surroundLevel))
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    SliderRow(label: "Clearer voices", value: $model.settings.dialogue, text: InspectorText.percent(s.dialogue),
-                              spoken: InspectorText.percentSpoken(s.dialogue))
-                        .disabled(!model.dialogueWorks)
-                    Helper(model.dialogueWorks ? "Turns everything except voices down a little." : "Works with 5.1 files and in 3D mode.")
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    SliderRow(label: "Night mode", value: $model.settings.night, text: InspectorText.night(s.night),
-                              spoken: InspectorText.nightSpoken(s.night), hint: "Evens out loud and quiet moments.")
-                    Helper("Evens out loud and quiet moments and cuts deep bass.")
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Toggle("Wired speakers only", isOn: $model.settings.wiredOnly)
-                        .accessibilityValue(s.wiredOnly ? "on" : "off")
-                    Helper("Pauses Bluetooth speakers so sound is less late. Good for games.")
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Toggle("Match speaker tone", isOn: $model.settings.matchTone)
-                        .accessibilityValue(s.matchTone ? "on" : "off")
-                    Helper("Makes your speakers sound alike. Surround measures each one when you line them up.")
-                }
-            }
             Section("Lining up") {
                 Picker("Microphone", selection: Binding(get: { model.microphone?.uid }, set: { model.settings.micUID = $0 })) {
                     ForEach(model.inputs) { Text($0.name).tag(Optional($0.uid)) }
                 }
                 .accessibilityLabel("Microphone for lining up")
                 .accessibilityValue(model.microphone?.name ?? "none")
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: "iphone").font(.system(size: 14)).foregroundStyle(Style.helper).accessibilityHidden(true)
-                    Helper("For the best result, put your iPhone where you sit and choose it here. It appears when it’s near the Mac and unlocked.")
-                }
                 Text(InspectorText.lastLineUp(dates: measured.values.compactMap(\.calibratedAt), total: inRoom.count))
                     .textStyle(.callout).foregroundStyle(Style.helper).fixedSize(horizontal: false, vertical: true)
                 Button(action: lineUp) { Text("Line Up Speakers…").frame(maxWidth: .infinity).hitTarget() }
@@ -307,6 +260,48 @@ struct RoomInspector: View {
                     .accessibilityLabel("Check sync")
                     .accessibilityHint(model.canCheckSync ? "Plays clicks from every speaker and checks they arrive together." : "Line up every speaker first.")
                 SyncBlock(model: model)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "iphone").font(.system(size: 14)).foregroundStyle(Style.helper).accessibilityHidden(true)
+                    Helper("For the best result, put your iPhone where you sit and choose it here. It appears when it’s near the Mac and unlocked.")
+                }
+            }   // the tip comes last: the result and both buttons must show without scrolling
+            Section("Sound") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Surround").accessibilityHidden(true)
+                    FullWidthSegments(label: "Surround", hint: "How stereo sound is spread around you.", titles: ["Stereo", "Ambience", "3D"],
+                                      selected: min(max(mode, 0), 2), large: s.textScale >= 1.4,
+                                      onSelect: { if (0...2).contains($0) { model.settings.upmixMode = $0 } })
+                    Helper(["Plays left and right only. No surround.",
+                            "Adds the room’s echo behind you. Voices stay in front.",
+                            "Puts voices in front and atmosphere around you. Adds 21 ms of delay."][min(max(mode, 0), 2)])
+                    if model.noSurroundBehind && mode != 0 { Helper("No speaker is behind you, so surround is off.") }
+                }
+                if mode != 0 {
+                    SliderRow(label: strength, value: $model.settings.surroundLevel, text: InspectorText.percent(s.surroundLevel),
+                              spoken: InspectorText.percentSpoken(s.surroundLevel))
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    SliderRow(label: "Clearer voices", value: $model.settings.dialogue, text: InspectorText.percent(s.dialogue),
+                              spoken: InspectorText.percentSpoken(s.dialogue), hint: "Turns everything except voices down.")
+                        .disabled(!model.dialogueWorks)
+                    Helper(model.dialogueWorks ? "Turns everything except voices down a little." : "Works with 5.1 files and in 3D mode.")
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    SliderRow(label: "Night mode", value: $model.settings.night, text: InspectorText.night(s.night),
+                              spoken: InspectorText.nightSpoken(s.night), hint: "Evens out loud and quiet moments.")
+                    Helper("Evens out loud and quiet moments and cuts deep bass.")
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Wired speakers only", isOn: $model.settings.wiredOnly)
+                        .accessibilityValue(s.wiredOnly ? "on" : "off")
+                        .accessibilityHint("Pauses Bluetooth speakers so sound is less late.")
+                    Helper("Pauses Bluetooth speakers so sound is less late. Good for games.")
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Match speaker tone", isOn: $model.settings.matchTone)
+                        .accessibilityValue(s.matchTone ? "on" : "off")
+                    Helper("Makes your speakers sound alike. Surround measures each one when you line them up.")
+                }
             }
         }
         .formStyle(.grouped)
@@ -356,11 +351,11 @@ struct SpeakerInspector: View {
         let stutter = model.stuttering[uid]
         let toneKnown = sp.hasTone
         let eq = sp.eqDb
-        let dropouts = InspectorText.dropouts(total: s.running && connected ? model.underruns[uid] : nil,
+        let dropouts = InspectorText.dropouts(total: s.running && connected ? (model.underruns[uid] ?? 0) : nil,
                                               lastMinute: model.dropoutsLastMinute[uid] ?? 0, stuttering: stutter != nil)
         VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: 8) {
-                DeviceGlyph(transport: device?.transport ?? 0, connected: connected, size: 24).frame(width: 28)
+            HStack(alignment: .top, spacing: 8 * scale) {
+                DeviceGlyph(transport: device?.transport ?? 0, connected: connected, size: 24, column: 32)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(name).textStyle(.title3).lineLimit(2).truncationMode(.tail).fixedSize(horizontal: false, vertical: true).help(name)
                     Text(InspectorText.connection(transport: device?.transport ?? 0, connected: connected))
@@ -431,14 +426,15 @@ struct SpeakerInspector: View {
                 }
                 Section("Placement") {
                     LabeledContent("Plays") {
-                        Text(Problems.rolesText(model.roles[uid] ?? [], stereo: s.upmixMode == 0)).multilineTextAlignment(.trailing)
+                        Text(model.rolesLine(uid)).multilineTextAlignment(.trailing)
                     }
                     LabeledContent("Where") {
                         Text(Problems.whereText(dx: sp.x - s.listenerX, dy: sp.y - s.listenerY)).multilineTextAlignment(.trailing)
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         SliderRow(label: "Width", value: field(\.width), range: 0...3, step: 0.1, text: InspectorText.metres(sp.width),
-                                  spoken: InspectorText.metresSpoken(sp.width), spokenLabel: "Width of \(name)", textWidth: 52)
+                                  spoken: InspectorText.metresSpoken(sp.width), hint: "The space between its left and right sides.",
+                                  spokenLabel: "Width of \(name)", textWidth: 52)
                         Helper("The space between its left and right sides. Use 0 for one small box.")
                     }
                     VStack(alignment: .leading, spacing: 4) {
@@ -465,6 +461,7 @@ struct SpeakerInspector: View {
                 Section("Dropouts") {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(dropouts).accessibilityLabel("Dropouts").accessibilityValue(dropouts)
+                            .accessibilityHint("A dropout is a short gap in the sound.")
                         Helper("A dropout is a short gap in the sound.")
                     }
                 }

@@ -214,7 +214,7 @@ struct SetUpPlayerTests {
         #expect(UISnapshots.table.map(\.number) == Array(1...48) && Set(UISnapshots.table.map(\.file)).count == 48)
         #expect(rows.prefix(8).allSatisfy { $0.size == CGSize(width: 760, height: 620) })
         #expect(UISnapshots.shot(named: "44")?.size == CGSize(width: 960, height: 600) && UISnapshots.shot(named: "45")?.size == CGSize(width: 960, height: 600))
-        #expect(UISnapshots.shot(named: "46")?.size == CGSize(width: 420, height: 520) && UISnapshots.shot(named: "48")?.size == CGSize(width: 420, height: 520))
+        #expect(UISnapshots.shot(named: "46")?.size == CGSize(width: 420, height: 520) && UISnapshots.shot(named: "48")?.size == CGSize(width: 420, height: 560))   // the fixed window grows 100 pt per +1.0 of text scale
         #expect(UISnapshots.shot(named: "setup-1-welcome")?.number == 36 && UISnapshots.shot(named: "player-error")?.number == 47)
     }
 

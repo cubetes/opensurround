@@ -61,6 +61,7 @@ struct MenuPopover: View {
         return max(((limit - rest) / row).rounded(.down), min(3, CGFloat(rows))) * row
     }
 
+    @State private var window: NSWindow?   // its own screen sets the height cap
     private let screenHeight: CGFloat?   // snapshots only: a fixed screen, so the pictures are the same on every Mac
 
     init(model: AppModel, sourcesOpen: Bool = false, screenHeight: CGFloat? = nil) {
@@ -97,6 +98,7 @@ struct MenuPopover: View {
         .textStyle(.body)
         .environment(\.textScale, model.settings.textScale)
         .background {
+            WindowAccess { window = $0 }
             SceneShortcuts(model: model)
             Button("") { NSApp.terminate(nil) }.keyboardShortcut("q").frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)   // ⌘Q with the More menu closed
             WindowVisibility { model.watchLevels($0) }   // meters poll only while the popover is open
@@ -149,7 +151,7 @@ struct MenuPopover: View {
     private var scenes: some View {
         let scale = model.settings.textScale
         return VStack(alignment: .leading, spacing: 8) {
-            ScenePicker(model: model).frame(maxWidth: .infinity)   // lean: the system control keeps its own width, centred; a full-width one needs an NSSegmentedControl wrapper
+            ScenePicker(model: model)
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Image(systemName: model.settings.scene.symbol).font(.system(size: 12 * scale)).accessibilityHidden(true)
                 Text(model.settings.scene.helper)
@@ -199,7 +201,7 @@ struct MenuPopover: View {
                 .padding(.bottom, 4)
                 .accessibilityAddTraits(.isHeader)
             let list = rowList(rows).onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { listNatural = $0 }
-            let limit = (screenHeight ?? NSScreen.main?.visibleFrame.height ?? 800) - 40
+            let limit = (screenHeight ?? window?.screen?.visibleFrame.height ?? NSScreen.main?.visibleFrame.height ?? 800) - 40
             if let cap = Self.scrollCap(total: total, listNatural: listNatural, listShown: listShown, rows: max(rows.count, 1), limit: limit) {
                 ScrollView { list }.frame(height: cap).onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { listShown = $0 }
             } else {
@@ -215,8 +217,8 @@ struct MenuPopover: View {
             }
             ForEach(rows) { r in
                 Button { openRoom(.speaker(r.uid)) } label: {
-                    HStack(spacing: 8) {
-                        DeviceGlyph(transport: r.transport, connected: r.connected).frame(width: 24)
+                    HStack(spacing: 8 * model.settings.textScale) {
+                        DeviceGlyph(transport: r.transport, connected: r.connected, column: 26)
                         Text(r.name).lineLimit(1).truncationMode(.tail).help(r.name)
                         Spacer(minLength: 8)
                         if r.showsMeter { LevelMeter(level: r.level, kind: .bar(width: 44, height: 6)) }
@@ -330,7 +332,7 @@ struct MenuPopover: View {
                     Image(systemName: p.isPlaying ? "pause.fill" : "play.fill").frame(width: 24, height: 24).contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel(p.isPlaying ? "Pause" : "Play")
+                .accessibilityLabel(PlayerView.playLabel(starting: p.isStarting, playing: p.isPlaying, ended: false))
                 Button { model.stopFile() } label: {
                     Image(systemName: "stop.fill").frame(width: 24, height: 24).contentShape(Rectangle())
                 }

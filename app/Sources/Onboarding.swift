@@ -146,7 +146,7 @@ enum SetUp {
 }
 
 /// Hands the window a view sits in to `onWindow`.
-private struct WindowAccess: NSViewRepresentable {
+struct WindowAccess: NSViewRepresentable {
     var onWindow: (NSWindow) -> Void
 
     final class Finder: NSView {
@@ -181,6 +181,7 @@ struct Onboarding: View {
     @State private var forward = true
     @State private var asking = false
     @State private var window: NSWindow?
+    @Environment(\.undoManager) private var undoManager
     private let silentFor: [String: Double]
     @AccessibilityFocusState private var titleFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -221,6 +222,15 @@ struct Onboarding: View {
         .controlSize(scale >= 1.4 ? .large : .regular)
         .navigationTitle("Set Up Surround")
         .background(WindowAccess { window = $0 })
+        .background {   // ⌘Z undoes a marker move, which only step 3 has
+            if step == .place {
+                Group {
+                    Button("") { undoManager?.undo() }.keyboardShortcut("z")
+                    Button("") { undoManager?.redo() }.keyboardShortcut("z", modifiers: [.command, .shift])
+                }
+                .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+            }
+        }
         .onAppear { window?.setContentSize(Self.size) }   // the Room opens at 1120 × 720; set-up is smaller
         .onChange(of: window) { _, w in w?.setContentSize(Self.size) }
         .onChange(of: step) { _, _ in titleFocused = true }
@@ -331,8 +341,9 @@ struct Onboarding: View {
                 .help(SetUp.holdBackHelp(step, ticked: ticked) ?? "")
                 .accessibilityHint(SetUp.holdBackHelp(step, ticked: ticked) ?? "")
         }
-        .controlSize(.large)   // 28 pt tall: above the 24 pt minimum
+        .controlSize(scale >= 1.4 ? .extraLarge : .large)   // 28 pt tall: above the 24 pt minimum
         .frame(width: 600).frame(maxWidth: .infinity)
+        .padding(.top, 16)   // clear of the last line above, which scrolls under it
     }
 
     private func primary() {
@@ -385,13 +396,13 @@ private struct SpeakersStep: View {
             ForEach(devices) { d in
                 let on = model.settings.speakers[d.uid]?.enabled == true
                 let canTick = SidebarRows.canTick(isOn: on, ticked: ticked)
-                HStack(spacing: 8) {
+                HStack(spacing: 8 * model.settings.textScale) {
                     Toggle("Use \(d.name)", isOn: Binding(get: { on }, set: { model.setUsed(d.uid, $0) }))
                         .toggleStyle(.checkbox).labelsHidden().disabled(!canTick)
                         .help(canTick ? "" : "Surround can play on up to 8 speakers. Untick one to add another.")
                         .accessibilityLabel("Use \(d.name)")
                         .accessibilityValue(on ? "on" : "off")
-                    DeviceGlyph(transport: d.transport).frame(width: 20)
+                    DeviceGlyph(transport: d.transport, column: 24)
                     Text(d.name).textStyle(.body).lineLimit(1).truncationMode(.tail).help(d.name).accessibilityHidden(true)   // the checkbox says it
                     Spacer(minLength: 8)
                     Text(InspectorText.connection(transport: d.transport, connected: true)).textStyle(.callout).foregroundStyle(Style.helper)
@@ -506,8 +517,8 @@ private struct ListenStep: View {
     private func row(_ r: SidebarRows.Row) -> some View {
         let level = model.levels[r.uid] ?? 0
         let word = SetUp.word(level: level)
-        return HStack(spacing: 8) {
-            DeviceGlyph(transport: r.transport, connected: r.connected).frame(width: 20)
+        return HStack(spacing: 8 * model.settings.textScale) {
+            DeviceGlyph(transport: r.transport, connected: r.connected, column: 24)
             Text(r.name).lineLimit(1).truncationMode(.tail).help(r.name)
             Spacer(minLength: 8)
             LevelMeter(level: level, kind: .bar(width: 160, height: 8))

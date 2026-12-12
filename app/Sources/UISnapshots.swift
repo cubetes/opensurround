@@ -104,7 +104,7 @@ enum UISnapshots {
             listenerX: s.settings.listenerX, listenerY: s.settings.listenerY, speakers: uids.map {
                 let p = s.settings.speakers[$0]!
                 return AppModel.MixInput(x: p.x, y: p.y, width: p.width, hasBass: p.hasBass, volume: 1, trimDb: nil)
-            })))
+            }, surroundSource: s.player?.channels == 6)))
     }
 
     /// The two files of design §7.2.
@@ -346,7 +346,7 @@ enum UISnapshots {
         player(45, "video", "dark", size: videoSize, edits: [healthy, { $0.player = longNight }, paused]),
         player(46, "audio", "light", size: audioSize, edits: [healthy, { $0.player = nightDrive }]),
         player(47, "error", "light", size: CGSize(width: 420, height: 300), edits: [healthy, unreadable]),
-        player(48, "audio", "dark", "largest", size: audioSize, edits: [healthy, { $0.player = nightDrive }]),
+        player(48, "audio", "dark", "largest", size: CGSize(width: 420, height: 560), edits: [healthy, { $0.player = nightDrive }]),
     ]
 
     /// The shot a `--show-ui` argument names: its number ("04"), its `screen-state` ("popover-on", the first), or its file name.

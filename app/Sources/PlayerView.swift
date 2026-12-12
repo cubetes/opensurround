@@ -144,7 +144,7 @@ struct PlayerView: View {
                 .overlay(alignment: .trailing) { ChannelBadge(channels: p.channels) }
         }
         .padding(24)
-        .frame(width: 420).frame(minHeight: 520)   // grows with the text size and a long title
+        .frame(width: 420, height: 520 + (model.settings.textScale - 1) * 100)   // fixed (design §3.6), but taller with larger text
     }
 
     // MARK: parts
@@ -196,7 +196,7 @@ struct PlayerView: View {
         }
         .frame(width: 360)
         .accessibilityElement(children: .contain)
-        .padding(24).frame(minWidth: 420, minHeight: 300)   // grows with the text size and a long file name
+        .padding(24).frame(width: 420, height: 300 + (model.settings.textScale - 1) * 200)   // fixed, but taller with larger text
     }
 
     // MARK: words (pure)

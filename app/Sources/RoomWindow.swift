@@ -61,21 +61,52 @@ enum SidebarRows {
     }
 }
 
+/// A segmented control that fills its column (design §3.2): SwiftUI's own keeps its natural width. `selected` nil = no segment chosen.
+struct FullWidthSegments: NSViewRepresentable {
+    var label: String
+    var hint: String
+    var titles: [String]
+    var tips: [String] = []
+    var selected: Int?
+    var large: Bool
+    var onSelect: (Int) -> Void
+
+    final class Coordinator: NSObject {
+        var onSelect: (Int) -> Void = { _ in }
+        @objc func pick(_ sender: NSSegmentedControl) { onSelect(sender.selectedSegment) }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let c = NSSegmentedControl(labels: titles, trackingMode: .selectOne, target: context.coordinator, action: #selector(Coordinator.pick(_:)))
+        c.segmentDistribution = .fillEqually
+        return c
+    }
+
+    func updateNSView(_ c: NSSegmentedControl, context: Context) {
+        context.coordinator.onSelect = onSelect
+        c.controlSize = large ? .large : .regular
+        c.selectedSegment = selected ?? -1
+        for (i, tip) in tips.enumerated() { c.setToolTip(tip, forSegment: i) }
+        c.setAccessibilityLabel(label)
+        c.setAccessibilityHelp(hint)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView c: NSSegmentedControl, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? c.fittingSize.width, height: c.fittingSize.height)
+    }
+}
+
 /// Film / Music / Game / Night; Custom is shown by no segment being chosen.
 struct ScenePicker: View {
     @Bindable var model: AppModel
 
     var body: some View {
-        let scene = Binding<Scene?>(get: { model.settings.scene == .custom ? nil : model.settings.scene },
-                                    set: { if let scene = $0 { model.choose(scene) } })
-        Picker("Scene", selection: scene) {
-            ForEach(Scene.allCases.filter { $0 != .custom }, id: \.self) { Text($0.title).tag(Optional($0)).help($0.helper) }
-        }
-        .pickerStyle(.segmented).labelsHidden()
-        .controlSize(model.settings.textScale >= 1.4 ? .large : .regular)
-        .accessibilityLabel("Scene")
-        .accessibilityValue(model.settings.scene.title)
-        .accessibilityHint("Changes several sound settings at once.")
+        let scenes = Scene.allCases.filter { $0 != .custom }
+        FullWidthSegments(label: "Scene", hint: "Changes several sound settings at once.", titles: scenes.map(\.title), tips: scenes.map(\.helper),
+                          selected: scenes.firstIndex(of: model.settings.scene), large: model.settings.textScale >= 1.4,
+                          onSelect: { if scenes.indices.contains($0) { model.choose(scenes[$0]) } })
     }
 }
 
@@ -123,7 +154,7 @@ struct RoomWindow: View {
                 Onboarding(model: model).transition(.opacity)
             }
         }
-        .background { windowShortcuts }   // set-up needs ⌘W and ⌘Z too
+        .background { windowShortcuts }   // set-up needs ⌘W too
         .animation(.easeInOut(duration: reduceMotion ? 0.2 : 0.3), value: model.settings.onboarded)
         .textStyle(.body)
         .environment(\.textScale, scale)
@@ -154,7 +185,7 @@ struct RoomWindow: View {
     @ViewBuilder private var room: some View {
         let scale = model.settings.textScale
         NavigationSplitView {
-            sidebar.navigationSplitViewColumnWidth(min: 200 * scale, ideal: 220 * scale, max: 280 * scale)
+            sidebar.navigationSplitViewColumnWidth(min: 200 * scale, ideal: 236 * scale, max: 280 * scale)
         } detail: {
             VStack(spacing: 0) {
                 bannerArea
@@ -227,8 +258,10 @@ struct RoomWindow: View {
     private var windowShortcuts: some View {
         Group {
             Button("") { dismissWindow(id: "room") }.keyboardShortcut("w")
-            Button("") { undoManager?.undo() }.keyboardShortcut("z")
-            Button("") { undoManager?.redo() }.keyboardShortcut("z", modifiers: [.command, .shift])
+            if model.settings.onboarded {   // set-up has its own (step 3 only)
+                Button("") { undoManager?.undo() }.keyboardShortcut("z")
+                Button("") { undoManager?.redo() }.keyboardShortcut("z", modifiers: [.command, .shift])
+            }
         }
         .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
     }
@@ -293,27 +326,27 @@ struct RoomWindow: View {
         let delay = Int((sp.measuredLatencyMs.map(Double.init) ?? model.devices.first { $0.uid == r.uid }?.reportedLatencyMs ?? 0).rounded())
         let detail = SidebarRows.detail(state, delayMs: delay)
         let canTick = SidebarRows.canTick(isOn: on, ticked: ticked)
-        return HStack(spacing: 6) {
+        return HStack(spacing: 6 * model.settings.textScale) {
             Toggle("Use \(r.name)", isOn: Binding(get: { on }, set: { model.setUsed(r.uid, $0) }))
                 .toggleStyle(.checkbox).labelsHidden()
                 .disabled(!canTick)
                 .help(canTick ? "" : "Surround can play on up to 8 speakers. Untick one to add another.")
                 .accessibilityLabel("Use \(r.name)")
                 .accessibilityValue(on ? "on" : "off")
-            DeviceGlyph(transport: r.transport, connected: r.connected).frame(width: 18 * model.settings.textScale)
+            DeviceGlyph(transport: r.transport, connected: r.connected, column: 22)
                 .opacity(r.connected ? 1 : 0.6)   // only the picture fades: its words must stay readable
             VStack(alignment: .leading, spacing: 0) {
                 Text(r.name).textStyle(.body).lineLimit(1).truncationMode(.tail).help(r.name)
                 if on {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         if state != .disconnected { StatusLabel(state: state) }   // its glyph is the device glyph already
-                        Text(detail).textStyle(.callout).foregroundStyle(Style.helper).fixedSize(horizontal: false, vertical: true)   // wraps: status words are never cut
+                        Text(detail).textStyle(.callout).foregroundStyle(Style.helper).lineLimit(3).fixedSize(horizontal: false, vertical: true)   // wraps: status words are never cut
                     }
                 }
             }
             .accessibilityHidden(true)   // the row below says it once
         }
-        .frame(minHeight: on ? 44 : 28)
+        .frame(minHeight: (on ? 44 : 28) + (on && detail.count > 24 ? 16 * model.settings.textScale : 0))   // lean: a long status gets a taller row by length; measure it if a status is ever added
         .contextMenu {
             Button("Show Details") { selection = r.uid; inspectorShown = true }
             if on { Button("Stop Using") { model.setUsed(r.uid, false) } }

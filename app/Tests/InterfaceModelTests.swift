@@ -98,6 +98,30 @@ struct InterfaceModelTests {
         #expect(r.allSatisfy { $0.allSatisfy { $0 < 4 } })
     }
 
+    @Test func aSurroundFileKeepsSurroundRolesWithNobodyBehind() {
+        let side = [AppModel.MixInput(x: 2, y: 0.4, width: 0, hasBass: false, volume: 1, trimDb: nil),
+                    AppModel.MixInput(x: -2, y: 0.4, width: 0, hasBass: false, volume: 1, trimDb: nil)]
+        // stereo, nobody behind: the surround level is 0, so no surround role; a 5.1 file goes through unscaled and keeps them
+        #expect(AppModel.roleChannels(listenerX: 0, listenerY: 0, speakers: side).allSatisfy { $0.allSatisfy { $0 < 4 } })
+        let file = AppModel.roleChannels(listenerX: 0, listenerY: 0, speakers: side, surroundSource: true)
+        #expect(file[0].contains(5) && file[1].contains(4))
+    }
+
+    @Test func aStereoMixWithSomeoneBehindShowsSurroundRoles() {
+        let r = AppModel.roleChannels(listenerX: 0, listenerY: 0, speakers: [.init(x: 1.5, y: -2, width: 0, hasBass: false, volume: 1, trimDb: nil)])
+        #expect(r[0].contains(5))
+    }
+
+    @Test func aRoleLineIsNeverEmpty() {
+        #expect(Problems.rolesText([3], stereo: false, dx: 0.2, dy: 2) == "Centre, deep bass")   // bass only: it still says where it stands
+        #expect(Problems.mainRole([3], stereo: false, dx: 0.2, dy: 2) == "Centre, deep bass")
+        #expect(Problems.rolesText([], stereo: true, dx: 1, dy: 1) == "Front right")
+        #expect(Problems.mainRole([], stereo: false, dx: -2, dy: 0) == "Left side")
+        #expect(Problems.mainRole([], stereo: false, dx: 0, dy: -2) == "Behind you")
+        #expect(Problems.rolesText([0, 2, 4, 3], stereo: false, dx: 0, dy: 1) == "Front left, centre, deep bass")   // real roles win
+        #expect(Problems.mainRole([4], stereo: false, dx: 1, dy: -1) == "Surround left")
+    }
+
     @Test func applyingStoresWhenAndHowFarTheSpeakerWas() {
         var s = Settings()
         s.listenerX = 1; s.listenerY = 1

@@ -375,6 +375,26 @@ enum Problems {
         (roleNames(channels.filter { $0 != 3 }, stereo: stereo).first ?? roleNames(channels, stereo: stereo).first).map(capitalised)
     }
 
+    /// Where a speaker stands, as a role, for one that plays no place of its own ("Centre", "Front left", "Right side", "Behind you").
+    static func positionRole(dx: Float, dy: Float) -> String {
+        let a = abs(atan2(dx, dy)) * 180 / .pi, left = dx < 0
+        if a <= 20 || (dx == 0 && dy == 0) { return "Centre" }
+        if a <= 80 { return left ? "Front left" : "Front right" }
+        return a <= 135 ? (left ? "Left side" : "Right side") : "Behind you"
+    }
+
+    /// `rolesText`, but a speaker that plays no place of its own says where it stands, so the line is never empty.
+    static func rolesText(_ channels: [Int], stereo: Bool, dx: Float, dy: Float) -> String {
+        guard roleNames(channels.filter { $0 != 3 }, stereo: stereo).isEmpty else { return rolesText(channels, stereo: stereo) }
+        return ([positionRole(dx: dx, dy: dy)] + (channels.contains(3) ? ["deep bass"] : [])).joined(separator: ", ")
+    }
+
+    /// A marker's one role line with the same fallback: "Front left", or "Centre, deep bass" for a speaker that only plays bass.
+    static func mainRole(_ channels: [Int], stereo: Bool, dx: Float, dy: Float) -> String {
+        guard roleNames(channels.filter { $0 != 3 }, stereo: stereo).isEmpty else { return mainRole(channels, stereo: stereo) ?? "" }
+        return rolesText(channels, stereo: stereo, dx: dx, dy: dy)
+    }
+
     // MARK: a speaker's state, in words
 
     enum SpeakerState: Equatable {
