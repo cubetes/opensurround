@@ -121,8 +121,8 @@ impl Upmix3d {
         let Upmix3d { fft, win, alpha, cut, inp, spec, pll, prr, plr, gain, cur, t, .. } = self;
         let [lr, li, rr, ri] = &mut spec[*cur];
         for (x, (re, im)) in inp.iter().zip([(lr, li), (rr, ri)]) {
-            for i in 0..WINDOW {
-                t[i] = x[i] * win[i];
+            for ((t, x), w) in t.iter_mut().zip(x).zip(win.iter()) {
+                *t = x * w;
             }
             fft.forward(t, re, im);
         }
@@ -165,13 +165,12 @@ impl Upmix3d {
         let [lr, li, rr, ri] = &spec[b];
         for ((ch, row, wl, wr), acc) in OUT.into_iter().zip(acc.iter_mut()) {
             let g: &[f32] = &gain[b][row];
-            for k in 0..BINS {
-                xr[k] = g[k] * (wl * lr[k] + wr * rr[k]);
-                xi[k] = g[k] * (wl * li[k] + wr * ri[k]);
+            for ((((xr, xi), g), (lr, li)), (rr, ri)) in xr.iter_mut().zip(xi.iter_mut()).zip(g).zip(lr.iter().zip(li)).zip(rr.iter().zip(ri)) {
+                (*xr, *xi) = (g * (wl * lr + wr * rr), g * (wl * li + wr * ri));
             }
             fft.inverse(xr, xi, t); // real gains keep the spectrum Hermitian, so the output is real
-            for i in 0..WINDOW {
-                acc[i] += t[i] * win[i];
+            for ((a, t), w) in acc.iter_mut().zip(t.iter()).zip(win.iter()) {
+                *a += t * w;
             }
             for j in 0..HOP {
                 ready[j * BED + ch] = acc[j];
