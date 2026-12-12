@@ -42,3 +42,34 @@ struct StartRetryTests {
         #expect(AppModel.shouldRetry(lastFailed: nil, now: failed))
     }
 }
+
+struct DelayTests {
+    private func expect(_ a: [Double], _ b: [Double]) {
+        #expect(a.count == b.count && zip(a, b).allSatisfy { abs($0 - $1) < 0.001 }, "\(a) vs \(b)")
+    }
+
+    @Test func equalLatenciesAddNothing() {
+        expect(AppModel.delays(latenciesMs: [50, 50, 50], nudgesMs: [0, 0, 0]).addedMs, [0, 0, 0])
+    }
+
+    @Test func fastSpeakerWaitsForSlowOne() {
+        let r = AppModel.delays(latenciesMs: [20, 180], nudgesMs: [0, 0])
+        expect(r.addedMs, [160, 0])
+        #expect(abs(r.totalMs - (engine_base_ms() + 180)) < 0.001)
+    }
+
+    @Test func positiveNudgeDelaysOnlyThatSpeaker() {
+        expect(AppModel.delays(latenciesMs: [20, 180], nudgesMs: [0, 40]).addedMs, [160, 40])
+    }
+
+    @Test func negativeNudgeOnSlowestLiftsOthersEqually() {
+        let r = AppModel.delays(latenciesMs: [20, 180], nudgesMs: [0, -50])
+        expect(r.addedMs, [210, 0])
+        #expect(abs(r.totalMs - (engine_base_ms() + 180 + 50)) < 0.001)
+    }
+
+    @Test func noSpeakersIsJustTheBase() {
+        let r = AppModel.delays(latenciesMs: [], nudgesMs: [])
+        #expect(r.addedMs.isEmpty && r.totalMs == engine_base_ms())
+    }
+}

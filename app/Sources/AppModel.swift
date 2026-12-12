@@ -6,10 +6,17 @@ import Observation
 @MainActor @Observable
 final class AppModel {
     var settings = isUnitTestHost ? Settings() : Settings.load() {
-        didSet { if !isUnitTestHost { settings.save() }; apply() }
+        didSet {
+            scheduleSave()
+            // Slider drags (volume, nudge) only retune running speakers; ticks and running rebuild.
+            if settings.running == oldValue.running, enabledUIDs(settings) == enabledUIDs(oldValue) { syncMixing() }
+            else { apply() }
+        }
     }
     var devices: [AudioDevice] = []
     var message: String?
+    private(set) var underruns: [String: UInt64] = [:]   // key: device UID; running speakers only
+    private(set) var totalDelayMs: Double?               // nil while not running
     private(set) var showsCaptureHint = false   // `message` is the capture-permission hint
 
     static let noSpeakerMessage = "Tick at least one speaker in the room window."
@@ -22,6 +29,8 @@ final class AppModel {
     @ObservationIgnored private var tap: SystemTap?
     @ObservationIgnored private var outputs: [String: SpeakerOutput] = [:]   // key: device UID
     @ObservationIgnored private var silenceWatch: Task<Void, Never>?
+    @ObservationIgnored private var underrunWatch: Task<Void, Never>?
+    @ObservationIgnored private var pendingSave: Task<Void, Never>?
     @ObservationIgnored private var failedStart: StartAttempt?   // inputs of the last failed start; nil = none
 
     init() {
@@ -31,7 +40,7 @@ final class AppModel {
         }
         _ = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
                                                    queue: nil) { [weak self] _ in   // nil: runs before terminate returns
-            MainActor.assumeIsolated { self?.stopAll() }
+            MainActor.assumeIsolated { self?.flushSave(); self?.stopAll() }
         }
         apply()
     }
@@ -41,6 +50,23 @@ final class AppModel {
 
     func openCaptureSettings() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture")!)
+    }
+
+    /// Writes settings at most once per 0.5 s while they change, and once more after the last change.
+    private func scheduleSave() {
+        guard !isUnitTestHost, pendingSave == nil else { return }
+        pendingSave = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            self?.flushSave()
+        }
+    }
+
+    private func flushSave() {
+        guard pendingSave != nil else { return }
+        pendingSave?.cancel()
+        pendingSave = nil
+        settings.save()
     }
 
     private func devicesChanged() {
@@ -111,6 +137,7 @@ final class AppModel {
             }
             try tap.start(engine: engine)
             watchSilence()
+            watchUnderruns()
             return true
         } catch {
             stopAll()
@@ -123,6 +150,10 @@ final class AppModel {
     private func stopAll() {
         silenceWatch?.cancel()
         silenceWatch = nil
+        underrunWatch?.cancel()
+        underrunWatch = nil
+        underruns = [:]
+        totalDelayMs = nil
         tap?.stop()
         tap = nil
         for output in outputs.values { output.stop() }
@@ -156,7 +187,45 @@ final class AppModel {
             do { outputs[uid] = try startStereoOutput(engine: engine, device: device) }
             catch { failure = "\(device.name): \(error.localizedDescription)"; message = failure }
         }
+        syncMixing()
         return failure
+    }
+
+    /// Set every running speaker's volume and added delay. One speaker's latency or nudge moves all the others' delays.
+    private func syncMixing() {
+        guard let engine, !outputs.isEmpty else { return }
+        let running = outputs.map { uid, output in
+            let s = settings.speakers[uid] ?? SpeakerSettings()
+            return (slot: output.slot, latencyMs: Double(s.measuredLatencyMs ?? Float(output.device.reportedLatencyMs)),
+                    nudgeMs: Double(s.nudgeMs), volume: s.volume)
+        }
+        totalDelayMs = applyMixing(engine: engine, speakers: running).totalMs
+    }
+
+    private func enabledUIDs(_ s: Settings) -> Set<String> { Set(s.speakers.filter(\.value.enabled).keys) }
+
+    private func watchUnderruns() {
+        underrunWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled, let engine = self.engine else { return }
+                self.underruns = self.outputs.mapValues { engine_underruns(engine, $0.slot) }
+            }
+        }
+    }
+
+    /// Added delay per speaker so all arrive together, plus each speaker's nudge; and the total delay.
+    /// The engine clamps added delay to 0...1500 ms, so a negative result is lifted for all speakers equally.
+    nonisolated static func delays(latenciesMs: [Double], nudgesMs: [Double]) -> (addedMs: [Double], totalMs: Double) {
+        let n = min(latenciesMs.count, nudgesMs.count)
+        guard n > 0 else { return ([], engine_base_ms()) }
+        let latencies = latenciesMs.prefix(n).map { Float($0) }
+        var added = [Float](repeating: 0, count: n)
+        engine_alignment(latencies, [Float](repeating: 0, count: n), n, &added)   // nudges added below, unfloored
+        var raw = (0..<n).map { Double(added[$0]) + nudgesMs[$0] }
+        let lift = max(0, -(raw.min() ?? 0))
+        raw = raw.map { $0 + lift }
+        return (raw, engine_base_ms() + Double(latencies.max() ?? 0) + lift)
     }
 
     private func watchSilence() {
@@ -180,7 +249,21 @@ final class AppModel {
 /// True inside the unit-test host: no saved settings are read or written and no audio starts.
 let isUnitTestHost = ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil
 
-/// Starts `device` on its own slot with L→left driver, R→right driver at gain 1 and no added delay.
+/// Sets every speaker's matrix (pass-through times volume 0...1) and added delay. Returns what `AppModel.delays` computed.
+@discardableResult
+func applyMixing(engine: OpaquePointer, speakers: [(slot: UInt32, latencyMs: Double, nudgeMs: Double, volume: Float)])
+    -> (addedMs: [Double], totalMs: Double) {
+    let result = AppModel.delays(latenciesMs: speakers.map(\.latencyMs), nudgesMs: speakers.map(\.nudgeMs))
+    for (speaker, ms) in zip(speakers, result.addedMs) {
+        let v = min(max(speaker.volume, 0), 1)
+        engine_set_matrix(engine, speaker.slot, [v, 0, 0, 0, 0, 0, 0, v, 0, 0, 0, 0])
+        engine_set_delay_ms(engine, speaker.slot, Float(ms))
+    }
+    return result
+}
+
+/// Starts `device` on its own slot with L→left driver, R→right driver at gain 1 and no added delay;
+/// the caller then sets the real volume and delay with `applyMixing`.
 func startStereoOutput(engine: OpaquePointer, device: AudioDevice) throws -> SpeakerOutput {
     let output = try SpeakerOutput(engine: engine, device: device)
     let matrix: [Float] = [1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
