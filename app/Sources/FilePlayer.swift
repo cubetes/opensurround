@@ -193,6 +193,7 @@ final class FilePlayer: @unchecked Sendable {
     }
 
     /// Decodes the first sample buffer; its presentation time in seconds, nil if the reader failed.
+    // lean: first decode runs on the caller's thread; move off-main if opening iCloud/network files stalls the UI
     private func decodeFirst() -> Double? {
         var pts: Double?
         let more = decodeNext { pts = CMSampleBufferGetPresentationTimeStamp($0).seconds }
@@ -227,14 +228,15 @@ final class FilePlayer: @unchecked Sendable {
 
     // MARK: opening
 
-    /// Labelled sources are mapped by name to the bed layout. Unlabelled ones are taken in file order (the WAV convention:
-    /// L R C LFE Ls Rs), because asking AVFoundation to map them to 5.1 gives silence.
+    /// Sources are mapped by channel name to the bed layout (or stereo). Unlabelled sources going to six channels are taken
+    /// in file order instead (the WAV convention: L R C LFE Ls Rs), because asking AVFoundation to map them to 5.1 gives silence.
+    /// Mono and stereo always ask for the stereo layout.
     // lean: unlabelled sources of more than six channels keep their first six; map them by count if such files turn up.
     private static func outputSettings(channels: Int, rate: Double, labelled: Bool) -> [String: Any] {
         var settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
                                        AVLinearPCMIsNonInterleaved: false, AVLinearPCMIsBigEndianKey: false, AVSampleRateKey: rate,
                                        AVNumberOfChannelsKey: channels]
-        guard labelled else { return settings }
+        guard labelled || channels != 6 else { return settings }
         var layout = AudioChannelLayout()
         layout.mChannelLayoutTag = channels == 6 ? kAudioChannelLayoutTag_MPEG_5_1_A : kAudioChannelLayoutTag_Stereo
         settings[AVChannelLayoutKey] = Data(bytes: &layout, count: MemoryLayout<AudioChannelLayout>.size)

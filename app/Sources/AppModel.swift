@@ -197,7 +197,7 @@ final class AppModel {
 
     /// Plays `url` instead of the Mac's sound. Surround turns on first if it is off, as with its switch.
     @discardableResult func open(_ url: URL) -> Bool {
-        if let refusal = Self.openRefusal(calibrating: calibrating) {
+        if let refusal = Self.openRefusal(calibrating: calibrating || calibrationTask != nil) {   // also the turn before it starts
             message = refusal
             return false
         }

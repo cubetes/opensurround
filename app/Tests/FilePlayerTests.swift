@@ -26,19 +26,20 @@ final class TestFiles {
         return url
     }
 
-    /// Six channels with no channel names (16-bit, `freqs[c]` in file channel c), as a bare WAV or a CAF that
-    /// AVAudioFile marks "discrete in order".
-    func unlabelled(_ name: String, rate: Double = 48_000) throws -> URL {
+    /// `channels` channels written with no channel layout given (`freqs[c]` in file channel c): 16-bit PCM (a bare WAV, or a
+    /// CAF that AVAudioFile marks "discrete in order"), or AAC for a .m4a.
+    func unlabelled(_ name: String, channels: Int = 6, format: AudioFormatID = kAudioFormatLinearPCM, rate: Double = 48_000) throws -> URL {
         let url = folder.appendingPathComponent(name)
-        let file = try AVAudioFile(forWriting: url, settings: [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate,
-                                                              AVNumberOfChannelsKey: 6, AVLinearPCMBitDepthKey: 16,
-                                                              AVLinearPCMIsFloatKey: false],
-                                   commonFormat: .pcmFormatFloat32, interleaved: true)
+        var settings: [String: Any] = [AVFormatIDKey: format, AVSampleRateKey: rate, AVNumberOfChannelsKey: channels]
+        if format == kAudioFormatLinearPCM { (settings[AVLinearPCMBitDepthKey], settings[AVLinearPCMIsFloatKey]) = (16, false) }
+        let file = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: true)
         let n = AVAudioFrameCount(rate)
         let buffer = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: n))
         buffer.frameLength = n
         let p = buffer.floatChannelData![0]
-        for i in 0..<Int(n) { for c in 0..<6 { p[i * 6 + c] = Float(0.25 * sin(2 * .pi * Self.freqs[c] * Double(i) / rate)) } }
+        for i in 0..<Int(n) {
+            for c in 0..<channels { p[i * channels + c] = Float(0.25 * sin(2 * .pi * Self.freqs[c] * Double(i) / rate)) }
+        }
         try file.write(from: buffer)
         return url
     }
@@ -238,6 +239,20 @@ struct FileReadingTests {
             let r = try read(try files.unlabelled(name))
             #expect(r.player.channels == 6 && r.player.sourceChannels == 6)
             #expect(dominant(r.samples, channels: 6, sources: 6, rate: 44_100) == [0, 1, 2, 3, 4, 5], "\(name)")
+        }
+    }
+
+    @Test func unnamedMonoAndStereoKeepTheirSides() throws {
+        let files = try TestFiles()
+        let mono = try read(try files.unlabelled("mono.wav", channels: 1))
+        #expect(mono.player.channels == 2 && mono.player.sourceChannels == 1)
+        #expect(dominant(mono.samples, channels: 2, sources: 1, rate: 44_100) == [0, 0])   // both sides, as tagged mono
+        for c in 0..<2 { #expect(abs(amplitude(mono.samples, channel: c, of: 2, freq: TestFiles.freqs[0], rate: 44_100) - 0.25) < 0.01) }
+        for name in ["stereo.wav", "stereo.m4a"] {   // PCM, and AAC in an MPEG-4 file
+            let r = try read(try files.unlabelled(name, channels: 2, format: name.hasSuffix("m4a") ? kAudioFormatMPEG4AAC : kAudioFormatLinearPCM))
+            #expect(r.player.channels == 2 && r.player.sourceChannels == 2, "\(name)")
+            #expect(dominant(r.samples, channels: 2, sources: 2, rate: 44_100) == [0, 1], "\(name)")   // L stays L, R stays R
+            #expect(amplitude(r.samples, channel: 0, of: 2, freq: TestFiles.freqs[1], rate: 44_100) < 0.01, "\(name)")
         }
     }
 
