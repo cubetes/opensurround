@@ -152,8 +152,8 @@ pub struct ToneMatch {
 /// target[b] = median over speakers that have band b; gain = target − measured, smoothed across
 /// neighbouring bands (±1 band, weights 1-2-1), bands a speaker cannot reproduce (None) get 0;
 /// then each speaker's gains are shifted down so its largest is 0 and clamped to −12…0.
-/// A band more than 6 dB below the median of the speaker's own 250 Hz – 4 kHz bands counts as one it
-/// cannot reproduce; a speaker with fewer than 2 of those mid bands is left flat and out of the target.
+/// A band below 250 Hz more than 6 dB below the median of the speaker's own 250 Hz – 4 kHz bands
+/// counts as bass it cannot reproduce (from 250 Hz up a deficit is matched); a speaker with fewer than 2 of those mid bands is left flat and out of the target.
 /// Because neighbouring bands overlap, the gains are then corrected 3 times against the cascade's real
 /// response, so the filters together give that first estimate.
 pub fn match_gains(responses: &[[Option<f32>; EQ_BANDS]]) -> Vec<ToneMatch> {
@@ -168,8 +168,8 @@ pub fn match_gains(responses: &[[Option<f32>; EQ_BANDS]]) -> Vec<ToneMatch> {
             let r = r.map(|v| v.filter(|v| v.abs() <= 1000.0));
             let mid: Vec<f32> = r[MID].iter().flatten().copied().collect();
             match (mid.len(), median(mid)) {
-                // 6 dB caps what the others pay for one band this speaker is weak in.
-                (2.., Some(m)) => r.map(|v| v.filter(|v| *v >= m - 6.0)),
+                // 6 dB caps what the others pay for bass this speaker cannot play; a dull top is still matched.
+                (2.., Some(m)) => std::array::from_fn(|b| r[b].filter(|v| b >= 3 || *v >= m - 6.0)),
                 _ => [None; EQ_BANDS],
             }
         })
@@ -564,7 +564,7 @@ mod tests {
         let m = match_gains(&[flat, flat, shelf]);
         eprintln!("-4 dB shelf: {:?}", m[2]);
         assert!(m[2].gains_db[5..].iter().all(|g| *g < -2.0), "the shelf was ignored: {:?}", m[2].gains_db);
-        // A band 8 dB down is not: it does not pull the other speaker's 63 Hz down.
+        // A bass band 8 dB down is not: it does not pull the other speaker's 63 Hz down.
         let weak: [Option<f32>; EQ_BANDS] = std::array::from_fn(|b| (b >= 1).then_some(if b == 1 { -8.0 } else { 0.0 }));
         let m = match_gains(&[flat, weak]);
         assert_eq!((m[0].gains_db[1], m[1].gains_db[1]), (0.0, 0.0), "the -8 dB band was used: {m:?}");
@@ -574,6 +574,20 @@ mod tests {
         assert_eq!(m[2].gains_db, [0.0; EQ_BANDS]);
         assert!(m[2].level_db.is_nan() && m[2].loss_db == 0.0);
         assert_eq!(m[1].gains_db, match_gains(&[flat, small(-5.0)])[1].gains_db, "an excluded speaker moved the target");
+    }
+
+    #[test]
+    fn match_cuts_others_for_a_dull_speaker() {
+        // From 250 Hz up a deficit is matched: a dull speaker must not stay dull.
+        let flat: [Option<f32>; EQ_BANDS] = std::array::from_fn(|b| (b >= 1).then_some(0.0));
+        let dull: [Option<f32>; EQ_BANDS] = std::array::from_fn(|b| (b >= 1).then_some(if b >= 8 { -9.0 } else { 0.0 }));
+        let m = match_gains(&[flat, dull]);
+        // What each speaker really plays at those bands: neighbouring filters overlap.
+        let (bright, dull) = (response_db(&m[0].gains_db), response_db(&m[1].gains_db));
+        eprintln!("dull at 8 and 16 kHz: {m:?}\nreal bright {bright:?}\nreal dull {dull:?}");
+        assert!(bright[8..].iter().all(|g| *g <= -3.0), "the bright speaker was not cut: {bright:?}");
+        // Its mids are cut to make room; its top is not: it sits over 3 dB above its own mid-band cut.
+        assert!(dull[8..].iter().all(|g| *g > m[1].loss_db + 3.0), "the dull speaker was cut: {dull:?}");
     }
 
     /// Level change in dB of a 1 s sine at `f` through a real 48 kHz Eq, over its second half.
