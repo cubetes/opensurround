@@ -10,14 +10,16 @@ struct SpeakerSettings: Codable, Equatable {
     var hasBass = false
     var measuredLatencyMs: Float? = nil
     var trimDb: Float? = nil
+    var placed = false   // false until the model gives it a first spot on the plan
 
     init(enabled: Bool = false, volume: Float = 1, nudgeMs: Float = 0, x: Float = 0, y: Float = 2,
-         width: Float = 0.3, hasBass: Bool = false, measuredLatencyMs: Float? = nil, trimDb: Float? = nil) {
+         width: Float = 0.3, hasBass: Bool = false, measuredLatencyMs: Float? = nil, trimDb: Float? = nil, placed: Bool = false) {
         self.enabled = enabled; self.volume = volume; self.nudgeMs = nudgeMs; self.x = x; self.y = y
         self.width = width; self.hasBass = hasBass; self.measuredLatencyMs = measuredLatencyMs; self.trimDb = trimDb
+        self.placed = placed
     }
 
-    private static func bounded(_ v: Float?, _ range: ClosedRange<Float>, default d: Float?) -> Float? {
+    fileprivate static func bounded(_ v: Float?, _ range: ClosedRange<Float>, default d: Float?) -> Float? {
         guard let v else { return d }
         return v.isFinite ? min(max(v, range.lowerBound), range.upperBound) : d
     }
@@ -28,12 +30,13 @@ struct SpeakerSettings: Codable, Equatable {
         // Stored values are bounded here so no view or sum downstream sees a wild number.
         volume = Self.bounded(try c.decodeIfPresent(Float.self, forKey: .volume), 0...1, default: 1) ?? 1
         nudgeMs = Self.bounded(try c.decodeIfPresent(Float.self, forKey: .nudgeMs), -100...300, default: 0) ?? 0
-        x = try c.decodeIfPresent(Float.self, forKey: .x) ?? 0
-        y = try c.decodeIfPresent(Float.self, forKey: .y) ?? 2
-        width = try c.decodeIfPresent(Float.self, forKey: .width) ?? 0.3
+        x = Self.bounded(try c.decodeIfPresent(Float.self, forKey: .x), -10...10, default: 0) ?? 0   // room is at most 20 m
+        y = Self.bounded(try c.decodeIfPresent(Float.self, forKey: .y), -10...10, default: 2) ?? 2
+        width = Self.bounded(try c.decodeIfPresent(Float.self, forKey: .width), 0...3, default: 0.3) ?? 0.3
         hasBass = try c.decodeIfPresent(Bool.self, forKey: .hasBass) ?? false
         measuredLatencyMs = Self.bounded(try c.decodeIfPresent(Float.self, forKey: .measuredLatencyMs), 0...2000, default: nil)
         trimDb = Self.bounded(try c.decodeIfPresent(Float.self, forKey: .trimDb), -60...0, default: nil)
+        placed = try c.decodeIfPresent(Bool.self, forKey: .placed) ?? false
     }
 }
 
@@ -45,6 +48,7 @@ struct Settings: Codable, Equatable {
     var roomDepth: Float = 4
     var master: Float = 1
     var surroundLevel: Float = 0.7
+    var upmixMode = 2   // 0 Stereo, 1 Ambience, 2 3D
     var micUID: String? = nil
     var running = false
 
@@ -53,12 +57,14 @@ struct Settings: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         speakers = try c.decodeIfPresent([String: SpeakerSettings].self, forKey: .speakers) ?? [:]
-        listenerX = try c.decodeIfPresent(Float.self, forKey: .listenerX) ?? 0
-        listenerY = try c.decodeIfPresent(Float.self, forKey: .listenerY) ?? 0
-        roomWidth = try c.decodeIfPresent(Float.self, forKey: .roomWidth) ?? 4
-        roomDepth = try c.decodeIfPresent(Float.self, forKey: .roomDepth) ?? 4
+        listenerX = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .listenerX), -10...10, default: 0) ?? 0
+        listenerY = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .listenerY), -10...10, default: 0) ?? 0
+        roomWidth = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .roomWidth), 1...20, default: 4) ?? 4
+        roomDepth = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .roomDepth), 1...20, default: 4) ?? 4
         master = try c.decodeIfPresent(Float.self, forKey: .master) ?? 1
-        surroundLevel = try c.decodeIfPresent(Float.self, forKey: .surroundLevel) ?? 0.7
+        surroundLevel = SpeakerSettings.bounded(try c.decodeIfPresent(Float.self, forKey: .surroundLevel), 0...1, default: 0.7) ?? 0.7
+        let mode = try c.decodeIfPresent(Int.self, forKey: .upmixMode) ?? 2
+        upmixMode = (0...2).contains(mode) ? mode : 2
         micUID = try c.decodeIfPresent(String.self, forKey: .micUID)
         running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
     }

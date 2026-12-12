@@ -235,3 +235,65 @@ struct CalibrationTimingTests {
         #expect(!SelfTest.summary(uids: [], offsetsMs: [], underruns: [], clicks: 8).passed)
     }
 }
+
+struct SteeringTests {
+    private typealias In = AppModel.MixInput
+    // Spots by angle from straight ahead (clockwise), at 2 m; width 0 so each speaker is one point.
+    private func at(_ deg: Float, volume: Float = 1, trimDb: Float? = nil) -> In {
+        let p = (x: 2 * sin(deg * .pi / 180), y: 2 * cos(deg * .pi / 180))
+        return In(x: p.x, y: p.y, width: 0, hasBass: false, volume: volume, trimDb: trimDb)
+    }
+    private func sum(_ m: [Float], _ driver: Int, _ ch: Int) -> Float { m[driver * 6 + ch] }
+    private func steer(_ s: [In]) -> (matrices: [[Float]], behind: Bool) { AppModel.steered(listenerX: 0, listenerY: 0, speakers: s) }
+
+    @Test func frontLeftSpeakerGetsLeftNotRight() {
+        let r = steer([at(-30), at(30)])
+        #expect(sum(r.matrices[0], 0, 0) > 0.5 && sum(r.matrices[0], 0, 1) == 0)   // L yes, R no
+        #expect(sum(r.matrices[1], 0, 1) > 0.5 && sum(r.matrices[1], 0, 0) == 0)
+        #expect(!r.behind)
+    }
+
+    @Test func speakerStraightAheadGetsCentre() {
+        let r = steer([at(-30), at(0), at(30)])
+        #expect(sum(r.matrices[1], 0, 2) > 0.5)
+        #expect(sum(r.matrices[0], 0, 2) == 0 && sum(r.matrices[2], 0, 2) == 0)
+        #expect(!r.behind)
+    }
+
+    @Test func speakerBehindLeftGetsLeftSurround() {
+        let r = steer([at(-30), at(30), at(-110)])
+        #expect(sum(r.matrices[2], 0, 4) > 0.5)   // Ls
+        #expect(r.behind)
+    }
+
+    @Test func volumeZeroIsSilent() {
+        #expect(steer([at(-30, volume: 0), at(30)]).matrices[0] == [Float](repeating: 0, count: 12))
+    }
+
+    @Test func nothingExceedsOneAndTrimReplacesDistanceGain() {
+        let r = steer([at(-30), at(30), at(-110), at(110), at(0, volume: 5, trimDb: 6)])
+        #expect(r.matrices.allSatisfy { $0.count == 12 && $0.allSatisfy { $0 >= 0 && $0 <= 1 } })
+        // Uncalibrated, a near speaker is cut by its distance gain; calibrated at -6 dB it is cut by exactly the trim.
+        let near = In(x: -0.5, y: 0.87, width: 0, hasBass: false, volume: 1, trimDb: nil)   // 1 m at -30 degrees
+        let far = at(30)
+        // A width-0 speaker plays each channel at 0.7071 on both drivers, so divide that out.
+        let plain = steer([near, far]).matrices[0][0] / 0.7071, trimmed = steer([In(x: near.x, y: near.y, width: 0, hasBass: false, volume: 1, trimDb: -6), far]).matrices[0][0] / 0.7071
+        #expect(abs(plain - 0.5) < 0.02 && abs(trimmed - 0.5012) < 0.01, "\(plain) \(trimmed)")
+    }
+
+    @Test func noSpeakersIsNothingBehind() {
+        let r = steer([])
+        #expect(r.matrices.isEmpty && !r.behind)
+    }
+
+    @Test func circleStartsFrontLeftAndGoesClockwise() {
+        let p = (0..<4).map { AppModel.circlePosition(index: $0, count: 4) }
+        #expect(p[0].x < 0 && p[0].y > 0 && p[1].x > 0 && p[1].y > 0 && p[2].x > 0 && p[2].y < 0 && p[3].x < 0 && p[3].y < 0)
+        #expect(p.allSatisfy { abs(hypot($0.x, $0.y) - 2) < 0.001 })
+    }
+
+    @Test func threeDAddsItsLatency() {
+        #expect(abs(AppModel.upmixLatencyMs(mode: 2, rate: 48000) - 21.333) < 0.01)
+        #expect(AppModel.upmixLatencyMs(mode: 1, rate: 48000) == 0 && AppModel.upmixLatencyMs(mode: 2, rate: 0) == 0)
+    }
+}

@@ -7,6 +7,7 @@ import Observation
 final class AppModel {
     var settings = isUnitTestHost ? Settings() : Settings.load() {
         didSet {
+            placeNewSpeakers()
             scheduleSave()
             if calibrating {   // the run's end applies whatever changed meanwhile
                 if !settings.running { calibrationTask?.cancel() }
@@ -27,6 +28,7 @@ final class AppModel {
     private(set) var calibrationStatus: String?   // progress, then the outcome
     private(set) var showsMicHint = false         // `calibrationStatus` is the microphone-permission hint
     private(set) var notHeard: Set<String> = []   // device UIDs the last calibration could not hear
+    private(set) var noSurroundBehind = false     // running, and no speaker is behind the listener
 
     static let noSpeakerMessage = "Tick at least one speaker in the room window."
     static let captureHint = "No sound is reaching Surround yet. Play something. If it stays silent, allow audio capture in System Settings."
@@ -43,6 +45,7 @@ final class AppModel {
     @ObservationIgnored private var pendingSave: Task<Void, Never>?
     @ObservationIgnored private var failedStart: StartAttempt?   // inputs of the last failed start; nil = none
     @ObservationIgnored private var calibrationTask: Task<Void, Never>?
+    @ObservationIgnored private var appliedUpmix: Int?   // last mode sent to this engine; nil = none yet
 
     init() {
         devices = audio.outputs()
@@ -221,6 +224,8 @@ final class AppModel {
                 return false
             }
             self.engine = engine
+            engine_set_upmix_mode(engine, UInt32(settings.upmixMode))
+            appliedUpmix = settings.upmixMode
             ProcessInfo.processInfo.disableSuddenTermination()   // balanced in stopAll
             self.tap = tap
             engineRate = tap.sampleRate
@@ -250,6 +255,8 @@ final class AppModel {
         underrunWatch = nil
         underruns = [:]
         totalDelayMs = nil
+        noSurroundBehind = false
+        appliedUpmix = nil
         tap?.stop()
         tap = nil
         for output in outputs.values { output.stop() }
@@ -287,15 +294,42 @@ final class AppModel {
         return failure
     }
 
-    /// Set every running speaker's volume and added delay. One speaker's latency or nudge moves all the others' delays.
+    /// Set every running speaker's delay and matrix, and the surround level. One speaker's latency or nudge moves all the others' delays.
+    /// Drags come here too: only `engine_set_*` calls, no start, stop or rebuild. A calibration run owns the mixing meanwhile.
     private func syncMixing() {
-        guard let engine, !outputs.isEmpty else { return }
-        let running = outputs.map { uid, output in
-            let s = settings.speakers[uid] ?? SpeakerSettings()
+        guard let engine, !outputs.isEmpty, !calibrating else { return }
+        let running = outputs.map { uid, output in (s: settings.speakers[uid] ?? SpeakerSettings(), output: output) }
+        let mix = Self.steered(listenerX: settings.listenerX, listenerY: settings.listenerY,
+                               speakers: running.map { Self.MixInput(x: $0.s.x, y: $0.s.y, width: $0.s.width, hasBass: $0.s.hasBass,
+                                                                       volume: $0.s.volume, trimDb: $0.s.trimDb) })
+        let result = applyMixing(engine: engine, speakers: running.indices.map { i in
+            let (s, output) = running[i]
             return (slot: output.slot, latencyMs: Double(s.measuredLatencyMs ?? Float(output.device.reportedLatencyMs)),
-                    nudgeMs: Double(s.nudgeMs), volume: Self.loudness(volume: s.volume, trimDb: s.trimDb))
+                    nudgeMs: Double(s.nudgeMs), matrix: mix.matrices[i])
+        })
+        if appliedUpmix != settings.upmixMode {
+            engine_set_upmix_mode(engine, UInt32(settings.upmixMode))
+            appliedUpmix = settings.upmixMode
         }
-        totalDelayMs = applyMixing(engine: engine, speakers: running).totalMs
+        // Surround (or 3D strength) is off when nothing is behind the listener.
+        engine_set_surround_level(engine, mix.behind ? Self.clampedVolume(settings.surroundLevel) : 0)
+        noSurroundBehind = !mix.behind
+        totalDelayMs = result.totalMs + Self.upmixLatencyMs(mode: settings.upmixMode, rate: engineRate)
+    }
+
+    /// Gives each ticked, present speaker that was never placed its spot on the default circle, and a bass default by name.
+    private func placeNewSpeakers() {
+        let present = Set(devices.map(\.uid))
+        let on = settings.speakers.filter { $0.value.enabled && present.contains($0.key) }.keys.sorted()
+        var copy = settings
+        for (i, uid) in on.enumerated() where copy.speakers[uid]?.placed == false {
+            let p = Self.circlePosition(index: i, count: on.count)
+            copy.speakers[uid]!.x = p.x
+            copy.speakers[uid]!.y = p.y
+            copy.speakers[uid]!.hasBass = devices.first { $0.uid == uid }?.name.contains("Creative") == true
+            copy.speakers[uid]!.placed = true
+        }
+        if copy != settings { settings = copy }   // one write; the re-entry finds nothing left to place
     }
 
     private func enabledUIDs(_ s: Settings) -> Set<String> { Set(s.speakers.filter(\.value.enabled).keys) }
@@ -320,6 +354,41 @@ final class AppModel {
     nonisolated static func loudness(volume: Float, trimDb: Float?) -> Float {
         clampedVolume(clampedVolume(volume) * powf(10, min(trimDb ?? 0, 0) / 20))
     }
+
+    /// Plan position of the `index`th of `count` speakers spread evenly on a circle around the listener: the first at
+    /// front-left, then clockwise. Metres, +x right, +y ahead (the engine's own axes).
+    nonisolated static func circlePosition(index: Int, count: Int, radius: Float = 2) -> (x: Float, y: Float) {
+        let angle = (-45 + 360 * Float(index) / Float(max(count, 1))) * .pi / 180
+        return (radius * sin(angle), radius * cos(angle))
+    }
+
+    /// One speaker's inputs to `steered`.
+    struct MixInput { var x, y, width: Float; var hasBass: Bool; var volume: Float; var trimDb: Float? }
+
+    /// Every speaker's 12-float matrix (left driver x 6 bed gains, then right driver) and whether any speaker is behind the listener.
+    /// Plan and engine share one frame (metres, +x right, +y ahead of the listener, angle = atan2(dx, dy)), so positions go through unchanged.
+    /// Each matrix is scaled by volume x (the calibration trim, else the engine's distance gain), so nothing exceeds 1.
+    nonisolated static func steered(listenerX: Float, listenerY: Float, speakers: [MixInput]) -> (matrices: [[Float]], behind: Bool) {
+        let n = speakers.count
+        let geoms = speakers.map { EngineSpeakerGeom(x: $0.x, y: $0.y, width: $0.width, has_bass: $0.hasBass) }
+        var m = [Float](repeating: 0, count: n * 12), distance = [Float](repeating: 1, count: n)
+        let behind = engine_steer(listenerX, listenerY, geoms, n, &m, &distance)
+        let matrices = speakers.indices.map { i -> [Float] in
+            let v = speakers[i]
+            let gain = v.trimDb != nil ? loudness(volume: v.volume, trimDb: v.trimDb) : clampedVolume(v.volume) * distance[i]
+            return m[i * 12..<(i + 1) * 12].map { min($0 * gain, 1) }
+        }
+        return (matrices, behind)
+    }
+
+    /// Plain stereo into one speaker at `volume`.
+    nonisolated static func passThrough(volume: Float) -> [Float] {
+        let v = clampedVolume(volume)
+        return [v, 0, 0, 0, 0, 0, 0, v, 0, 0, 0, 0]
+    }
+
+    /// The 3D upmix delays everything by 1024 capture frames; the other modes add none.
+    nonisolated static func upmixLatencyMs(mode: Int, rate: Double) -> Double { mode == 2 && rate > 0 ? 1024 / rate * 1000 : 0 }
 
     /// Added delay per speaker so all arrive together, plus each speaker's nudge; and the total delay.
     /// The engine clamps added delay to 0...1500 ms, so a negative result is lifted for all speakers equally.
@@ -357,16 +426,15 @@ final class AppModel {
 /// True inside the unit-test host: no saved settings are read or written and no audio starts.
 let isUnitTestHost = ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil
 
-/// Sets every speaker's matrix (pass-through times volume 0...1) and added delay. Returns what `AppModel.delays` computed.
+/// Sets every speaker's 12-float matrix and added delay. Returns what `AppModel.delays` computed.
 @discardableResult
-func applyMixing(engine: OpaquePointer, speakers: [(slot: UInt32, latencyMs: Double, nudgeMs: Double, volume: Float)])
+func applyMixing(engine: OpaquePointer, speakers: [(slot: UInt32, latencyMs: Double, nudgeMs: Double, matrix: [Float])])
     -> (addedMs: [Double], totalMs: Double) {
     let result = AppModel.delays(latenciesMs: speakers.map(\.latencyMs), nudgesMs: speakers.map(\.nudgeMs))
-    for (speaker, ms) in zip(speakers, result.addedMs) {
-        let v = AppModel.clampedVolume(speaker.volume)
+    for (speaker, ms) in zip(speakers, result.addedMs) where speaker.matrix.count == 12 {
         // Delay first: a new slot's matrix is zero (silent) until this line sets it.
         engine_set_delay_ms(engine, speaker.slot, Float(ms))
-        engine_set_matrix(engine, speaker.slot, [v, 0, 0, 0, 0, 0, 0, v, 0, 0, 0, 0])
+        engine_set_matrix(engine, speaker.slot, speaker.matrix)
     }
     return result
 }

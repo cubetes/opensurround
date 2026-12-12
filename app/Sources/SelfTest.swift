@@ -18,12 +18,17 @@ enum SelfTest {
     static let clicks = 8
 
     /// `speakers` latencies come from a calibration just before. Sets the mixing; the caller restores it.
+    /// `matrices` (one per speaker) puts the room plan's mix in play: the sweep goes to every bed channel but the bass
+    /// so every speaker has something to play; nil is plain stereo.
     static func run(engine: OpaquePointer, captureRate: Double, mic: AudioDevice,
-                    speakers: [(uid: String, slot: UInt32, latencyMs: Double)],
+                    speakers: [(uid: String, slot: UInt32, latencyMs: Double)], matrices: [[Float]]? = nil,
                     progress: @Sendable (String) -> Void) async throws -> SelfTestReport {
         let input = try MicInput(device: mic)
         // Nudge 0 and volume 1: this checks alignment only.
-        let mix = applyMixing(engine: engine, speakers: speakers.map { (slot: $0.slot, latencyMs: $0.latencyMs, nudgeMs: 0, volume: 1) })
+        let matrix = { (i: Int) in matrices?[i] ?? AppModel.passThrough(volume: 1) }
+        let mix = applyMixing(engine: engine, speakers: speakers.enumerated().map {
+            (slot: $1.slot, latencyMs: $1.latencyMs, nudgeMs: 0, matrix: matrix($0))
+        })
         let before = speakers.map { engine_underruns(engine, $0.slot) }
         let second = Calibrator.second
         let clips = (0..<speakers.count * clicks).map {
@@ -36,13 +41,15 @@ enum SelfTest {
         let rec = try await Calibrator.playAndRecord(captureRate: captureRate, mic: input, clips: clips,
                                                      recordUntilNs: (clips.last?.offsetNs ?? 0) + arrival + second) { p, n, ns, slot in
             if slot != current {   // only the window's speaker plays; the switch lands in silence
-                for s in speakers {
-                    let g: Float = s.slot == slot ? 1 : 0
-                    engine_set_matrix(engine, s.slot, [g, 0, 0, 0, 0, 0, 0, g, 0, 0, 0, 0])
+                for (i, s) in speakers.enumerated() {
+                    engine_set_matrix(engine, s.slot, s.slot == slot ? matrix(i) : AppModel.passThrough(volume: 0))
                 }
                 current = slot
             }
-            engine_push_stereo(engine, p, n, ns)
+            if matrices == nil { engine_push_stereo(engine, p, n, ns); return }
+            var bed = [Float](repeating: 0, count: n * 6)   // mono sweep on L R C Ls Rs
+            for f in 0..<n { for c in [0, 1, 2, 4, 5] { bed[f * 6 + c] = p[f * 2] } }
+            engine_push_bed(engine, bed, n, ns)
         }
         let underruns = zip(speakers, before).map { engine_underruns(engine, $0.slot) &- $1 }
         try Calibrator.checkPresent(speakers.map(\.uid))

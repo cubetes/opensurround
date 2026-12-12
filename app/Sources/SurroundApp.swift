@@ -40,8 +40,9 @@ enum Launcher {
         withExtendedLifetime(sources) { SurroundApp.main() }
     }
 
-    /// Agent check: `--calibrate [--mic <uid>] --speaker <uid>... [--repeat N]` prints one JSON line per run;
-    /// `--selftest` calibrates once, then plays through the aligned path and prints the self-test JSON line.
+    /// Agent check: `--calibrate [--mic <uid>] --speaker <uid>... [--repeat N] [--plan]` prints one JSON line per run;
+    /// `--selftest` calibrates once, then plays through the aligned path and prints the self-test JSON line;
+    /// with `--plan` the speakers sit on the room plan's default circle and play its steered 5.1 mix.
     /// Exit 0 when every speaker is heard (and the self-test passes), 2 without microphone access, else 1.
     /// Saved settings are neither read nor written; the Mac's sound is not captured.
     /// `--permission-timeout <s>` (default 60) bounds the wait for an answer to the microphone dialog.
@@ -113,9 +114,14 @@ enum Launcher {
             guard args.contains("--selftest") else { return allHeard ? 0 : 1 }
             let latencies = results.compactMap(\.latencyMs)
             guard latencies.count == speakers.count else { return fail("the self-test needs every speaker heard in its calibration.") }
+            // --plan: speakers evenly on a 2 m circle round a listener at the origin, first at front-left, then clockwise.
+            let plan = args.contains("--plan") ? AppModel.steered(listenerX: 0, listenerY: 0, speakers: speakers.indices.map {
+                let p = AppModel.circlePosition(index: $0, count: speakers.count)
+                return AppModel.MixInput(x: p.x, y: p.y, width: 0.3, hasBass: false, volume: 1, trimDb: nil)
+            }).matrices : nil
             let report = try await SelfTest.run(engine: engine, captureRate: rate, mic: mic, speakers: zip(speakers, latencies).map {
                 (uid: $0.uid, slot: $0.slot, latencyMs: Double($1))
-            }, progress: log)
+            }, matrices: plan, progress: log)
             json(["speakers": report.speakers.map {
                 ["uid": $0.uid, "heard": $0.heard, "meanOffsetMs": rounded($0.meanOffsetMs), "spreadMs": rounded($0.spreadMs),
                  "underruns": $0.underruns]
@@ -183,7 +189,7 @@ enum Launcher {
             for d in wanted { outputs.append(try startOutput(engine: e, device: d)) }
             mix = applyMixing(engine: e, speakers: outputs.map {
                 (slot: $0.slot, latencyMs: $0.device.reportedLatencyMs, nudgeMs: nudges[$0.device.uid] ?? 0,
-                 volume: Float(volumes[$0.device.uid] ?? 1))
+                 matrix: AppModel.passThrough(volume: Float(volumes[$0.device.uid] ?? 1)))
             })
             try t.start(engine: e)
         } catch {

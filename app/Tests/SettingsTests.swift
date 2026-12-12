@@ -40,6 +40,15 @@ struct SettingsTests {
         #expect(trims.map(\.trimDb) == [0, -60, -3])
     }
 
+    @Test func planAndUpmixValuesAreBounded() throws {
+        #expect(try JSONDecoder().decode(Settings.self, from: Data(#"{"upmixMode":7}"#.utf8)).upmixMode == 2)
+        #expect(try JSONDecoder().decode(Settings.self, from: Data(#"{"upmixMode":1}"#.utf8)).upmixMode == 1)
+        let s = try JSONDecoder().decode(Settings.self, from: Data(#"{"roomWidth":1e30,"roomDepth":0,"listenerX":-1e30,"surroundLevel":9}"#.utf8))
+        #expect(s.roomWidth == 20 && s.roomDepth == 1 && s.listenerX == -10 && s.surroundLevel == 1)
+        let sp = try JSONDecoder().decode(SpeakerSettings.self, from: Data(#"{"x":1e30,"width":-1}"#.utf8))
+        #expect(sp.x == 10 && sp.width == 0 && !sp.placed)
+    }
+
     @Test func hostNanosIsMonotonic() {
         let a = hostNanos(mach_absolute_time())
         let b = hostNanos(mach_absolute_time())

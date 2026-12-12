@@ -4,11 +4,37 @@ struct SpeakerListView: View {
     @Bindable var model: AppModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            calibration.padding([.horizontal, .top])
-            List(model.devices) { device in row(device) }
+        HStack(spacing: 0) {
+            RoomPlanView(model: model).frame(minWidth: 320)
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                calibration.padding([.horizontal, .top])
+                mixControls.padding(.horizontal)
+                List(model.devices) { device in row(device) }
+            }
+            .frame(minWidth: 420)
         }
-        .frame(minWidth: 420, minHeight: 240)
+        .frame(minHeight: 320)
+    }
+
+    private var mixControls: some View {
+        let mode = model.settings.upmixMode
+        let label = mode == 2 ? "3D strength" : "Surround level"
+        return VStack(alignment: .leading, spacing: 4) {
+            Picker("Stereo to surround", selection: $model.settings.upmixMode) {
+                Text("Stereo").tag(0)
+                Text("Ambience").tag(1)
+                Text("3D").tag(2)
+            }
+            .pickerStyle(.segmented)
+            HStack {
+                Text(label)
+                Slider(value: $model.settings.surroundLevel, in: 0...1)
+                    .accessibilityLabel(label)
+                    .accessibilityValue("\(Int((model.settings.surroundLevel * 100).rounded())) percent")
+            }
+            .disabled(mode == 0)   // plain stereo has no surround to scale
+        }
     }
 
     private var calibration: some View {
@@ -55,12 +81,24 @@ struct SpeakerListView: View {
                 Text("Volume")
                 Slider(value: field(\.volume), in: 0...1)
                     .accessibilityLabel("Volume for \(device.name)")
+                    .accessibilityValue("\(Int((speaker.volume * 100).rounded())) percent")
+            }
+            .disabled(!on)
+            HStack {
+                Text("Width")
+                Slider(value: field(\.width), in: 0...3, step: 0.1)
+                    .accessibilityLabel("Width of \(device.name)")
+                    .accessibilityValue(String(format: "%.1f metres", speaker.width))
+                Text(String(format: "%.1f m", speaker.width)).monospacedDigit().frame(width: 60, alignment: .trailing)
+                Toggle("Has bass", isOn: field(\.hasBass))
+                    .accessibilityLabel("\(device.name) has bass")
             }
             .disabled(!on)
             HStack {
                 Text("Nudge")
                 Slider(value: field(\.nudgeMs), in: -100...300, step: 1)
                     .accessibilityLabel("Delay nudge for \(device.name)")
+                    .accessibilityValue("\(Int(speaker.nudgeMs)) milliseconds")
                 Text("\(Int(speaker.nudgeMs)) ms").monospacedDigit().frame(width: 60, alignment: .trailing)
             }
             .disabled(!on)
