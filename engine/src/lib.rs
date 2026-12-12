@@ -1,4 +1,6 @@
+pub mod resample;
 pub mod ring;
+pub mod tracker;
 
 pub const BED: usize = 6;
 pub const MAX_SPEAKERS: usize = 8;
