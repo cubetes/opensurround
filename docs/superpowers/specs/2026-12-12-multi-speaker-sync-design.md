@@ -310,3 +310,17 @@ already built) and **3D** (new, the default).
 - **Left out.** Splitting music into separate instruments with machine learning and placing each
   one in the room. It is far too heavy to run live on this Mac and adds seconds of delay.
   Headphone-style 3D tricks (HRTF) do not work reliably over loudspeakers in a room.
+
+## Built-in 5.1 file player (added 2026-12-12 at Adrián's request)
+
+- **Why.** macOS mixes every app down to stereo before the app can capture it, so real 5.1 from a
+  browser or a streaming app needs the system output switched (still an open experiment). A file
+  the app opens itself has no such limit.
+- **What.** "Open file…" plays a film or music file. Its six channels go straight to the room
+  plan's steering, so each sound comes from where the film-maker put it. Stereo files go through
+  the Stereo / Ambience / 3D modes as usual.
+- **Picture.** A player window shows the film, started late by exactly the speakers' total delay,
+  so lips and speech match even with Bluetooth speakers.
+- **Limits of the first version.** Files macOS can open (MP4, MOV, M4A and similar; not MKV; not
+  copy-protected streams). Play, pause, stop; no jumping around yet. While a file plays, other Mac
+  sounds use the normal output.

@@ -40,6 +40,7 @@ How AI agents build this, and where a person is needed.
 | 8 tap + output, 10 calibration | opus | opus | Core Audio, Swift 6 threading |
 | 9, 11, 12 | sonnet | sonnet | glue and UI on proven parts |
 | 11b 3D upmix | opus | opus | signal processing with subtle audible failure modes |
+| 13 file player | opus | opus | AVFoundation reader, host-time video sync, feeder threading |
 
 **What each agent receives:** this header through "File Structure", its own task, and the spec path. Nothing else. It works only in the files its task lists.
 
@@ -471,3 +472,36 @@ Negative real part of `Plr` (out-of-phase content) counts as ambient: use `φ = 
 - [ ] **Step 4: Agent checks:** all tests green; `--selftest` exits 0; a one-hour `--run-seconds 3600` soak with looping music ends with 0 underruns and `--selftest` still 0 afterwards.
 - [ ] **Step 5: 👂 Owner sitting 4:** switch the Onyx off and on mid-song — the others keep playing and it rejoins in sync; quit and relaunch restores everything; force-quit restores normal sound; the 5.1 test, if step 1 succeeded.
 - [ ] **Step 6:** Commit "app: hot-plug, persistence, menu bar".
+
+### Task 13: Built-in 5.1 file player
+
+Added 2026-12-12 at the owner's request ("get in audio sources with 5.1 sound and adapt it to the surround system"). macOS mixes every app down to the default output's channel count before the tap sees it, so discrete 5.1 cannot be captured without changing the system output (Task 12 step 1). A file the app opens itself has no such limit: its channels go straight to `engine_push_bed`.
+
+**Files:** Create `FilePlayer.swift`, `PlayerView.swift`; modify `AppModel.swift`, `SurroundApp.swift`
+
+**Interfaces — Produces:**
+```swift
+struct BedBlock { let stampNs: UInt64; let frames: Int }                       // pure schedule element
+enum FilePlayerError: Error { case noAudioTrack, unreadable(String), protected }
+final class FilePlayer: @unchecked Sendable {
+    init(url: URL, engineRate: Double) throws      // AVAssetReader → Float32, engineRate, 6 ch in order L R C LFE Ls Rs (kAudioChannelLayoutTag_MPEG_5_1_A); mono/stereo files → 2 ch
+    let channels: Int                              // 2 or 6 as delivered to the engine
+    let sourceChannels: Int                        // what the file has (1, 2, 6, 8 …)
+    let duration: Double
+    let hasVideo: Bool
+    func play(engine: OpaquePointer, startHostNs: UInt64, onEnd: @escaping @Sendable () -> Void)   // feeder thread; block k stamped startHostNs + k·10 ms, pushed ≥100 ms early
+    func pause(); func resume(startHostNs: UInt64); func stop()
+    var positionSeconds: Double { get }
+}
+```
+- Six-channel files use `engine_push_bed`; stereo files use `engine_push_stereo` (so the upmix modes still apply). Files with more than six channels are read with the 5.1 layout requested from AVFoundation (its own downmix).
+- While a file plays the model stops the system tap (as calibration does) and restarts it afterwards; outputs and the engine keep running. Master is faded down and up around the switch.
+- Video: an `AVPlayer` with `isMuted = true` in `PlayerView` (an `AVPlayerLayer` in a second window, `Window("Player", id: "player")`, launch-suppressed), started with `setRate(1, time: .zero, atHostTime:)` at `startHostNs + totalDelay` where totalDelay = `engine_base_ms()` + the largest (latency + added delay) + upmix latency for stereo files in 3D mode. This is what keeps lips and sound together. `automaticallyWaitsToMinimizeStalling = false`.
+- Pause stops the feeder and the video and fades the bed; resume re-stamps from a new start time. No seeking in this version (`// lean: no seek; add with reader.timeRange when wanted`).
+- Menu: "Open file…" (`NSOpenPanel`, movie and audio types). Headless: `--play-file <path> [--seconds N] [--plan] --speaker <uid>…` prints JSON `{ "sourceChannels", "channels", "duration", "speakers":[{ "uid", "peakOut", "underruns" }] }`.
+
+- [ ] **Step 1: Failing tests** — pure parts only: the block schedule (stamp of block k, latest push time, pause/resume re-stamping keeps position); total-delay arithmetic for the video start; a generated 6-channel test file (written by the test with `AVAudioFile`, 1 s, a different sine in each channel at 0.25) read back through `FilePlayer`'s reader gives 6 channels in bed order with each sine in its own channel (dominant frequency per channel) and nothing in the others; a stereo file gives 2 channels; a file with no audio track throws `noAudioTrack`.
+- [ ] **Step 2:** Implement.
+- [ ] **Step 3: Agent check (no microphone needed).** Generate `channel-id.caf`: 6 s, one second of 440 Hz at 0.25 in each bed channel in turn, silence elsewhere. Run `--play-file channel-id.caf --plan --speaker <dell> --speaker <macbook>` with `--volume` 0.05 for both: `sourceChannels` 6, both speakers `peakOut` > 0, underruns 0. Then a per-second variant (`--seconds 1` windows or a per-second peak list in the JSON) showing that with two speakers placed front-left and front-right, the L second is louder on the left speaker and the R second on the right.
+- [ ] **Step 4: 👂 (owner sitting 4):** play a 5.1 film file: speech from the front, effects around; lips match speech; pause and resume stay matched; a channel-identification file names each speaker correctly.
+- [ ] **Step 5:** Commit "app: built-in 5.1 file player".
