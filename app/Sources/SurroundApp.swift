@@ -41,11 +41,9 @@ struct SurroundApp: App {
         roomWindow
     }
 
-    // The Room window must open only from the menu. `Window` + defaultLaunchBehavior needs macOS 15,
-    // so use a WindowGroup whose empty external-event match stops it opening at launch (works on 14.2).
+    // Unique window, never opened at launch; "Open room…" is the only way in.
     @SceneBuilder private var roomWindow: some Scene {
-        WindowGroup("Room", id: "room") { SpeakerListView(model: model) }
-            .handlesExternalEvents(matching: [])
+        Window("Room", id: "room") { SpeakerListView(model: model) }
+            .defaultLaunchBehavior(.suppressed)
     }
 }
-
