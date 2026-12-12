@@ -13,10 +13,16 @@ impl Tracker {
     /// frames (positive = reading too far ahead). Returns a rate multiplier in 0.995..=1.005.
     /// Smooths the error (about 1 s) and ignores |smoothed error| < 0.25 frames (deadband).
     pub fn update(&mut self, error_frames: f64, block_seconds: f64) -> f64 {
-        self.smoothed += (error_frames - self.smoothed) * (1.0 - (-block_seconds / SMOOTH_S).exp());
-        let e = if self.smoothed.abs() < DEADBAND { 0.0 } else { self.smoothed };
-        self.integral = (self.integral + KI * e * block_seconds).clamp(-LIMIT, LIMIT);
-        (1.0 - KP * e - self.integral).clamp(1.0 - LIMIT, 1.0 + LIMIT)
+        // Bad input would poison the state with NaN for good; skip it and repeat the last answer.
+        if error_frames.is_finite() && block_seconds.is_finite() && block_seconds >= 0.0 {
+            self.smoothed += (error_frames - self.smoothed) * (1.0 - (-block_seconds / SMOOTH_S).exp());
+            self.integral = (self.integral + KI * self.deadbanded() * block_seconds).clamp(-LIMIT, LIMIT);
+        }
+        (1.0 - KP * self.deadbanded() - self.integral).clamp(1.0 - LIMIT, 1.0 + LIMIT)
+    }
+
+    fn deadbanded(&self) -> f64 {
+        if self.smoothed.abs() < DEADBAND { 0.0 } else { self.smoothed }
     }
 
     pub fn reset(&mut self) {
@@ -92,6 +98,21 @@ mod tests {
         let last = log.last().unwrap();
         assert!(tracker.smoothed.abs() < ms, "smoothed error {} frames", tracker.smoothed);
         assert!(last.error.abs() < ms, "true error {} frames", last.error);
+    }
+
+    #[test]
+    fn tracker_ignores_non_finite_input() {
+        let dt = BLOCK as f64 / RATE;
+        let bad = [(f64::NAN, dt), (f64::INFINITY, dt), (f64::NEG_INFINITY, dt), (5.0, f64::NAN), (5.0, f64::INFINITY), (5.0, -dt)];
+        for (error, secs) in bad {
+            let (mut hit, mut twin) = (Tracker::new(), Tracker::new());
+            for _ in 0..200 {
+                assert_eq!(hit.update(30.0, dt), twin.update(30.0, dt)); // move off the neutral state
+            }
+            let r = hit.update(error, secs);
+            assert!(r.is_finite() && (0.995..=1.005).contains(&r), "{error}, {secs} gave {r}");
+            assert_eq!(hit.update(10.0, dt), twin.update(10.0, dt), "{error}, {secs} changed state");
+        }
     }
 
     #[test]
