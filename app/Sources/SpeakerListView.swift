@@ -39,7 +39,7 @@ struct SpeakerListView: View {
                     .accessibilityLabel("Night")
                     .accessibilityValue(percent(model.settings.night))
             }
-            Text("Tames loud moments and trims bass.").font(.caption).foregroundStyle(.secondary)
+            Text("Evens out loud moments and softens bass.").font(.caption).foregroundStyle(.secondary)
         }
     }
 

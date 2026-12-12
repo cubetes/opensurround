@@ -81,10 +81,12 @@ struct ProblemsTests {
         #expect(Problems.meterFraction(peak: 1e-6) == 0)
     }
 
-    @Test func smoothingRisesAtOnceAndFallsTwentyDbASecond() {
-        #expect(Problems.smoothed(new: 0.9, previous: 0.2, seconds: 0.1) == 0.9)
-        #expect(abs(Problems.smoothed(new: 0, previous: 1, seconds: 1) - 0.6) < 1e-6)
-        #expect(Problems.smoothed(new: 0, previous: 0.1, seconds: 1) == 0)
+    @Test func holdRisesAtOnceAndFallsTwentyDbASecondAt15Hz() {
+        #expect(Problems.held(peak: 0.9, previous: 0.2) == 0.9)
+        var p: Float = 1
+        for _ in 0..<15 { p = Problems.held(peak: 0, previous: p) }   // one second of polls
+        #expect(abs(20 * log10f(p) + 20) < 0.05)
+        #expect(Problems.held(peak: 0, previous: 0) == 0)
     }
 
     @Test func whereTextReadsLikeAPerson() {

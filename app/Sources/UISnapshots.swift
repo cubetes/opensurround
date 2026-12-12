@@ -17,10 +17,6 @@ enum UISnapshots {
     /// A window that stays where it is put, so it can sit off every screen.
     private final class OffscreenWindow: NSWindow {
         override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
-        // Controls draw their active look only in the key window; this one is never really key (the app stays in the background).
-        override var isKeyWindow: Bool { true }
-        override var isMainWindow: Bool { true }
-        override var canBecomeKey: Bool { true }
     }
 
     /// `root` in a real window (its toolbar and inspector are real AppKit), drawn at 2x. `size` is the content size in points.
@@ -30,14 +26,12 @@ enum UISnapshots {
         host.sceneBridgingOptions = [.toolbars, .title]
         let window = OffscreenWindow(contentViewController: host)
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
-        NSApp.appearance = NSAppearance(named: appearance)   // some AppKit layers read the app's appearance, not the window's
+        window.isReleasedWhenClosed = false   // the `defer` below closes it; ARC owns it
         window.appearance = NSAppearance(named: appearance)
         host.view.appearance = NSAppearance(named: appearance)
         window.setContentSize(size)
         window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
         window.orderFrontRegardless()   // a window that was never ordered in lays out no toolbar
-        NSApp.activate()   // controls and the title bar draw their active look only in an active app's key window
-        window.makeKeyAndOrderFront(nil)
         defer { window.close() }
         for _ in 0..<6 {   // let SwiftUI settle: layout, toolbar items, inspector, first draw
             RunLoop.current.run(until: Date().addingTimeInterval(0.15))
@@ -55,8 +49,10 @@ enum UISnapshots {
 
     /// The sample room of design §7.2.
     static func sample() -> AppModel.SampleState {
+        var nextID: AudioDeviceID = 100   // fixed ids: the same sample every run
         func dev(_ uid: String, _ name: String, _ transport: UInt32) -> AudioDevice {
-            AudioDevice(id: AudioDeviceID(abs(uid.hashValue % 1000) + 1), uid: uid, name: name, outputChannels: 2, inputChannels: 0,
+            nextID += 1
+            return AudioDevice(id: nextID, uid: uid, name: name, outputChannels: 2, inputChannels: 0,
                         sampleRate: 48000, transport: transport, reportedLatencyMs: 90, inputLatencyMs: 0)
         }
         var s = AppModel.SampleState()

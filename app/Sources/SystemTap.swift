@@ -11,10 +11,29 @@ enum AudioError: LocalizedError {
         case .deviceGone(let name): return "\(name) isn’t connected."
         case .tooManySpeakers: return "Surround can play on up to 8 speakers. Untick one to add another."
         case .nothingPlaying: return "None of the chosen apps is playing."
-        case .osStatus(let status, let what):
-            Logger(subsystem: "local.surround", category: "audio").error("\(what, privacy: .public) (error \(status))")
-            return what
+        case .osStatus(_, let what): return what
         }
+    }
+
+    /// An OS call failed: log the code once, here, and carry the user's text.
+    static func failed(_ status: OSStatus, _ text: String) -> AudioError {
+        Logger(subsystem: "local.surround", category: "audio").error("\(text, privacy: .public) (error \(status))")
+        return .osStatus(status, text)
+    }
+
+    // Texts the user can read (design §6.5): plain words, the speaker's or microphone's name where there is one, a full stop.
+    static let listenFailed = "Surround couldn’t listen to your Mac’s sound. Try again."
+    static let soundSettings = "Surround can’t work with your Mac’s current sound settings. Try another output in System Settings › Sound, then try again."
+    static func speakerStart(_ name: String) -> String { "\(name) couldn’t start. Try switching it off and on." }
+    static func speakerFormat(_ name: String) -> String { "\(name) can’t play this way. Try another speaker." }
+    static func micFormat(_ name: String) -> String { "\(name) can’t be used as a microphone. Try another one." }
+    static func micOpen(_ name: String) -> String { "Surround couldn’t open \(name). Try another microphone." }
+    static func micStart(_ name: String) -> String { "\(name) couldn’t start. Try another microphone." }
+    static func micStop(_ name: String) -> String { "\(name) didn’t stop cleanly. Try again." }
+    /// Every text above and the fixed ones, for a test that checks their form.
+    static func allTexts(name: String) -> [String] {
+        [listenFailed, soundSettings, speakerStart(name), speakerFormat(name), micFormat(name), micOpen(name), micStart(name), micStop(name),
+         AudioError.deviceGone(name).errorDescription!, AudioError.tooManySpeakers.errorDescription!, AudioError.nothingPlaying.errorDescription!]
     }
 }
 
@@ -236,9 +255,9 @@ final class SystemTap: @unchecked Sendable {
         retained = unmanaged
         startNs = hostNanos(mach_absolute_time())
         var status = AudioDeviceCreateIOProcID(aggregateID, captureProc, unmanaged.toOpaque(), &procID)
-        guard status == noErr else { stop(); throw AudioError.osStatus(status, "Could not start capture") }
+        guard status == noErr else { stop(); throw AudioError.failed(status, AudioError.listenFailed) }
         status = AudioDeviceStart(aggregateID, procID)
-        guard status == noErr else { stop(); throw AudioError.osStatus(status, "Could not start capture") }
+        guard status == noErr else { stop(); throw AudioError.failed(status, AudioError.listenFailed) }
     }
 
     /// Stops and destroys the IOProc, then the aggregate, then the tap. Safe to call more than once.
@@ -278,12 +297,12 @@ final class SystemTap: @unchecked Sendable {
         description.isPrivate = true
         description.muteBehavior = .mutedWhenTapped   // only the tapped processes are silenced on the Mac's own output
         var status = AudioHardwareCreateProcessTap(description, &tapID)
-        guard status == noErr else { throw AudioError.osStatus(status, "Could not create the system audio tap") }
+        guard status == noErr else { throw AudioError.failed(status, AudioError.listenFailed) }
 
         guard let format = audioProperty(tapID, kAudioTapPropertyFormat, as: AudioStreamBasicDescription.self),
               format.mFormatFlags & kAudioFormatFlagIsFloat != 0, format.mBitsPerChannel == 32,
               format.mChannelsPerFrame == 2 else {
-            throw AudioError.osStatus(kAudioHardwareUnsupportedOperationError, "The system audio tap has an unexpected format")
+            throw AudioError.failed(kAudioHardwareUnsupportedOperationError, AudioError.soundSettings)
         }
 
         let aggregate: [String: Any] = [
@@ -295,9 +314,9 @@ final class SystemTap: @unchecked Sendable {
                                                kAudioSubTapDriftCompensationKey: true]],
         ]
         status = AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &aggregateID)
-        guard status == noErr else { throw AudioError.osStatus(status, "Could not create the capture device") }
+        guard status == noErr else { throw AudioError.failed(status, AudioError.listenFailed) }
         guard sampleRate > 0 else {
-            throw AudioError.osStatus(kAudioHardwareUnknownPropertyError, "Could not read the capture rate")
+            throw AudioError.failed(kAudioHardwareUnknownPropertyError, AudioError.soundSettings)
         }
     }
 
@@ -312,7 +331,7 @@ final class SystemTap: @unchecked Sendable {
         let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
                                                 UInt32(MemoryLayout<pid_t>.size), &pid, &size, &me)
         guard status == noErr, me != kAudioObjectUnknown else {
-            throw AudioError.osStatus(status, "Could not find Surround's own audio process")
+            throw AudioError.failed(status, AudioError.listenFailed)
         }
         return me
     }

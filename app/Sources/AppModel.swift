@@ -75,12 +75,13 @@ final class AppModel {
     nonisolated static let noSpeakerMessage = "Tick at least one speaker in the Room window."
     nonisolated static let disconnectedMessage = "Your speakers are disconnected."
     nonisolated static let wiredNeededMessage = "Game needs a wired speaker. Tick one, or choose another scene."
+    nonisolated static let wiredOnlyMessage = "Wired only is on. Tick a wired speaker or turn it off."   // the Custom scene's version
 
     /// Nothing to play on: the ticked speakers are all absent, all paused by the scene, or none is ticked.
-    nonisolated static func noSpeakerText(ticked: Set<String>, present: Set<String>, paused: Set<String> = []) -> String {
+    nonisolated static func noSpeakerText(ticked: Set<String>, present: Set<String>, paused: Set<String> = [], game: Bool = true) -> String {
         if !ticked.isEmpty && ticked.isDisjoint(with: present) { return disconnectedMessage }
         let there = ticked.intersection(present)
-        return !there.isEmpty && there.isSubset(of: paused) ? wiredNeededMessage : noSpeakerMessage
+        return !there.isEmpty && there.isSubset(of: paused) ? (game ? wiredNeededMessage : wiredOnlyMessage) : noSpeakerMessage
     }
 
     nonisolated static func waitingText(_ names: [String]) -> String { "Waiting for \(names.joined(separator: " or ")) to play." }
@@ -120,6 +121,8 @@ final class AppModel {
     @ObservationIgnored private var filePlayer: FilePlayer?    // the file feeding the engine
     @ObservationIgnored private var pendingFile: FilePlayer?   // opened, waiting for the source switch
     @ObservationIgnored private var fileSource = false         // capture is off for a file (playing, starting or ending)
+    @ObservationIgnored private var levelPeaks: [String: Float] = [:]   // held peaks behind `levels`
+    @ObservationIgnored private var startFailure: String?   // the last speaker start error; shown as a problem while `message` still equals it
     @ObservationIgnored private var masterHeld = false         // a source switch holds master at 0
     @ObservationIgnored private var sourceSwitch: Task<Void, Never>?   // the last queued switch; they run one at a time
     @ObservationIgnored private var playerWatch: Task<Void, Never>?
@@ -198,7 +201,7 @@ final class AppModel {
     var problems: [Problem] { allProblems.filter { !($0.severity == .info && dismissedInfos.contains($0.id)) } }
 
     private var allProblems: [Problem] {
-        let kind = Self.messageKind(message, hint: showsCaptureHint, waiting: waitingMessage, engineRunning: isRunning)
+        let kind = Self.messageKind(message, hint: showsCaptureHint, waiting: waitingMessage, engineRunning: isRunning, startFailure: startFailure)
         let present = Set(devices.map(\.uid))
         let list = Problems.problems(from: Problems.Inputs(
             running: settings.running, startFailure: kind.startFailure, noSpeaker: kind.noSpeaker, captureSilent: showsCaptureHint,
@@ -213,14 +216,16 @@ final class AppModel {
     var menuBarSymbol: String { Problems.menuBarSymbol(running: settings.running, problems: problems) }
 
     /// Sorts `message` into the problem it belongs to. The capture hint and the waiting text have their own places.
-    nonisolated static func messageKind(_ message: String?, hint: Bool, waiting: String?, engineRunning: Bool)
+    nonisolated static func messageKind(_ message: String?, hint: Bool, waiting: String?, engineRunning: Bool, startFailure: String? = nil)
         -> (startFailure: String?, noSpeaker: Problem.NoSpeakerReason?, notice: String?) {
         guard let message, !hint else { return (nil, nil, nil) }
         switch message {
         case noSpeakerMessage: return (nil, .nothingTicked, nil)
         case disconnectedMessage: return (nil, .allAbsent, nil)
         case wiredNeededMessage: return (nil, .wiredNeeded, nil)
-        default: return message == waiting || engineRunning ? (nil, nil, message) : (message, nil, nil)
+        case wiredOnlyMessage: return (nil, .wiredOnly, nil)
+        // A speaker that fails to start while others play is still a start failure (design §3.9), not a notice.
+        default: return message == startFailure || (message != waiting && !engineRunning) ? (message, nil, nil) : (nil, nil, message)
         }
     }
 
@@ -235,16 +240,16 @@ final class AppModel {
     func watchLevels(_ on: Bool) {
         levelWatchers = max(0, levelWatchers + (on ? 1 : -1))
         guard !isUnitTestHost else { return }
-        if levelWatchers == 0 { levelTask?.cancel(); levelTask = nil; levels = [:]; return }
+        if levelWatchers == 0 { levelTask?.cancel(); levelTask = nil; levels = [:]; levelPeaks = [:]; return }
         guard levelTask == nil else { return }
         levelTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(33))
+                try? await Task.sleep(for: .milliseconds(67))
                 guard let self, !Task.isCancelled else { return }
-                self.levels = self.outputs.mapValues {
-                    Problems.smoothed(new: Problems.meterFraction(peak: $0.context.lastBlockPeak),
-                                      previous: self.levels[$0.device.uid] ?? 0, seconds: 1.0 / 30)
+                self.levelPeaks = self.outputs.mapValues {
+                    Problems.held(peak: $0.context.lastBlockPeak, previous: self.levelPeaks[$0.device.uid] ?? 0)
                 }
+                self.levels = self.levelPeaks.mapValues(Problems.meterFraction)
             }
         }
     }
@@ -380,7 +385,10 @@ final class AppModel {
         }
     }
 
-    /// The same envelope as `runCalibration`: capture off, master 0, `calibrating` holds the mixing; every exit resumes it.
+    /// What the sync check's clicks need: plain stereo at full master (the `--selftest` setup).
+    nonisolated static let syncCheckSetup: (upmixMode: Int, master: Float) = (0, 1)
+
+    /// The same envelope as `runCalibration`: capture off, `calibrating` holds the mixing; every exit resumes it.
     private func runSyncCheck(engine: OpaquePointer) async {
         syncCheck = nil
         showsMicHint = false
@@ -402,6 +410,10 @@ final class AppModel {
         try? await Task.sleep(for: .milliseconds(50))
         tap?.stop()
         tap = nil
+        // The clicks go through the stereo push, which master scales and the 3D mode moves to the centre: set up as the command-line self-test does.
+        engine_set_upmix_mode(engine, UInt32(Self.syncCheckSetup.upmixMode))
+        engine_set_master(engine, Self.syncCheckSetup.master)
+        appliedUpmix = nil   // `syncMixing` sends the user's mode and master again at the end
         nonisolated(unsafe) let e = engine   // used by the check only; nothing frees it while `calibrating`
         do {
             let report = try await SelfTest.run(engine: e, captureRate: engineRate, mic: mic, speakers: speakers, progress: { _ in })
@@ -849,7 +861,7 @@ final class AppModel {
         guard settings.running, !isUnitTestHost else {
             clearFailure()
             stopAll()
-            if let m = message, [Self.noSpeakerMessage, Self.disconnectedMessage, Self.wiredNeededMessage].contains(m) { message = nil }
+            if let m = message, [Self.noSpeakerMessage, Self.disconnectedMessage, Self.wiredNeededMessage, Self.wiredOnlyMessage].contains(m) { message = nil }
             return
         }
         guard engine != nil else {
@@ -868,7 +880,7 @@ final class AppModel {
     }
 
     private var noSpeakerText: String {
-        Self.noSpeakerText(ticked: enabledUIDs(settings), present: Set(devices.map(\.uid)), paused: pausedByScene)
+        Self.noSpeakerText(ticked: enabledUIDs(settings), present: Set(devices.map(\.uid)), paused: pausedByScene, game: settings.scene == .game)
     }
 
     private func clearFailure() {
@@ -928,7 +940,7 @@ final class AppModel {
             let rate = tap?.sampleRate ?? Self.waitingRate
             guard let engine = engine_new(rate) else {
                 tap?.stop()
-                message = "Surround can’t work with your Mac’s current sound settings. Try another output in System Settings › Sound, then try again."
+                message = AudioError.soundSettings
                 return false
             }
             self.engine = engine
@@ -980,7 +992,7 @@ final class AppModel {
         for output in outputs.values { output.stop() }
         outputs = [:]
         playing = []
-        levels = [:]
+        levels = [:]; levelPeaks = [:]
         roles = [:]
         dropoutHistory = [:]
         dropoutsLastMinute = [:]
@@ -1047,11 +1059,17 @@ final class AppModel {
         for uid in plan.start {
             guard let device = wanted[uid] else { continue }
             do { outputs[uid] = try startOutput(engine: engine, device: device) }
-            catch { failure = "\(device.name): \(error.localizedDescription)"; message = failure }
+            catch { failure = Self.startFailureText(name: device.name, error: error); message = failure; startFailure = failure }
         }
         playing = Set(outputs.keys)
         syncMixing()
         return failure
+    }
+
+    /// A speaker's start error as the user reads it. Its own texts already name the speaker; "too many" does not.
+    nonisolated static func startFailureText(name: String, error: Error) -> String {
+        if case AudioError.tooManySpeakers = error { return "\(name): \(error.localizedDescription)" }
+        return error.localizedDescription
     }
 
     /// Set every running speaker's delay, tone and matrix, and the surround level. One speaker's latency or nudge moves all the others' delays.

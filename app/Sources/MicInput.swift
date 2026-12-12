@@ -89,7 +89,7 @@ final class MicInput: @unchecked Sendable {
         for stream in streams {
             guard let f = audioProperty(stream, kAudioStreamPropertyVirtualFormat, as: AudioStreamBasicDescription.self),
                   f.mFormatFlags & kAudioFormatFlagIsFloat != 0, f.mBitsPerChannel == 32 else {
-                throw AudioError.osStatus(kAudioDeviceUnsupportedFormatError, "\(device.name) does not give 32-bit float audio")
+                throw AudioError.failed(kAudioDeviceUnsupportedFormatError, AudioError.micFormat(device.name))
             }
         }
         self.device = device
@@ -104,10 +104,10 @@ final class MicInput: @unchecked Sendable {
         var status = AudioDeviceCreateIOProcID(device.id, micProc, retained.toOpaque(), &procID)
         guard status == noErr, let procID else {
             retained.release()
-            throw AudioError.osStatus(status, "Could not open \(device.name)")
+            throw AudioError.failed(status, AudioError.micOpen(device.name))
         }
         status = AudioDeviceStart(device.id, procID)
-        var failure: Error? = status == noErr ? nil : AudioError.osStatus(status, "Could not start \(device.name)")
+        var failure: Error? = status == noErr ? nil : AudioError.failed(status, AudioError.micStart(device.name))
         if failure == nil {
             do { try await Task.sleep(for: .seconds(seconds)) } catch { failure = error }
         }
@@ -115,7 +115,7 @@ final class MicInput: @unchecked Sendable {
         let destroyStatus = AudioDeviceDestroyIOProcID(device.id, procID)
         // lean: a failed stop/destroy leaks the context, as the IOProc may live on. Revisit if such failures are ever seen.
         guard stopStatus == noErr, destroyStatus == noErr else {
-            throw failure ?? AudioError.osStatus(stopStatus != noErr ? stopStatus : destroyStatus, "Could not stop \(device.name)")
+            throw failure ?? AudioError.failed(stopStatus != noErr ? stopStatus : destroyStatus, AudioError.micStop(device.name))
         }
         defer { retained.release() }
         if let failure { throw failure }

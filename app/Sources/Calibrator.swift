@@ -20,6 +20,16 @@ enum CalibrationError: LocalizedError {
         case .lateFeed: "It couldn’t play the test sound in time. Close heavy apps and try again."
         }
     }
+
+    /// What `--calibrate` and `--selftest` print on stderr: unchanged since before the interface work (design §6.4).
+    var cliText: String {
+        switch self {
+        case .silentMicrophone: "The microphone recorded only silence. Allow microphone access in System Settings, or pick another microphone."
+        case .droppedAudio: "The microphone dropped audio — try again."
+        case .noUsableAudio: "The microphone gave no usable audio — try another microphone."
+        case .lateFeed: "The test sound could not be prepared in time — try again."
+        }
+    }
 }
 
 /// Where a calibration run is. `playing` and `measuring` carry the index into the run's speaker list.

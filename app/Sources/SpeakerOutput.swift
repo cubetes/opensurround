@@ -130,10 +130,10 @@ final class SpeakerOutput: @unchecked Sendable {
         let unmanaged = Unmanaged.passRetained(context)
         retained = unmanaged
         var status = AudioDeviceCreateIOProcID(device.id, outputProc, unmanaged.toOpaque(), &procID)
-        guard status == noErr, let procID else { stop(); throw AudioError.osStatus(status, "\(device.name) couldn’t start. Try switching it off and on.") }
+        guard status == noErr, let procID else { stop(); throw AudioError.failed(status, AudioError.speakerStart(device.name)) }
         inputDisabled = disableInputs(procID)
         status = AudioDeviceStart(device.id, procID)
-        guard status == noErr else { stop(); throw AudioError.osStatus(status, "\(device.name) couldn’t start. Try switching it off and on.") }
+        guard status == noErr else { stop(); throw AudioError.failed(status, AudioError.speakerStart(device.name)) }
     }
 
     /// Stops and destroys the IOProc, then frees the engine slot. Safe to call more than once.
@@ -190,7 +190,7 @@ final class SpeakerOutput: @unchecked Sendable {
         for stream in streams {
             guard let f = audioProperty(stream, kAudioStreamPropertyVirtualFormat, as: AudioStreamBasicDescription.self),
                   f.mFormatFlags & kAudioFormatFlagIsFloat != 0, f.mBitsPerChannel == 32 else {
-                throw AudioError.osStatus(kAudioDeviceUnsupportedFormatError, "\(device.name) does not take 32-bit float audio")
+                throw AudioError.failed(kAudioDeviceUnsupportedFormatError, AudioError.speakerFormat(device.name))
             }
         }
     }

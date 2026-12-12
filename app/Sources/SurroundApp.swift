@@ -158,11 +158,11 @@ enum Launcher {
             }, "maxMutualOffsetMs": rounded(report.maxMutualOffsetMs)])
             return report.passed ? 0 : 1
         } catch CalibrationError.silentMicrophone {
-            return fail(CalibrationError.silentMicrophone.localizedDescription, 2)
+            return fail(CalibrationError.silentMicrophone.cliText, 2)
         } catch is CancellationError {
             return fail("stopped.")
         } catch {
-            return fail(error.localizedDescription)
+            return fail((error as? CalibrationError)?.cliText ?? error.localizedDescription)
         }
     }
 
@@ -426,7 +426,7 @@ struct SurroundApp: App {
                 }
                 ScenePicker(model: model)
                 if model.settings.scene == .night {
-                    Text("Tames loud moments and trims bass.").font(.caption).foregroundStyle(.secondary)
+                    Text("Evens out loud moments and softens bass.").font(.caption).foregroundStyle(.secondary)
                 }
                 if let total = model.totalDelayMs {
                     let text = "\(Int(total.rounded())) ms"

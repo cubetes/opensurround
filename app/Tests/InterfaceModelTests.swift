@@ -49,8 +49,8 @@ struct InterfaceModelTests {
     }
 
     @Test func messagesSortIntoTheirProblem() {
-        func k(_ m: String?, hint: Bool = false, waiting: String? = nil, running: Bool = true) -> (String?, Problem.NoSpeakerReason?, String?) {
-            let r = AppModel.messageKind(m, hint: hint, waiting: waiting, engineRunning: running)
+        func k(_ m: String?, hint: Bool = false, waiting: String? = nil, running: Bool = true, failed: String? = nil) -> (String?, Problem.NoSpeakerReason?, String?) {
+            let r = AppModel.messageKind(m, hint: hint, waiting: waiting, engineRunning: running, startFailure: failed)
             return (r.startFailure, r.noSpeaker, r.notice)
         }
         #expect(k(nil) == (nil, nil, nil))
@@ -60,6 +60,9 @@ struct InterfaceModelTests {
         #expect(k(AppModel.wiredNeededMessage) == (nil, .wiredNeeded, nil))
         #expect(k("Waiting for Spotify to play.", waiting: "Waiting for Spotify to play.") == (nil, nil, "Waiting for Spotify to play."))
         #expect(k("Dell couldn’t start.", running: false) == ("Dell couldn’t start.", nil, nil))
+        #expect(k(AppModel.wiredOnlyMessage) == (nil, .wiredOnly, nil))
+        // one speaker failing to start while the others play is a start failure, not a notice (design §3.9)
+        #expect(k("Dell couldn’t start.", running: true, failed: "Dell couldn’t start.") == ("Dell couldn’t start.", nil, nil))
         #expect(k("Stop the file before lining up the speakers.", running: true) == (nil, nil, "Stop the file before lining up the speakers."))
     }
 
@@ -128,6 +131,36 @@ struct InterfaceModelTests {
         #expect(AudioError.deviceGone("Dell").errorDescription == "Dell isn’t connected.")
         #expect(AudioError.osStatus(-1, "Dell couldn’t start. Try switching it off and on.").errorDescription == "Dell couldn’t start. Try switching it off and on.")
         #expect(Problem.captureSilent.copy(popover: true, name: { $0 }, wireless: { _ in false }).body == AppModel.captureHint)
+    }
+
+    @Test func aSpeakerThatFailsToStartNamesItOnce() {
+        let name = "Dell U2724DE"
+        let own = AudioError.osStatus(-1, AudioError.speakerStart(name))
+        let text = AppModel.startFailureText(name: name, error: own)
+        #expect(text == "Dell U2724DE couldn’t start. Try switching it off and on.")
+        #expect(AppModel.startFailureText(name: name, error: AudioError.tooManySpeakers).hasPrefix("\(name): Surround can play"))
+        #expect(AppModel.startFailureText(name: name, error: AudioError.deviceGone(name)) == "Dell U2724DE isn’t connected.")
+    }
+
+    @Test func everyAudioErrorTextIsPlainAndEndsWithAFullStop() {
+        for t in AudioError.allTexts(name: "Dell") {
+            #expect(t.hasSuffix("."), "\(t)")
+            #expect(!t.lowercased().contains("tap") && !t.lowercased().contains("error") && !t.contains("0x"), "\(t)")
+        }
+    }
+
+    @Test func syncCheckPlaysPlainStereoAtFullMaster() {
+        #expect(AppModel.syncCheckSetup.upmixMode == 0 && AppModel.syncCheckSetup.master == 1)   // as `--selftest`; the run itself needs hardware
+    }
+
+    @Test func customSceneWiredOnlyTextDoesNotSayGame() {
+        #expect(AppModel.noSpeakerText(ticked: ["bt"], present: ["bt"], paused: ["bt"], game: false) == "Wired only is on. Tick a wired speaker or turn it off.")
+        #expect(Problem.noSpeaker(.wiredOnly).copy(popover: true, name: { $0 }, wireless: { _ in false }).body == AppModel.wiredOnlyMessage)
+    }
+
+    @Test func commandLineKeepsItsOldCalibrationWording() {
+        #expect(CalibrationError.silentMicrophone.cliText == "The microphone recorded only silence. Allow microphone access in System Settings, or pick another microphone.")
+        #expect(CalibrationError.lateFeed.cliText == "The test sound could not be prepared in time — try again.")
     }
 
     @Test func wirelessTransportsAreBluetoothAndAirPlayOnly() {

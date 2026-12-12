@@ -23,7 +23,7 @@ enum ProblemButton: Equatable {
 /// One thing the user should know about. `Problems.problems(from:)` lists them in the order of the design's table;
 /// the first one a window shows is the banner.
 enum Problem: Equatable {
-    enum NoSpeakerReason: Equatable { case nothingTicked, allAbsent, wiredNeeded }
+    enum NoSpeakerReason: Equatable { case nothingTicked, allAbsent, wiredNeeded, wiredOnly }
 
     case startFailed(String)
     case noSpeaker(NoSpeakerReason)
@@ -91,6 +91,8 @@ enum Problem: Equatable {
             return Copy(title: "No speakers playing", body: AppModel.disconnectedMessage, button: nil)
         case .noSpeaker(.wiredNeeded):
             return Copy(title: "No speakers playing", body: AppModel.wiredNeededMessage, button: nil)
+        case .noSpeaker(.wiredOnly):
+            return Copy(title: "No speakers playing", body: AppModel.wiredOnlyMessage, button: nil)
         case .captureSilent:
             return Copy(title: "No sound is reaching Surround",
                         body: AppModel.captureHint,
@@ -281,8 +283,8 @@ enum Problems {
         return min(max((20 * log10f(peak) + 50) / 50, 0), 1)
     }
 
-    /// Instant rise, fall of 20 dB a second (0.4 of the scale).
-    static func smoothed(new: Float, previous: Float, seconds: Float) -> Float { max(new, previous - 0.4 * seconds) }
+    /// The meter's hold at 15 Hz (design §6.3): instant rise, then 0.858 a step, which is 20 dB a second.
+    static func held(peak: Float, previous: Float) -> Float { max(peak, previous * 0.858) }
 
     // MARK: where and what
 
