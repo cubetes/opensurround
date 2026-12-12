@@ -198,7 +198,7 @@ struct RoomPlanView: View {
 
     var body: some View {
         GeometryReader { geo in plan(in: geo.size) }
-            .onChange(of: focus) { _, id in if let id { selection = id == Settings.listenerID ? nil : id } }   // focus follows selection
+            .onChange(of: focus) { _, id in if let id, id != Settings.listenerID { selection = id } }   // focus follows selection; the window's automatic first focus on the listener must not clear it
             .onChange(of: focusRequest) { _, id in if let id { focus = id; focusRequest = nil } }
             .onChange(of: gestureActive) { _, active in if !active { dragEnded() } }   // a cancelled drag still lands and registers its undo
     }

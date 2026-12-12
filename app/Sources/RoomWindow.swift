@@ -284,7 +284,6 @@ struct RoomWindow: View {
         }
         .frame(minHeight: on ? 44 : 28)
         .opacity(r.connected ? 1 : 0.6)
-        .tag(r.uid)
         .contextMenu {
             Button("Show Details") { selection = r.uid; inspectorShown = true }
             if on { Button("Stop Using") { setUsed(r.uid, false) } }

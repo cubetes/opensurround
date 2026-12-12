@@ -203,7 +203,7 @@ struct ProblemBanner: View {
                 if compact { button.padding(.top, 4) }
             }
             .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)   // a floor: asked for its minimum size, the text would wrap one word per line and the window would demand ~1800 pt of height
             if !compact { button }
             if let onClose {
                 Button(action: onClose) { Image(systemName: "xmark").frame(minWidth: 24, minHeight: 24).contentShape(Rectangle()) }
