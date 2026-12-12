@@ -15,7 +15,8 @@ final class AppModel {
                 return
             }
             if settings.matchTone != oldValue.matchTone {   // the trims follow the switch; the write comes back here and syncs
-                let trimmed = Self.retrimmed(settings)
+                holdEq(delayMs: Self.eqDelayMs(wasOn: oldValue.matchTone, isOn: settings.matchTone, mixTotalMs: mixTotalMs))
+                let trimmed = Self.retrimmed(settings, among: Set(outputs.keys))
                 if trimmed != settings { settings = trimmed; return }
             }
             // Slider drags (volume, nudge) only retune running speakers; ticks and running rebuild.
@@ -80,6 +81,9 @@ final class AppModel {
     @ObservationIgnored private var waitingMessage: String?       // `message` while the chosen apps are not playing
     @ObservationIgnored private var processDebounce: Task<Void, Never>?
     @ObservationIgnored private var calibrationTask: Task<Void, Never>?
+    @ObservationIgnored private var eqHeld = false             // tone correction stays on for a moment after matching is switched off
+    @ObservationIgnored private var eqHold: Task<Void, Never>?
+    @ObservationIgnored private var toneAtCalibrationStart = true
     @ObservationIgnored private var appliedUpmix: Int?   // last mode sent to this engine; nil = none yet
     @ObservationIgnored private var filePlayer: FilePlayer?    // the file feeding the engine
     @ObservationIgnored private var pendingFile: FilePlayer?   // opened, waiting for the source switch
@@ -151,6 +155,8 @@ final class AppModel {
         guard let mic = microphone else { calibrationStatus = "No microphone found."; return }
         guard self.engine == engine, !outputs.isEmpty else { return }   // stopped while asking
         calibrating = true
+        holdEq(delayMs: 0)
+        toneAtCalibrationStart = settings.matchTone
         calibrationStatus = "Getting ready…"
         let speakers = outputs.map { (uid: $0.key, slot: $0.value.slot) }
         silenceWatch?.cancel()
@@ -181,6 +187,10 @@ final class AppModel {
     private func finishCalibration(engine: OpaquePointer) {
         resumeCapture(engine: engine)
         calibrating = false
+        if settings.matchTone != toneAtCalibrationStart {   // the switch was flipped during the run (its didSet did nothing)
+            let trimmed = Self.retrimmed(settings, among: Set(outputs.keys))
+            if trimmed != settings { settings = trimmed }
+        }
         devicesChanged()   // a missing or mismatched tap restarts everything here
     }
 
@@ -194,31 +204,65 @@ final class AppModel {
 
     /// Heard speakers get their latency, levels, tone and trim; the others keep their old values.
     private func store(_ results: [CalibrationResult]) {
+        notHeard.formUnion(results.filter { $0.latencyMs == nil }.map(\.uid))
+        settings = Self.applying(results, to: settings)
+    }
+
+    /// `settings` with a run's results stored. A heard speaker without band data (`tone == nil`) has no fresh mid level:
+    /// its old one is dropped so the fresh sweep level is used; its old cuts and their loss are kept.
+    // lean: an unheard speaker keeps a curve matched to an older target; clear it if it sounds off after a partial calibration.
+    nonisolated static func applying(_ results: [CalibrationResult], to settings: Settings) -> Settings {
         var s = settings
+        var heard = Set<String>()
         for r in results {
-            guard let ms = r.latencyMs else { notHeard.insert(r.uid); continue }
+            guard let ms = r.latencyMs else { continue }
+            heard.insert(r.uid)
             s.speakers[r.uid, default: SpeakerSettings()].measuredLatencyMs = ms
             if let level = r.levelDb { s.speakers[r.uid, default: SpeakerSettings()].measuredLevelDb = level }
-            if let t = r.tone {   // a speaker without band data keeps its old tone
+            if let t = r.tone {
                 s.speakers[r.uid, default: SpeakerSettings()].eqDb = t.eqDb
                 s.speakers[r.uid, default: SpeakerSettings()].midLevelDb = t.midLevelDb
                 s.speakers[r.uid, default: SpeakerSettings()].toneLossDb = t.lossDb
+            } else {
+                s.speakers[r.uid, default: SpeakerSettings()].midLevelDb = nil
             }
         }
-        settings = Self.retrimmed(s)
+        return retrimmed(s, among: heard)
     }
 
-    /// Loudness trims from the stored levels (mid-band level, less the tone cuts when matching is on) of the ticked speakers.
-    nonisolated static func retrimmed(_ settings: Settings) -> Settings {
+    /// Loudness trims (mid-band level, less the tone cuts when matching is on) balanced among the speakers in `among`
+    /// that have a stored level; every other speaker keeps its trim.
+    // lean: speakers present may hold levels from different runs; recalibrate all in one run if balance is off
+    nonisolated static func retrimmed(_ settings: Settings, among: Set<String>) -> Settings {
         var s = settings
         var levels: [String: Float] = [:]
-        for (uid, sp) in s.speakers where sp.enabled {
+        for (uid, sp) in s.speakers where among.contains(uid) {
             if let l = Calibrator.trimLevel(measured: sp.measuredLevelDb, mid: sp.midLevelDb, loss: sp.toneLossDb, matchTone: s.matchTone) {
                 levels[uid] = l
             }
         }
         for (uid, t) in Calibrator.trimsDb(levels: levels) { s.speakers[uid]?.trimDb = t }
         return s
+    }
+
+    /// Switching tone matching off takes the cuts away at once, but the new trims reach the sound only after the slot's
+    /// delay: hold the cuts that long so a speaker does not swell. Everything else applies at once.
+    nonisolated static func eqDelayMs(wasOn: Bool, isOn: Bool, mixTotalMs: Double) -> Double {
+        wasOn && !isOn && mixTotalMs.isFinite ? max(mixTotalMs, 0) : 0
+    }
+
+    /// Keeps the tone cuts applied for `delayMs` more (0 = release now); replaces any hold running.
+    private func holdEq(delayMs: Double) {
+        eqHold?.cancel()
+        eqHold = nil
+        eqHeld = delayMs > 0
+        guard eqHeld else { return }
+        eqHold = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(delayMs.rounded(.up))))
+            guard !Task.isCancelled, let self else { return }
+            eqHeld = false
+            syncMixing()
+        }
     }
 
     // MARK: file player
@@ -692,6 +736,7 @@ final class AppModel {
 
     /// Order matters: capture, then outputs, then the engine they use.
     private func stopAll() {
+        holdEq(delayMs: 0)
         silenceWatch?.cancel()
         silenceWatch = nil
         underrunWatch?.cancel()
@@ -753,6 +798,8 @@ final class AppModel {
             do { outputs[uid] = try startOutput(engine: engine, device: device) }
             catch { failure = "\(device.name): \(error.localizedDescription)"; message = failure }
         }
+        let trimmed = Self.retrimmed(settings, among: Set(outputs.keys))   // a speaker added or removed changes the balance
+        if trimmed != settings { settings = trimmed }
         syncMixing()
         return failure
     }
@@ -769,7 +816,7 @@ final class AppModel {
             let (s, output) = running[i]
             return (slot: output.slot, latencyMs: Double(s.measuredLatencyMs ?? Float(output.device.reportedLatencyMs)),
                     nudgeMs: Double(s.nudgeMs), matrix: mix.matrices[i])
-        }, eqDb: running.map { settings.matchTone ? $0.s.eqDb : SpeakerSettings.flatEq })
+        }, eqDb: running.map { settings.matchTone || eqHeld ? $0.s.eqDb : SpeakerSettings.flatEq })
         if appliedUpmix != settings.upmixMode {
             engine_set_upmix_mode(engine, UInt32(settings.upmixMode))
             appliedUpmix = settings.upmixMode

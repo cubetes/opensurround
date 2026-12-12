@@ -72,6 +72,7 @@ struct Calibrator {
     /// The engine's sweep is 0.8 s long.
     static let sweepNs: UInt64 = 8 * second / 10
 
+    // lean: latency above about 1.1 s spills into the next speaker's window; lengthen the slot if AirPlay-class speakers are added.
     /// Where to look for a sweep that leaves at `departureNs`: 0.1 s before to 1.9 s after. The whole 0.8 s sweep must
     /// fit, so latencies up to 1.1 s are measurable (a slower speaker counts as not heard); the next sweep leaves 2 s
     /// after, never inside the window. The 0.1 s lead is also the noise the band measurement listens to first.
@@ -188,11 +189,13 @@ struct Calibrator {
         return tones
     }
 
-    /// The level loudness trims start from: the mid-band level, minus what tone matching cuts from it when it is on;
-    /// the sweep's own level where the mid band is unknown.
+    /// The level loudness trims start from: the mid-band level, minus what tone matching cuts from it when it is on.
+    /// Where the mid band is unknown (or stale: a speaker heard without band data), the sweep's own level, still less
+    /// the kept cuts when matching is on.
     static func trimLevel(measured: Float?, mid: Float?, loss: Float?, matchTone: Bool) -> Float? {
-        guard let mid, mid.isFinite else { return measured }
-        return matchTone ? mid + min(loss ?? 0, 0) : mid
+        let cut = matchTone ? min(loss ?? 0, 0) : 0
+        if let mid, mid.isFinite { return mid + cut }
+        return measured.map { $0 + cut }
     }
 
     /// Feeder block `k` (`buffer.count / 2` frames, stereo): its stamp, the latest host time it may be pushed, and

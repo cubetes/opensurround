@@ -23,6 +23,10 @@ enum Launcher {
             }
             let eqs = Dictionary(eqArgs.compactMap { $0 }.map { ($0.uid, $0.gains) }, uniquingKeysWith: { _, last in last })
             let uids = args.indices.dropLast().filter { args[$0] == "--speaker" }.map { args[$0 + 1] }
+            if args.last == "--eq" || eqs.keys.contains(where: { !uids.contains($0) }) {
+                FileHandle.standardError.write(Data("Surround: --eq needs a value, and a UID that is also given with --speaker.\n".utf8))
+                exit(1)
+            }
             let nudges = pairs("--nudge", in: args), volumes = pairs("--volume", in: args)
             guard let nudges, let volumes else {
                 FileHandle.standardError.write(Data("Surround: --nudge and --volume take <uid>=<finite number>.\n".utf8))
@@ -48,7 +52,7 @@ enum Launcher {
         withExtendedLifetime(sources) { SurroundApp.main() }
     }
 
-    /// Agent check: `--calibrate [--mic <uid>] --speaker <uid>... [--repeat N] [--plan]` prints one JSON line per run
+    /// Agent check: `--calibrate [--mic <uid>] --speaker <uid>... [--repeat N] [--plan] [--no-match-tone]` prints one JSON line per run
     /// (per speaker latency, level, `bandDb`, `eqDb`, `midLevelDb`, `toneLossDb`; and `matchTone`);
     /// `--selftest` calibrates once, then plays through the aligned path and prints the self-test JSON line;
     /// with `--plan` the speakers sit on the room plan's default circle and play its steered 5.1 mix.
@@ -63,6 +67,7 @@ enum Launcher {
         let log: @Sendable (String) -> Void = { FileHandle.standardError.write(Data("\($0)\n".utf8)) }
         func values(_ flag: String) -> [String] { args.indices.dropLast().filter { args[$0] == flag }.map { args[$0 + 1] } }
         let uids = values("--speaker")
+        let matchTone = !args.contains("--no-match-tone")   // reported with the run; off reports flat curves
         let repeats = values("--repeat").last.map { Int($0) ?? 0 } ?? 1
         guard !uids.isEmpty, repeats > 0 else {
             return fail("usage: Surround --calibrate|--selftest [--mic <uid>] --speaker <uid>... [--repeat N]")
@@ -121,9 +126,9 @@ enum Launcher {
                 results = try await Calibrator.run(engine: engine, captureRate: rate, mic: mic, speakers: speakers, progress: log)
                 allHeard = allHeard && results.allSatisfy { $0.latencyMs != nil }
                 func list(_ v: [Float]?) -> Any { v.map { $0.map { $0.isFinite ? rounded(Double($0)) : NSNull() } } ?? NSNull() }
-                json(["run": run, "mic": mic.uid, "matchTone": Settings().matchTone, "speakers": results.map {
+                json(["run": run, "mic": mic.uid, "matchTone": matchTone, "speakers": results.map {
                     ["uid": $0.uid, "latencyMs": rounded($0.latencyMs.map(Double.init)), "levelDb": rounded($0.levelDb.map(Double.init)),
-                     "bandDb": list($0.bandDb), "eqDb": list($0.tone?.eqDb ?? SpeakerSettings.flatEq),
+                     "bandDb": list($0.bandDb), "eqDb": list(matchTone ? $0.tone?.eqDb ?? SpeakerSettings.flatEq : SpeakerSettings.flatEq),
                      "midLevelDb": rounded($0.tone?.midLevelDb.map(Double.init)), "toneLossDb": rounded($0.tone.map { Double($0.lossDb) })]
                 }])
             }

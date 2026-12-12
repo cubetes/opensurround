@@ -583,7 +583,10 @@ struct ToneMatchingTests {
         // On: mid + loss. Off: mid. Unknown mid (NaN or nil): the sweep's own level, whatever the switch.
         #expect(Calibrator.trimLevel(measured: -20, mid: -22, loss: -3, matchTone: true) == -25)
         #expect(Calibrator.trimLevel(measured: -20, mid: -22, loss: -3, matchTone: false) == -22)
-        #expect(Calibrator.trimLevel(measured: -20, mid: .nan, loss: -3, matchTone: true) == -20)
+        // Unknown mid: the fresh sweep level, less the kept cuts only while matching is on (was: no cuts added).
+        #expect(Calibrator.trimLevel(measured: -20, mid: .nan, loss: -3, matchTone: true) == -23)
+        #expect(Calibrator.trimLevel(measured: -20, mid: nil, loss: -3, matchTone: true) == -23)
+        #expect(Calibrator.trimLevel(measured: -20, mid: nil, loss: -3, matchTone: false) == -20)
         #expect(Calibrator.trimLevel(measured: -20, mid: nil, loss: nil, matchTone: false) == -20)
         #expect(Calibrator.trimLevel(measured: nil, mid: nil, loss: nil, matchTone: true) == nil)
         #expect(Calibrator.trimLevel(measured: nil, mid: -22, loss: nil, matchTone: true) == -22)   // no loss stored: none
@@ -596,12 +599,50 @@ struct ToneMatchingTests {
         s.speakers["b"] = SpeakerSettings(enabled: true, measuredLevelDb: -20, midLevelDb: -20, toneLossDb: -6)
         s.speakers["c"] = SpeakerSettings(enabled: true)                       // never calibrated: untouched
         s.speakers["d"] = SpeakerSettings(enabled: false, measuredLevelDb: -50)   // not ticked: not part of the balance
-        let on = AppModel.retrimmed(s)
+        let on = AppModel.retrimmed(s, among: ["a", "b", "c"])
         #expect(on.speakers["a"]?.trimDb == -6 && on.speakers["b"]?.trimDb == 0)   // b is 6 dB quieter once cut, so a is cut to match
         #expect(on.speakers["c"]?.trimDb == nil && on.speakers["d"]?.trimDb == nil)
         s.matchTone = false
-        let off = AppModel.retrimmed(s)
+        let off = AppModel.retrimmed(s, among: ["a", "b", "c"])
         #expect(off.speakers["a"]?.trimDb == 0 && off.speakers["b"]?.trimDb == 0)
+    }
+
+    @Test func absentSpeakersDoNotChangeTheBalance() {
+        var s = Settings()
+        s.speakers["a"] = SpeakerSettings(enabled: true, trimDb: -1, measuredLevelDb: -20, midLevelDb: -20, toneLossDb: 0)
+        s.speakers["b"] = SpeakerSettings(enabled: true, measuredLevelDb: -23, midLevelDb: -23, toneLossDb: 0)
+        s.speakers["gone"] = SpeakerSettings(enabled: true, trimDb: -9, measuredLevelDb: -40, midLevelDb: -40, toneLossDb: 0)
+        let present = AppModel.retrimmed(s, among: ["a", "b"])
+        #expect(present.speakers["a"]?.trimDb == -3 && present.speakers["b"]?.trimDb == 0)   // "gone" at -40 does not count
+        #expect(present.speakers["gone"]?.trimDb == -9)                                      // and keeps its trim
+        // Unticking b (its output stops): a is re-trimmed alone, so it needs no cut.
+        s.speakers["b"]?.enabled = false
+        #expect(AppModel.retrimmed(s, among: ["a"]).speakers["a"]?.trimDb == 0)
+    }
+
+    @Test func aHeardSpeakerWithoutBandDataUsesItsFreshLevel() {
+        var s = Settings()
+        s.speakers["a"] = SpeakerSettings(enabled: true, eqDb: [0, 0, 0, 0, 0, 0, -4, -4, 0, 0], measuredLevelDb: -10,
+                                          midLevelDb: -10, toneLossDb: -2)
+        s.speakers["b"] = SpeakerSettings(enabled: true, trimDb: -5, measuredLevelDb: -30, midLevelDb: -30, toneLossDb: 0)
+        // This run: a heard at -18 with no band data; b not heard.
+        let out = AppModel.applying([CalibrationResult(uid: "a", latencyMs: 10, levelDb: -18),
+                                     CalibrationResult(uid: "b", latencyMs: nil, levelDb: nil)], to: s)
+        let a = out.speakers["a"]!
+        #expect(a.midLevelDb == nil && a.measuredLevelDb == -18 && a.toneLossDb == -2 && a.eqDb == s.speakers["a"]!.eqDb)
+        #expect(a.measuredLatencyMs == 10)
+        #expect(out.speakers["b"] == s.speakers["b"])   // not heard: untouched, trim included
+        #expect(a.trimDb == 0)                           // balanced among heard speakers only (itself)
+        // The level that counts is the fresh one plus the kept cuts.
+        #expect(Calibrator.trimLevel(measured: a.measuredLevelDb, mid: a.midLevelDb, loss: a.toneLossDb, matchTone: true) == -20)
+    }
+
+    @Test func switchingOffHoldsTheCutsUntilTheTrimsArrive() {
+        #expect(AppModel.eqDelayMs(wasOn: true, isOn: false, mixTotalMs: 180) == 180)
+        #expect(AppModel.eqDelayMs(wasOn: false, isOn: true, mixTotalMs: 180) == 0)
+        #expect(AppModel.eqDelayMs(wasOn: true, isOn: true, mixTotalMs: 180) == 0)
+        #expect(AppModel.eqDelayMs(wasOn: true, isOn: false, mixTotalMs: -5) == 0)
+        #expect(AppModel.eqDelayMs(wasOn: true, isOn: false, mixTotalMs: .nan) == 0)
     }
 
     @Test func matchesSpeakersThatHaveBandData() {
