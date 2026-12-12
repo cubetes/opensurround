@@ -621,11 +621,16 @@ impl Engine {
         }
         st.rs.read(&s.ring, ratio, out);
         let mut bad = !st.rs.pos.is_finite();
-        for f in out.chunks_exact_mut(2) {
-            st.gain = (st.gain + st.step).clamp(0.0, 1.0);
-            for v in f.iter_mut() {
-                bad |= !v.is_finite();
-                *v *= st.gain;
+        if st.gain == 1.0 && st.step >= 0.0 {
+            // Fully up and not fading out: the gain stays 1 all block, and × 1 changes nothing.
+            bad |= out[..2 * frames].iter().any(|v| !v.is_finite());
+        } else {
+            for f in out.chunks_exact_mut(2) {
+                st.gain = (st.gain + st.step).clamp(0.0, 1.0);
+                for v in f.iter_mut() {
+                    bad |= !v.is_finite();
+                    *v *= st.gain;
+                }
             }
         }
         apply_eq(st, s.eq.read(), out, (FADE_S * dr) as usize);
