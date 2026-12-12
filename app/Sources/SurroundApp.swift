@@ -10,6 +10,13 @@ enum Launcher {
         }
         prepareHostClock()
         let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--render-ui") {
+            guard i + 1 < args.count else {
+                FileHandle.standardError.write(Data("usage: Surround --render-ui <dir>\n".utf8))
+                exit(1)
+            }
+            exit(MainActor.assumeIsolated { UISnapshots.run(dir: args[i + 1]) })   // no audio, no permissions, no saved settings
+        }
         if let i = args.firstIndex(of: "--play-file") { exit(playFile(args, at: i)) }
         if let i = args.firstIndex(of: "--run-seconds") {
             guard i + 1 < args.count, let seconds = Double(args[i + 1]), seconds > 0 else {
