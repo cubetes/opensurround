@@ -18,6 +18,7 @@ const KEEP_S: f64 = 0.010; // starvation threshold: source that must remain ahea
 const REALIGN_S: f64 = 0.005; // |smoothed error| above this re-aligns
 const SMOOTH_S: f64 = 0.1; // error low-pass for the re-align decision; raw timestamps jitter
 const GAP_S: f64 = 0.020; // a capture block this far from its predicted time starts a new run; > jitter
+const STALL_S: f64 = 0.1; // |error| beyond this (a stalled callback): cut to silence, don't fade stale audio
 const UNDERRUN_S: f64 = 0.5; // capture resuming within this of the last push is an underrun, else idle
 const TRIES: usize = 4; // seqlock read attempts before falling back to the last good value
 
@@ -118,6 +119,8 @@ struct PushState {
     gen: [u32; MAX_SPEAKERS],
     gains: [Matrix; MAX_SPEAKERS], // gains at the end of the last block
     m: [Matrix; MAX_SPEAKERS],     // last good matrix read
+    last: [[f32; 2]; MAX_SPEAKERS], // last frame pushed to each ring
+    solo: bool,                     // the last block was push_solo
 }
 
 #[derive(Clone, Copy)]
@@ -156,6 +159,13 @@ fn clean(x: f32, lo: f32, hi: f32) -> f32 {
 fn soft_clip(x: f32) -> f32 {
     let a = x.abs();
     if a <= 0.9 { x } else { (0.9 + 0.1 * ((a - 0.9) / 0.1).tanh()).copysign(x) }
+}
+
+/// Copy with non-finite samples zeroed.
+fn sanitise(src: &[f32], dst: &mut [f32]) {
+    for (d, x) in dst.iter_mut().zip(src) {
+        *d = if x.is_finite() { *x } else { 0.0 };
+    }
 }
 
 /// One block of bed → stereo, gains ramping linearly from `from` to `to`.
@@ -202,6 +212,8 @@ impl Engine {
                 gen: [0; MAX_SPEAKERS],
                 gains: [ZERO; MAX_SPEAKERS],
                 m: [ZERO; MAX_SPEAKERS],
+                last: [[0.0; 2]; MAX_SPEAKERS],
+                solo: false,
             }),
         }
     }
@@ -236,7 +248,7 @@ impl Engine {
 
     pub fn set_delay_ms(&self, id: u32, added_ms: f32) {
         if let Some(s) = self.slots.get(id as usize) {
-            s.delay.store(clean(added_ms, -BASE_MS as f32, 1500.0).to_bits(), Relaxed);
+            s.delay.store(clean(added_ms, 0.0, 1500.0).to_bits(), Relaxed);
         }
     }
 
@@ -284,14 +296,25 @@ impl Engine {
         if n == 0 {
             return;
         }
-        let PushState { frames, next_host, run, upmix, bed, st, gen, gains, m } = ps;
+        let PushState { frames, next_host, run, upmix, bed, st, gen, gains, m, last, solo } = ps;
+        // One bad sample would poison the upmix filter and every mix that touches it.
         let input: &[f32] = match src {
             Src::Stereo => {
-                upmix.process(data, f32_of(&self.surround), &mut bed[..n * BED]);
+                sanitise(&data[..n * 2], &mut st[..n * 2]);
+                upmix.process(&st[..n * 2], f32_of(&self.surround), &mut bed[..n * BED]);
                 &bed[..n * BED]
             }
-            Src::Bed | Src::Solo(_) => data,
+            Src::Bed => {
+                sanitise(&data[..n * BED], &mut bed[..n * BED]);
+                &bed[..n * BED]
+            }
+            Src::Solo(_) => {
+                sanitise(&data[..n * 2], &mut bed[..n * 2]);
+                &bed[..n * 2]
+            }
         };
+        let entering_solo = matches!(src, Src::Solo(_)) && !*solo;
+        *solo = matches!(src, Src::Solo(_));
         let h = host as f64;
         if next_host.is_nan() || (h - *next_host).abs() > GAP_S * 1e9 {
             *run = *frames;
@@ -314,13 +337,20 @@ impl Engine {
                 let start = s.ring.written();
                 s.rec.write([g as u64, start, frames.saturating_sub(start)]);
                 gains[i] = target;
+                last[i] = [0.0; 2];
             }
             match src {
                 Src::Solo(id) => {
+                    // Entering solo: the last normal frame ramps down while the solo ramps up.
                     let on = id as usize == i;
-                    for (o, x) in out.iter_mut().zip(input) {
-                        *o = if on { *x } else { 0.0 };
+                    let step = 1.0 / n as f32;
+                    for (j, (o, x)) in out.chunks_exact_mut(2).zip(input.chunks_exact(2)).enumerate() {
+                        let t = if entering_solo { (j + 1) as f32 * step } else { 1.0 };
+                        for ((od, x), hold) in o.iter_mut().zip(x).zip(last[i]) {
+                            *od = hold * (1.0 - t) + if on { x * t } else { 0.0 };
+                        }
                     }
+                    gains[i] = ZERO; // normal play then ramps back up from silence
                 }
                 _ => {
                     mix(input, &gains[i], &target, out);
@@ -331,6 +361,9 @@ impl Engine {
                 if !v.is_finite() {
                     *v = 0.0;
                 }
+            }
+            if let [.., l, r] = out[..] {
+                last[i] = [l, r];
             }
             s.ring.push(out);
         }
@@ -397,6 +430,10 @@ impl Engine {
             (st.playing, st.gain, st.step, st.realign, st.smoothed, st.delay) = (true, 0.0, fade, false, 0.0, delay);
         }
         let error = st.rs.pos - target;
+        if error.abs() > STALL_S * cr && delay == st.delay && !st.realign {
+            st.playing = false; // `out` is already silent; start over at the right place
+            return;
+        }
         let secs = frames as f64 / dr;
         st.smoothed += (error - st.smoothed) * (1.0 - (-secs / SMOOTH_S).exp());
         if delay != st.delay || st.smoothed.abs() > REALIGN_S * cr || st.rs.pos < safe {
@@ -409,9 +446,11 @@ impl Engine {
         let avail = written - 3.0 - st.rs.pos;
         let starving = avail < frames as f64 * ratio + keep;
         if starving {
-            let len = (avail / ratio).floor().clamp(1.0, frames.max(1) as f64);
-            st.step = -st.gain / len as f32;
+            // Fade over all the source left, across as many device blocks as that takes.
+            let len = (avail / ratio).floor().max(1.0);
+            st.step = st.step.min(-st.gain / len as f32);
             st.starved = Some(ah);
+            st.realign = true; // back to the start state once the fade reaches 0
         }
         st.rs.read(&s.ring, ratio, out);
         let mut bad = !st.rs.pos.is_finite();
@@ -426,7 +465,7 @@ impl Engine {
             out.fill(0.0);
             let (live, anchor) = (st.live, st.anchor);
             *st = RenderState { gen, live, anchor, ..RenderState::new() };
-        } else if starving || (st.realign && st.gain <= 0.0) {
+        } else if st.realign && st.gain <= 0.0 {
             st.playing = false;
         }
     }
@@ -446,6 +485,7 @@ mod tests {
         id: u32,
         rate: f64, // true rate
         next: f64, // host ns of the next render block
+        block: usize, // frames per render block
         rec_from: f64,
         rec_start: f64,
         rec: Vec<f32>,
@@ -477,7 +517,7 @@ mod tests {
             .map(|&(nominal, rate, phase)| {
                 let id = e.add_speaker(nominal).unwrap();
                 e.set_matrix(id, &lr(1.0));
-                Dev { id, rate, next: T0 as f64 + phase * MS, rec_from: 0.0, rec_start: 0.0, rec: Vec::new() }
+                Dev { id, rate, next: T0 as f64 + phase * MS, block: 512, rec_from: 0.0, rec_start: 0.0, rec: Vec::new() }
             })
             .collect();
         Sim { e, blk: 0, devs }
@@ -503,15 +543,16 @@ mod tests {
                     }
                     Some(i) => {
                         let d = &mut self.devs[i];
-                        let mut out = [7.0f32; 1024];
-                        self.e.render(d.id, &mut out, d.next.round() as u64);
+                        let mut buf = [7.0f32; 1024];
+                        let out = &mut buf[..2 * d.block];
+                        self.e.render(d.id, out, d.next.round() as u64);
                         if d.next >= d.rec_from {
                             if d.rec.is_empty() {
                                 d.rec_start = d.next;
                             }
-                            d.rec.extend_from_slice(&out);
+                            d.rec.extend_from_slice(out);
                         }
-                        d.next += 512.0 * 1e9 / d.rate;
+                        d.next += d.block as f64 * 1e9 / d.rate;
                     }
                 }
             }
@@ -799,6 +840,87 @@ mod tests {
         }
     }
 
+    #[test]
+    fn non_finite_input_does_not_poison() {
+        let bad = |b: u64, j: u64| b == 100 && j % 7 == 0;
+        let junk = |j: u64| if j % 2 == 0 { f32::NAN } else { f32::INFINITY };
+        for bed in [false, true] {
+            let mut s = sim(&[(48e3, 48e3, 0.0)]);
+            let sig = sine(200.0, 0.5);
+            s.run(1500.0, &mut |e: &Engine, b: u64, t: u64| {
+                let fr = (0..SB).map(|j| if bad(b, j) { [junk(j); 2] } else { sig(b * SB + j) });
+                if bed {
+                    let v: Vec<f32> = fr.flat_map(|[l, r]| [l, r, junk(0), 0.0, junk(1), 0.0]).collect();
+                    e.push_bed(&v, t);
+                } else {
+                    e.push_stereo(&fr.flatten().collect::<Vec<f32>>(), t);
+                }
+            });
+            let d = &s.devs[0];
+            assert!(d.rec.iter().all(|v| v.is_finite()), "bed {bed}");
+            let at = |ms: f64| ((ms * MS + T0 as f64 - d.rec_start) * 48e-6) as usize;
+            // The bad block was captured at 1000 ms and is heard at 1060 ms.
+            let p = peak(d.left().skip(at(1260.0)).take(at(1460.0) - at(1260.0)));
+            assert!((p - 0.5).abs() < 0.005, "bed {bed}: peak {p} after the bad block");
+        }
+    }
+
+    #[test]
+    fn starvation_fade_spans_small_blocks() {
+        let mut s = sim(&[(48e3, 48e3, 0.0)]);
+        s.devs[0].block = 32;
+        let gap = |b: u64| (100..200).contains(&b) || (300..315).contains(&b);
+        let mut tone = stereo(sine(200.0, 0.5));
+        s.run(4000.0, &mut |e: &Engine, b: u64, t: u64| if !gap(b) { tone(e, b, t) });
+        let l: Vec<f32> = s.devs[0].left().collect();
+        assert!((peak(l[l.len() - 14_400..].iter().copied()) - 0.5).abs() < 0.005);
+        let step = max_step(l.into_iter());
+        assert!(step <= 1.5 * sine_step(200.0, 0.5), "step {step}");
+    }
+
+    #[test]
+    fn solo_transitions_are_ramped() {
+        let mut s = sim(&[(48e3, 48e3, 0.0), (48e3, 48e3, 1.3)]);
+        let mut tone = stereo(sine(230.0, 0.5)); // block edges at 103 and 113 fall near the sine's peak
+        s.run(2000.0, &mut |e: &Engine, b: u64, t: u64| {
+            if (103..113).contains(&b) {
+                e.push_solo(1, &[0.0; SB as usize * 2], t);
+            } else {
+                tone(e, b, t);
+            }
+        });
+        for d in &s.devs {
+            let step = max_step(d.left());
+            assert!(step <= 1.5 * sine_step(230.0, 0.5), "slot {}: step {step}", d.id);
+        }
+    }
+
+    #[test]
+    fn render_stall_does_not_replay_old_audio() {
+        let mut s = sim(&[(48e3, 48e3, 0.0)]);
+        let tone = sine(200.0, 0.3);
+        let marker = bursts(vec![48_000 * 95 / 100]); // source 950 ms, due at 1010 ms
+        let mut src = stereo(move |n| match n {
+            _ if n < 48_000 * 9 / 10 || n >= 48_000 * 3 / 2 => tone(n),
+            _ => marker(n).map(|v| v * 1.8),
+        });
+        s.run(1000.0, &mut src);
+        s.devs[0].next += 1e9; // the device's callback stalls for 1 s; capture carries on
+        s.run(2500.0, &mut src);
+        let l: Vec<f32> = s.devs[0].left().collect();
+        let p = peak(l.iter().copied());
+        assert!(p < 0.35, "peak {p}: the stale marker was heard");
+        assert!((peak(l[l.len() - 9600..].iter().copied()) - 0.3).abs() < 0.003);
+    }
+
+    #[test]
+    fn negative_delay_is_zero() {
+        let mut s = sim(&[(48e3, 48e3, 0.0), (48e3, 48e3, 0.0)]);
+        s.e.set_delay_ms(1, -100.0);
+        s.run(1500.0, &mut stereo(bursts(vec![48_000 + 50])));
+        assert_eq!(s.devs[0].onset(0), s.devs[1].onset(0));
+    }
+
     fn xorshift(x: &mut u64) -> f32 {
         *x ^= *x << 13;
         *x ^= *x >> 7;
@@ -829,18 +951,19 @@ mod tests {
                 p.push_stereo(&blk, now() - 10_666_667);
                 sleep(Duration::from_micros(10_667));
             }
-            0
+            (0, false)
         }));
         for &id in &ids {
             let r = Arc::clone(&e);
             hs.push(spawn(move || {
-                let (mut out, mut n) = ([0f32; 1024], 0);
+                let (mut out, mut n, mut heard) = ([0f32; 1024], 0, false);
                 while !done() {
                     r.render(id, &mut out, now());
                     n += bad(&out);
+                    heard |= out.iter().any(|v| *v != 0.0);
                     sleep(Duration::from_micros(10_667));
                 }
-                n
+                (n, heard)
             }));
         }
         let c = Arc::clone(&e);
@@ -867,9 +990,10 @@ mod tests {
                 c.set_master(1.0 - (k % 2) as f32 * 0.5);
                 sleep(Duration::from_millis(1));
             }
-            n
+            (n, false)
         }));
-        let bads: Vec<usize> = hs.into_iter().map(|h| h.join().unwrap()).collect();
-        assert!(bads.iter().all(|n| *n == 0), "{bads:?}");
+        let res: Vec<(usize, bool)> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(res.iter().all(|r| r.0 == 0), "{res:?}");
+        assert!(res.iter().any(|r| r.1), "no render thread produced sound");
     }
 }
