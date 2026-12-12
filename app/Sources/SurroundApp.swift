@@ -7,6 +7,7 @@ enum Launcher {
             listDevices()
             exit(0)
         }
+        prepareHostClock()
         SurroundApp.main()
     }
 
@@ -37,8 +38,14 @@ struct SurroundApp: App {
             Button("Quit") { NSApp.terminate(nil) }
                 .accessibilityLabel("Quit Surround")
         }
-        Window("Room", id: "room") {
-            SpeakerListView(model: model)
-        }
+        roomWindow
+    }
+
+    // The Room window must open only from the menu. `Window` + defaultLaunchBehavior needs macOS 15,
+    // so use a WindowGroup whose empty external-event match stops it opening at launch (works on 14.2).
+    @SceneBuilder private var roomWindow: some Scene {
+        WindowGroup("Room", id: "room") { SpeakerListView(model: model) }
+            .handlesExternalEvents(matching: [])
     }
 }
+

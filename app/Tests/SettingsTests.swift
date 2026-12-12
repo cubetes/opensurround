@@ -36,4 +36,13 @@ struct SettingsTests {
         #expect(b >= a)
         #expect(a > 0)
     }
+
+    @Test func hostNanosMatchesTimebase() {
+        var tb = mach_timebase_info_data_t()
+        mach_timebase_info(&tb)
+        let ticks: UInt64 = 123_456_789_012
+        let expected = Double(ticks) * Double(tb.numer) / Double(tb.denom)
+        #expect(abs(Double(hostNanos(ticks)) - expected) <= expected / 1e9 + 1)
+        #expect(hostNanos(1_000_000_000_000_000) > 0)   // ~460 days of uptime: no overflow trap
+    }
 }

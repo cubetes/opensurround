@@ -70,9 +70,18 @@ struct Settings: Codable, Equatable {
     }
 }
 
-/// Mach ticks to nanoseconds.
-func hostNanos(_ hostTime: UInt64) -> UInt64 {
+private let timebase: mach_timebase_info_data_t = {
     var tb = mach_timebase_info_data_t()
     mach_timebase_info(&tb)
-    return UInt64(Double(hostTime) * Double(tb.numer) / Double(tb.denom))
+    return tb
+}()
+
+/// Call once on the main thread at launch so the lazy global is built before any audio callback uses it.
+func prepareHostClock() { _ = timebase }
+
+/// Mach ticks to nanoseconds. No allocation or locks once prepared.
+func hostNanos(_ hostTime: UInt64) -> UInt64 {
+    // 128-bit intermediate avoids overflow of ticks x numer
+    let (hi, lo) = hostTime.multipliedFullWidth(by: UInt64(timebase.numer))
+    return UInt64(timebase.denom).dividingFullWidth((hi, lo)).quotient
 }
