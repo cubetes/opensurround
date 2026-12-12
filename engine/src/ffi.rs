@@ -91,6 +91,16 @@ pub unsafe extern "C" fn engine_set_upmix_mode(e: *const Engine, mode: u32) {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn engine_set_night(e: *const Engine, amount: f32) {
+    with(e, |e| e.set_night(amount));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_set_dialogue(e: *const Engine, amount: f32) {
+    with(e, |e| e.set_dialogue(amount));
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn engine_underruns(e: *const Engine, id: u32) -> u64 {
     with(e, |e| e.underruns(id)).unwrap_or(0)
 }
@@ -319,6 +329,8 @@ mod tests {
         engine_set_delay_ms(null_mut(), 0, 1.0);
         engine_set_master(null_mut(), 1.0);
         engine_set_surround_level(null_mut(), 1.0);
+        engine_set_night(null_mut(), 1.0);
+        engine_set_dialogue(null_mut(), 1.0);
         assert_eq!(engine_underruns(null_mut(), 0), 0);
         engine_push_stereo(null_mut(), s.as_ptr(), 1, 0);
         engine_push_bed(null_mut(), s.as_ptr(), 1, 0);
@@ -531,6 +543,88 @@ mod tests {
         }
     }
 
+    /// A bed with a 1 kHz tone at `a` on L and C, pushed and rendered for half a second through a speaker
+    /// whose left driver hears C and right driver hears L; the peak of each over the last 0.2 s.
+    unsafe fn play_bed(e: *mut Engine, id: u32, a: f64, k: &mut u64) -> [f32; 2] {
+        let bed: Vec<f32> = (0..480)
+            .flat_map(|n| {
+                let v = (a * (std::f64::consts::TAU * 1000.0 * n as f64 / 48000.0).sin()) as f32;
+                [v, 0.0, v, 0.0, 0.0, 0.0]
+            })
+            .collect();
+        let mut out = vec![0f32; 960];
+        let mut p = [0f32; 2];
+        for j in 0..50 {
+            engine_push_bed(e, bed.as_ptr(), 480, *k * 10_000_000);
+            engine_render(e, id, out.as_mut_ptr(), 480, *k * 10_000_000);
+            if j >= 30 {
+                for f in out.chunks(2) {
+                    p = [p[0].max(f[0].abs()), p[1].max(f[1].abs())];
+                }
+            }
+            *k += 1;
+        }
+        p
+    }
+
+    unsafe fn bed_speaker() -> (*mut Engine, u32) {
+        let e = engine_new(48000.0);
+        let id = engine_add_speaker(e, 48000.0) as u32;
+        let mut m = [0f32; 12];
+        m[2] = 1.0; // left driver: C
+        m[6] = 1.0; // right driver: L
+        engine_set_matrix(e, id, m.as_ptr());
+        (e, id)
+    }
+
+    #[test]
+    fn set_dialogue_through_c_api() {
+        unsafe {
+        let (e, id) = bed_speaker();
+        let mut k = 0;
+        let db = |p: [f32; 2], q: [f32; 2]| [0, 1].map(|c| 20.0 * (p[c] / q[c]).log10());
+        let flat = play_bed(e, id, 0.3, &mut k);
+        engine_set_dialogue(e, 1.0);
+        let lifted = db(play_bed(e, id, 0.3, &mut k), flat);
+        engine_set_dialogue(e, f32::NAN); // cleaned to 0
+        let nan = db(play_bed(e, id, 0.3, &mut k), flat);
+        engine_set_dialogue(e, 7.0); // clamped to 1
+        let big = db(play_bed(e, id, 0.3, &mut k), flat);
+        engine_set_dialogue(e, -1.0); // clamped to 0
+        let neg = db(play_bed(e, id, 0.3, &mut k), flat);
+        eprintln!("dialogue via C (C, L in dB): 1 {lifted:?}, NaN {nan:?}, 7 {big:?}, -1 {neg:?}");
+        assert!(lifted[0].abs() < 0.01 && (lifted[1] + 6.0).abs() < 0.1, "{lifted:?}");
+        assert!(nan.iter().chain(&neg).all(|d| d.abs() < 0.01), "{nan:?} {neg:?}");
+        assert_eq!(big, lifted);
+        engine_free(e);
+        }
+    }
+
+    #[test]
+    fn set_night_through_c_api() {
+        unsafe {
+        let (e, id) = bed_speaker();
+        let mut k = 0;
+        let flat = play_bed(e, id, 0.5, &mut k);
+        engine_set_night(e, 1.0);
+        let night = play_bed(e, id, 0.5, &mut k);
+        engine_set_night(e, f32::INFINITY); // not finite: cleaned to 0
+        let inf = play_bed(e, id, 0.5, &mut k);
+        engine_set_night(e, 3.0); // clamped to 1
+        play_bed(e, id, 0.5, &mut k);
+        let big = play_bed(e, id, 0.5, &mut k);
+        engine_set_night(e, -2.0); // clamped to 0
+        let neg = play_bed(e, id, 0.5, &mut k);
+        eprintln!("night via C: flat {flat:?}, 1 {night:?}, inf {inf:?}, 3 {big:?}, -2 {neg:?}");
+        let cut = 20.0 * (night[0] / flat[0]).log10();
+        assert!(cut < -10.0, "night cut only {cut} dB");
+        assert!((night[0] - night[1]).abs() < 1e-6, "C and L got different gains: {night:?}");
+        assert!((big[0] / night[0] - 1.0).abs() < 0.02, "{big:?} vs {night:?}");
+        assert!(inf.iter().chain(&neg).zip(flat.iter().chain(&flat)).all(|(a, b)| (a / b - 1.0).abs() < 1e-4), "{inf:?} {neg:?}");
+        engine_free(e);
+        }
+    }
+
     #[test]
     fn tone_wrappers_match_rust() {
         unsafe {
@@ -595,7 +689,7 @@ mod tests {
             "engine_push_stereo", "engine_push_bed", "engine_push_solo", "engine_render",
             "engine_steer", "engine_sweep", "engine_measure", "engine_alignment",
             "engine_trims_db", "EngineSpeakerGeom", "engine_set_eq", "engine_band_response",
-            "engine_match_gains",
+            "engine_match_gains", "engine_set_night", "engine_set_dialogue",
         ] {
             assert!(h.contains(name), "header misses {name}");
         }

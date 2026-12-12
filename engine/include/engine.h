@@ -38,6 +38,17 @@ void     engine_set_upmix_mode(Engine*, uint32_t mode);
 // clamped to -12..0 (NaN = 0). All 0 is a bypass, the default for a new speaker. Takes effect at that
 // speaker's next render, cross-faded over 20 ms. NULL gains or a bad id are ignored.
 void     engine_set_eq(Engine*, uint32_t slot, const float* gains_db10);
+// control. Night mode, amount 0..1 (out of range clamped, NaN/inf = 0; 0 is a bypass, the default).
+// A compressor linked across all bed channels (threshold -30 dBFS RMS, 4:1, attack 10 ms, release
+// 250 ms, then a limiter at -1 dBFS), a -9 dB low shelf at 120 Hz on every channel and LFE -12 dB, all at
+// amount 1. Cut-only: quiet passages keep their level, loud ones drop. Applied to the bed at the next push,
+// before every speaker's mix; a change ramps over 200 ms (0 to 1). Adds no latency.
+void     engine_set_night(Engine*, float amount);
+// control. Dialogue lift, amount 0..1 (cleaned like engine_set_night; 0 is a bypass, the default): every bed
+// channel except C is cut by up to 6 dB. Has no useful effect when the bed's centre is empty: a stereo
+// source with upmix mode 0 (stereo) or 1 (ambience; only spatial fills C), where it only makes everything
+// quieter. A change ramps over 200 ms. Adds no latency.
+void     engine_set_dialogue(Engine*, float amount);
 // control
 uint64_t engine_underruns(Engine*, uint32_t id);
 // any thread
@@ -76,8 +87,9 @@ void     engine_trims_db(const float* level_db, size_t count, float* out_trim_db
 uint32_t engine_band_response(const float* rec, uint32_t n, double rate, double delay_samples,
                               float* out_db10, uint8_t* valid10);
 // control. db and valid: speakers x 10, as engine_band_response gives them. Writes speakers x 10 cut-only
-// gains (-12..0 dB) for engine_set_eq, corrected for how the bands overlap. A band more than 6 dB below the
-// speaker's own 250 Hz..4 kHz level counts as one it cannot play (gain 0, not in the common target).
+// gains (-12..0 dB) for engine_set_eq, corrected for how the bands overlap. A band below 250 Hz more than 6 dB
+// below the speaker's own 250 Hz..4 kHz level counts as bass it cannot play (gain 0, not in the common
+// target); from 250 Hz up a deficit is matched.
 // out_level_db: per speaker, its mean level over the bands it plays among 250 Hz..4 kHz (NaN if fewer than 2).
 // out_loss_db: per speaker, the mean real cut of its gains over those same bands (<= 0).
 // Level for engine_trims_db: level_db + loss_db with tone matching on, level_db with it off; where level_db

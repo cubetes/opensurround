@@ -140,7 +140,7 @@ impl Upmix3d {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
@@ -382,7 +382,7 @@ mod tests {
     // Counts allocations made by the current thread only, so parallel tests cannot disturb it.
     struct Counting;
     thread_local! {
-        static ALLOCS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static ALLOCS: Cell<u64> = const { Cell::new(0) };
     }
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, l: Layout) -> *mut u8 {
