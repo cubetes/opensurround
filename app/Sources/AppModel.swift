@@ -156,6 +156,7 @@ final class AppModel {
             }
         }
         apply()
+        announcedProblems = Self.problemAnnouncements(known: [], current: problems.map { ($0.id, $0.severity, "") }).known   // launch problems are on screen already; only later ones are announced
         trackProblems()
     }
 

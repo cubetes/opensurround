@@ -798,6 +798,9 @@ struct SceneModelTests {
         #expect(AppModel.problemAnnouncements(known: first.known, current: [a, info]).texts.isEmpty)   // a redraw says nothing
         let gone = AppModel.problemAnnouncements(known: first.known, current: [])
         #expect(AppModel.problemAnnouncements(known: gone.known, current: [a]).texts == ["Dell disconnected"])   // back again: spoken again
+        let b: P = ("lost:b", .error, "Sony disconnected")
+        let seeded = AppModel.problemAnnouncements(known: [], current: [a, info]).known   // the launch seed
+        #expect(AppModel.problemAnnouncements(known: seeded, current: [a, info, b]).texts == ["Sony disconnected"])   // only the new one
         #expect(AppModel.backAnnouncements(before: ["x"], present: ["x", "bt", "other"], enabled: ["x", "bt"], name: { $0.uppercased() }) == ["BT is back"])
     }
 

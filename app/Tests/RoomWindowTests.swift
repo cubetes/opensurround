@@ -281,4 +281,10 @@ struct RoomWindowTests {
         let p = m.settings.spot(of: "stage")
         #expect(Problems.whereText(dx: p.x - m.settings.listenerX, dy: p.y - m.settings.listenerY, readout: true) == "1.5 m left · 1.3 m behind you")
     }
+
+    @Test func puckTakesClicksOnlyInItsMiddleColumn() {
+        let hit = RoomPlanView.puckHit(RoomPlanView.puckBox)
+        #expect(hit == CGRect(x: 36, y: 0, width: 48, height: 72))
+        #expect(hit.midX == 60)   // centred, so a puck 60 pt away is clear of it
+    }
 }

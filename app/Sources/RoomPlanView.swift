@@ -110,6 +110,10 @@ struct RoomPlanView: View {
     }
 
     /// Metres (x right, y ahead) to a point in the view; the view's centre is the room's centre and screen y points down.
+    /// The part of a puck's 120 x 72 box that takes clicks: the 48 pt column of ring and label, so the empty sides never hide a neighbour.
+    nonisolated static func puckHit(_ box: CGSize) -> CGRect { CGRect(x: (box.width - 48) / 2, y: 0, width: 48, height: box.height) }
+    nonisolated static let puckBox = CGSize(width: 120, height: 72)
+
     nonisolated static func screen(_ x: Float, _ y: Float, _ size: CGSize, room: (w: Float, d: Float)) -> CGPoint {
         let k = scale(size, room: room)
         return CGPoint(x: size.width / 2 + CGFloat(x) * k, y: size.height / 2 - CGFloat(y) * k)
@@ -369,6 +373,7 @@ struct RoomPlanView: View {
         .accessibilityHint("Drag or use arrow keys to move where you sit.")
         .modifier(moveActions(id))
         .position(p)   // last: a positioned view fills the plan, so hover, help and hits must be set on the marker's own box first
+        .zIndex(drag?.id == id ? 2 : 0.5)   // above unselected pucks (0), below a selected one (1)
     }
 
     private func puck(_ r: SidebarRows.Row, size: CGSize) -> some View {
@@ -468,7 +473,7 @@ private struct PuckView: View {
             .frame(maxWidth: 120)
             .padding(.top, 52)
         }
-        .frame(width: 120, height: 72, alignment: .top)   // ring (48) plus the name line; the role line may hang below
-        .contentShape(Rectangle())   // a dashed (disconnected) puck is hollow: clicks in its middle must still land
+        .frame(width: RoomPlanView.puckBox.width, height: RoomPlanView.puckBox.height, alignment: .top)   // ring (48) plus the name line; the role line may hang below
+        .contentShape(Path(RoomPlanView.puckHit(RoomPlanView.puckBox)))   // a dashed (disconnected) puck is hollow: clicks in its middle must still land
     }
 }
