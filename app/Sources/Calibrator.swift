@@ -14,10 +14,24 @@ enum CalibrationError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .silentMicrophone: "The microphone recorded only silence. Allow microphone access in System Settings, or pick another microphone."
-        case .droppedAudio: "The microphone dropped audio — try again."
-        case .noUsableAudio: "The microphone gave no usable audio — try another microphone."
-        case .lateFeed: "The test sound could not be prepared in time — try again."
+        case .silentMicrophone: "Check it’s allowed in System Settings › Privacy & Security › Microphone, or choose another microphone."
+        case .droppedAudio: "Try again. If it keeps happening, choose another microphone."
+        case .noUsableAudio: "Choose another microphone and try again."
+        case .lateFeed: "It couldn’t play the test sound in time. Close heavy apps and try again."
+        }
+    }
+}
+
+/// Where a calibration run is. `playing` and `measuring` carry the index into the run's speaker list.
+enum CalibrationPhase: Sendable, Equatable {
+    case preparing, playing(Int), measuring(Int)
+
+    /// The progress line the command-line tools and the old status text show; nil for a phase that never had one.
+    func text(of count: Int) -> String? {
+        switch self {
+        case .preparing: "Playing test sounds…"
+        case .playing: nil
+        case .measuring(let k): "Measuring speaker \(k + 1) of \(count)…"
         }
     }
 }
@@ -31,7 +45,7 @@ struct Calibrator {
     static let second: UInt64 = 1_000_000_000
 
     static func run(engine: OpaquePointer, captureRate: Double, mic: AudioDevice,
-                    speakers: [(uid: String, slot: UInt32)], progress: @Sendable (String) -> Void) async throws -> [CalibrationResult] {
+                    speakers: [(uid: String, slot: UInt32)], progress: @Sendable (CalibrationPhase) -> Void) async throws -> [CalibrationResult] {
         let input = try MicInput(device: mic)
         for s in speakers {
             engine_set_delay_ms(engine, s.slot, Float(addedMs))
@@ -39,16 +53,18 @@ struct Calibrator {
         }
         let plan = schedule(speakers: speakers.count)
         let clips = zip(speakers, plan.stamps).map { (slot: $0.slot, offsetNs: $1) }
-        progress("Playing test sounds…")
-        let rec = try await playAndRecord(captureRate: captureRate, mic: input, clips: clips, recordUntilNs: plan.recordUntilNs) {
-            engine_push_solo(engine, $3, $0, $1, $2)
+        progress(.preparing)
+        var playingSlot: UInt32?
+        let rec = try await playAndRecord(captureRate: captureRate, mic: input, clips: clips, recordUntilNs: plan.recordUntilNs) { block, frames, stampNs, slot in
+            if playingSlot != slot, let k = clips.firstIndex(where: { $0.slot == slot }) { playingSlot = slot; progress(.playing(k)) }
+            engine_push_solo(engine, slot, block, frames, stampNs)
         }
         try checkPresent(speakers.map(\.uid))
         let micSweep = sweep(rate: input.sampleRate)
         var found: [(latencyMs: Float, levelDb: Float, bandDb: [Float]?)?] = []
         for k in speakers.indices {
             try Task.checkCancellation()
-            progress("Measuring speaker \(k + 1) of \(speakers.count)…")
+            progress(.measuring(k))
             found.append(measureLatency(samples: rec.samples, startHostNs: rec.startHostNs, micRate: input.sampleRate,
                                         micLatencyMs: mic.inputLatencyMs, sweep: micSweep,
                                         departureNs: departureNs(stampNs: rec.t0 + clips[k].offsetNs, addedMs: addedMs)))

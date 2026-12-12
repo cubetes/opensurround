@@ -17,6 +17,7 @@ final class OutputContext {
     let peakSeconds = 64
     let secondPeaks: UnsafeMutablePointer<Float>   // written only by the callback; read after `stop()`
     let peakOriginNs = Atomic<UInt64>(0)            // output host time of second 0; 0 = not tracking
+    let level = Atomic<UInt32>(0)                   // bit pattern of the latest block's own peak, for the live meters
     let nsPerFrame: Double
 
     init(engine: OpaquePointer, slot: UInt32, rate: Double) {
@@ -28,6 +29,9 @@ final class OutputContext {
         secondPeaks.initialize(repeating: 0, count: peakSeconds)
     }
 
+    /// The latest block's peak (0...1+); the model polls it for the meters.
+    var lastBlockPeak: Float { Float(bitPattern: level.load(ordering: .relaxed)) }
+
     deinit {
         scratch.deallocate()
         stats.deallocate()
@@ -35,7 +39,7 @@ final class OutputContext {
     }
 }
 
-/// Output IOProc. Realtime: pointer work, one engine call, plain-field stores and one atomic load only.
+/// Output IOProc. Realtime: pointer work, one engine call, plain-field stores and one atomic load and one atomic store only.
 private func outputProc(_: AudioObjectID, _: UnsafePointer<AudioTimeStamp>, _: UnsafePointer<AudioBufferList>,
                         _: UnsafePointer<AudioTimeStamp>, outData: UnsafeMutablePointer<AudioBufferList>,
                         outTime: UnsafePointer<AudioTimeStamp>, client: UnsafeMutableRawPointer?) -> OSStatus {
@@ -60,6 +64,7 @@ private func outputProc(_: AudioObjectID, _: UnsafePointer<AudioTimeStamp>, _: U
         let v = abs(s[i])
         if v > peak { peak = v }
     }
+    ctx.level.store(peak.bitPattern, ordering: .relaxed)
     if peak > ctx.stats.pointee.peak { ctx.stats.pointee.peak = peak }
     ctx.stats.pointee.callbacks += 1
     let origin = ctx.peakOriginNs.load(ordering: .relaxed)
@@ -125,10 +130,10 @@ final class SpeakerOutput: @unchecked Sendable {
         let unmanaged = Unmanaged.passRetained(context)
         retained = unmanaged
         var status = AudioDeviceCreateIOProcID(device.id, outputProc, unmanaged.toOpaque(), &procID)
-        guard status == noErr, let procID else { stop(); throw AudioError.osStatus(status, "Could not open \(device.name)") }
+        guard status == noErr, let procID else { stop(); throw AudioError.osStatus(status, "\(device.name) couldn’t start. Try switching it off and on.") }
         inputDisabled = disableInputs(procID)
         status = AudioDeviceStart(device.id, procID)
-        guard status == noErr else { stop(); throw AudioError.osStatus(status, "Could not start \(device.name)") }
+        guard status == noErr else { stop(); throw AudioError.osStatus(status, "\(device.name) couldn’t start. Try switching it off and on.") }
     }
 
     /// Stops and destroys the IOProc, then frees the engine slot. Safe to call more than once.

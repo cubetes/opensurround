@@ -37,6 +37,22 @@ enum Problem: Equatable {
     case guessing
     case notice(String)              // a model message that has no case of its own, e.g. "Waiting for Spotify to play."
 
+    /// Stable key for "dismissed until it goes and comes back".
+    var id: String {
+        switch self {
+        case .startFailed(let t), .notice(let t): "text:\(t)"
+        case .noSpeaker(let r): "noSpeaker:\(r)"
+        case .captureSilent: "captureSilent"
+        case .lost(let u): "lost:\(u)"
+        case .stuttering(let u, _): "stuttering:\(u)"
+        case .notHeard(let u): "notHeard:\(u.joined(separator: ","))"
+        case .micBlocked: "micBlocked"
+        case .moved(let u): "moved:\(u.joined(separator: ","))"
+        case .noRear: "noRear"
+        case .guessing: "guessing"
+        }
+    }
+
     var severity: Severity {
         switch self {
         case .startFailed, .noSpeaker, .captureSilent: .error
@@ -77,7 +93,7 @@ enum Problem: Equatable {
             return Copy(title: "No speakers playing", body: AppModel.wiredNeededMessage, button: nil)
         case .captureSilent:
             return Copy(title: "No sound is reaching Surround",
-                        body: "Play something. If it stays silent, allow Surround in System Settings › Privacy & Security › Screen & System Audio Recording.",
+                        body: AppModel.captureHint,
                         button: .openCaptureSettings)
         case .lost(let uid):
             return Copy(title: "\(name(uid)) disconnected",
@@ -98,7 +114,7 @@ enum Problem: Equatable {
                        button: .lineUpAgain)
         case .micBlocked:
             return Copy(title: "Surround can’t use the microphone",
-                        body: "It needs the microphone only while lining up speakers. Allow it in System Settings › Privacy & Security › Microphone.",
+                        body: AppModel.micHint,
                         button: .openMicSettings)
         case .moved(let uids):
             return Copy(title: "Line up again after moving speakers",
@@ -113,6 +129,78 @@ enum Problem: Equatable {
         case .notice(let text):
             return Copy(title: text, body: nil, button: nil)
         }
+    }
+}
+
+/// Why a line-up ended badly. Keeps the error case so the sheet can show its own title, glyph and button (design §3.5.5).
+enum CalibrationFailure: Equatable {
+    case micNotAllowed, silentMicrophone, droppedAudio, noUsableAudio, lateFeed, noMicrophone
+    case deviceGone(String)   // the speaker's name
+    case other(String)        // the error's own text
+
+    struct Copy: Equatable { var symbol: String; var title: String; var body: String; var button: ProblemButton? }
+
+    init(_ error: Error, name: (String) -> String) {
+        switch error {
+        case CalibrationError.silentMicrophone: self = .silentMicrophone
+        case CalibrationError.droppedAudio: self = .droppedAudio
+        case CalibrationError.noUsableAudio: self = .noUsableAudio
+        case CalibrationError.lateFeed: self = .lateFeed
+        case AudioError.deviceGone(let uid): self = .deviceGone(name(uid))
+        default: self = .other(error.localizedDescription)
+        }
+    }
+
+    var copy: Copy {
+        switch self {
+        case .micNotAllowed:
+            Copy(symbol: "mic.slash.fill", title: "Surround can’t use the microphone", body: AppModel.micHint, button: .openMicSettings)
+        case .silentMicrophone:
+            Copy(symbol: "mic.slash.fill", title: "The microphone heard only silence", body: CalibrationError.silentMicrophone.localizedDescription, button: .openMicSettings)
+        case .droppedAudio:
+            Copy(symbol: "exclamationmark.triangle.fill", title: "The microphone missed some sound", body: CalibrationError.droppedAudio.localizedDescription, button: .tryAgain)
+        case .noUsableAudio:
+            Copy(symbol: "exclamationmark.triangle.fill", title: "The microphone gave no usable sound", body: CalibrationError.noUsableAudio.localizedDescription, button: .tryAgain)
+        case .lateFeed:
+            Copy(symbol: "exclamationmark.triangle.fill", title: "Your Mac was too busy", body: CalibrationError.lateFeed.localizedDescription, button: .tryAgain)
+        case .deviceGone(let name):
+            Copy(symbol: "exclamationmark.triangle.fill", title: "\(name) disconnected while lining up",
+                 body: "Results for the other speakers are kept. Reconnect it and line up again.", button: .tryAgain)
+        case .noMicrophone:
+            Copy(symbol: "mic.slash.fill", title: "No microphone found", body: "Connect a microphone, or bring your iPhone near the Mac.", button: nil)
+        case .other(let text):
+            Copy(symbol: "exclamationmark.octagon.fill", title: "Lining up didn’t finish", body: text, button: .tryAgain)
+        }
+    }
+}
+
+/// How a line-up ended.
+enum LineUpOutcome: Equatable {
+    case finished, stopped
+    case failed(CalibrationFailure)
+}
+
+/// What a sync check found. `worst` is the speaker furthest from the median arrival.
+struct SyncCheck: Equatable {
+    var passed: Bool
+    var maxOffsetMs: Double?
+    var worstUID: String?
+    var worstOffsetMs: Double?
+    var unheard: [String]
+    var at: Date
+
+    init(passed: Bool, maxOffsetMs: Double?, worstUID: String?, worstOffsetMs: Double?, unheard: [String], at: Date) {
+        self.passed = passed; self.maxOffsetMs = maxOffsetMs; self.worstUID = worstUID
+        self.worstOffsetMs = worstOffsetMs; self.unheard = unheard; self.at = at
+    }
+
+    init(_ report: SelfTestReport, at: Date) {
+        let means = report.speakers.compactMap { s in s.meanOffsetMs.map { (uid: s.uid, mean: $0) } }
+        let sorted = means.map(\.mean).sorted()
+        let median = sorted.isEmpty ? 0 : sorted.count % 2 == 1 ? sorted[sorted.count / 2] : (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
+        let worst = means.max { abs($0.mean - median) < abs($1.mean - median) }
+        self.init(passed: report.passed, maxOffsetMs: report.maxMutualOffsetMs, worstUID: worst?.uid,
+                  worstOffsetMs: worst.map { abs($0.mean - median) }, unheard: report.speakers.filter { $0.heard == 0 }.map(\.uid), at: at)
     }
 }
 
@@ -153,6 +241,20 @@ enum Problems {
             if let text = i.notice { list.append(.notice(text)) }
         }
         return list
+    }
+
+    /// The menu bar icon: off, on, or the problem symbol.
+    static func menuBarSymbol(running: Bool, problems: [Problem]) -> String {
+        !running ? "hifispeaker.2" : problems.contains(where: \.marksMenuBar) ? "speaker.badge.exclamationmark.fill" : "hifispeaker.2.fill"
+    }
+
+    /// Bed channels a speaker mainly carries from its steering matrix (12 floats: left driver's six bed gains, then the right's):
+    /// those with gain of 0.35 or more on either driver, strongest first. The bass channel (3) only for a speaker with bass.
+    static func roles(matrix m: [Float], hasBass: Bool) -> [Int] {
+        guard m.count == 12 else { return [] }
+        return (0..<6).map { (c: $0, g: max(m[$0], m[6 + $0])) }
+            .filter { $0.g >= 0.35 && ($0.c != 3 || hasBass) }
+            .sorted { ($1.g, $0.c) < ($0.g, $1.c) }.map(\.c)
     }
 
     /// "A", "A and B", "A, B and C".

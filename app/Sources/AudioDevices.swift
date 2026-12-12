@@ -14,6 +14,7 @@ struct AudioDevice: Identifiable, Hashable, Sendable {
 
     var isBluetooth: Bool { transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE }
     /// Bluetooth and AirPlay add delay; an unknown transport counts as wired.
+    // lean: an aggregate device counts as wired, even when it wraps a Bluetooth one; look inside it if that ever misleads "wired only".
     var isWireless: Bool { isBluetooth || transport == kAudioDeviceTransportTypeAirPlay }
 }
 

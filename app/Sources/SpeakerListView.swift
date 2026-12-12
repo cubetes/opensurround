@@ -39,7 +39,7 @@ struct SpeakerListView: View {
                     .accessibilityLabel("Night")
                     .accessibilityValue(percent(model.settings.night))
             }
-            Text("Tames loud moments and trims bass. Turn the volume up to taste.").font(.caption).foregroundStyle(.secondary)
+            Text("Tames loud moments and trims bass.").font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -208,7 +208,7 @@ struct SpeakerListView: View {
                 .font(.caption).foregroundStyle(.secondary)
             if speaker.hasTone { toneBars(device, speaker) }
             if model.pausedByScene.contains(uid) {
-                Text("Paused for Game: wireless adds delay.").font(.caption).foregroundStyle(.orange)
+                Text(model.settings.scene == .game ? "Paused for Game: wireless adds delay." : "Paused: wired only.").font(.caption).foregroundStyle(.orange)
             }
             if model.notHeard.contains(uid) {
                 Text("Could not hear \(device.name) — turn it up or move the microphone closer")

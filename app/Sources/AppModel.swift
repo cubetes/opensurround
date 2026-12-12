@@ -52,6 +52,19 @@ final class AppModel {
     private(set) var player: PlayerState?          // the open file; nil = none
     private(set) var picture: AVPlayer?            // the open file's muted picture; nil for sound-only files
     private(set) var audibleApps: [AudibleApp] = []   // apps with an audio process now, for the chooser
+    private(set) var playing: Set<String> = []        // device UIDs with a running output
+    private(set) var levels: [String: Float] = [:]    // live meter position 0...1 per playing speaker; filled while `watchLevels` is on
+    private(set) var dropoutsLastMinute: [String: Int] = [:]
+    private(set) var stuttering: [String: Int] = [:]  // speakers past the stutter rule, with their dropouts in the last minute
+    private(set) var roles: [String: [Int]] = [:]     // bed channels each playing speaker mainly carries, strongest first
+    private(set) var lostDuringPlay: Set<String> = [] // ticked speakers that vanished while running
+    private(set) var hasHeardSound = false            // the tap has delivered sound since it started
+    private(set) var dismissedInfos: Set<String> = [] // `Problem.id`s of info banners the user closed
+    private(set) var calibrationPhase: CalibrationPhase?
+    private(set) var calibrationOrder: [String] = []  // UIDs in the order the last line-up ran them
+    private(set) var lineUpOutcome: LineUpOutcome?
+    private(set) var checkingSync = false
+    private(set) var syncCheck: SyncCheck?
 
     struct AudibleApp: Identifiable, Equatable {
         let bundleID: String
@@ -59,7 +72,7 @@ final class AppModel {
         var id: String { bundleID }
     }
 
-    nonisolated static let noSpeakerMessage = "Tick at least one speaker in the room window."
+    nonisolated static let noSpeakerMessage = "Tick at least one speaker in the Room window."
     nonisolated static let disconnectedMessage = "Your speakers are disconnected."
     nonisolated static let wiredNeededMessage = "Game needs a wired speaker. Tick one, or choose another scene."
 
@@ -75,10 +88,14 @@ final class AppModel {
     /// The rate used while no tap exists yet (chosen apps not playing); a tap with another rate restarts the engine.
     // lean: the tap-only aggregate ran at 48 kHz on this Mac whatever the output's rate; read it if a Mac differs.
     nonisolated static let waitingRate = 48000.0
-    static let captureHint = "No sound is reaching Surround yet. Play something. If it stays silent, allow audio capture in System Settings."
-    static let micHint = "Surround needs the microphone to line up your speakers. Allow it in System Settings."
+    nonisolated static let captureHint = "Play something. If it stays silent, allow Surround in System Settings › Privacy & Security › Screen & System Audio Recording."
+    nonisolated static let micHint = "It needs the microphone only while lining up speakers. Allow it in System Settings › Privacy & Security › Microphone."
 
-    @ObservationIgnored private let audio = AudioDevices()
+    @ObservationIgnored private lazy var audio = AudioDevices()   // lazy: the snapshot model never touches Core Audio
+    @ObservationIgnored private var sampleRunning = false           // `isRunning` for a snapshot model
+    @ObservationIgnored private var levelWatchers = 0
+    @ObservationIgnored private var levelTask: Task<Void, Never>?
+    @ObservationIgnored private var dropoutHistory: [String: [UInt64]] = [:]   // per-second samples of `underruns`
     @ObservationIgnored private var engine: OpaquePointer?
     @ObservationIgnored private var engineRate: Double = 0
     @ObservationIgnored private var defaultOutput = AudioDeviceID(kAudioObjectUnknown)
@@ -131,8 +148,106 @@ final class AppModel {
         apply()
     }
 
+    /// What a snapshot shows: every value the views read, set directly. See `UISnapshots`.
+    struct SampleState {
+        var settings = Settings()
+        var devices: [AudioDevice] = []
+        var inputs: [AudioDevice] = []
+        var running = false
+        var playing: Set<String> = []
+        var levels: [String: Float] = [:]
+        var dropoutsLastMinute: [String: Int] = [:]
+        var underruns: [String: UInt64] = [:]
+        var totalDelayMs: Double?
+        var message: String?
+        var showsCaptureHint = false
+        var showsMicHint = false
+        var notHeard: Set<String> = []
+        var noSurroundBehind = false
+        var roles: [String: [Int]] = [:]
+        var lostDuringPlay: Set<String> = []
+        var hasHeardSound = false
+        var calibrating = false
+        var calibrationStatus: String?
+        var calibrationPhase: CalibrationPhase?
+        var calibrationOrder: [String] = []
+        var lineUpOutcome: LineUpOutcome?
+        var checkingSync = false
+        var syncCheck: SyncCheck?
+        var player: PlayerState?
+        var audibleApps: [AudibleApp] = []
+    }
+
+    /// A model for snapshots: no audio, no devices, no saved settings (`isUnitTestHost` is on, so none is read or written).
+    init(sample s: SampleState) {
+        settings = s.settings; devices = s.devices; inputs = s.inputs; sampleRunning = s.running
+        playing = s.playing; levels = s.levels; dropoutsLastMinute = s.dropoutsLastMinute
+        stuttering = Problems.stutterers(previous: [], counts: s.dropoutsLastMinute)
+        underruns = s.underruns; totalDelayMs = s.totalDelayMs; message = s.message
+        showsCaptureHint = s.showsCaptureHint; showsMicHint = s.showsMicHint; notHeard = s.notHeard
+        noSurroundBehind = s.noSurroundBehind; roles = s.roles; lostDuringPlay = s.lostDuringPlay
+        hasHeardSound = s.hasHeardSound; calibrating = s.calibrating; calibrationStatus = s.calibrationStatus
+        calibrationPhase = s.calibrationPhase; calibrationOrder = s.calibrationOrder; lineUpOutcome = s.lineUpOutcome
+        checkingSync = s.checkingSync; syncCheck = s.syncCheck; player = s.player; audibleApps = s.audibleApps
+    }
+
     /// Whether capture and outputs are live.
-    var isRunning: Bool { engine != nil }
+    var isRunning: Bool { engine != nil || sampleRunning }
+
+    /// Everything the user should know about now, most urgent first (design §3.9).
+    var problems: [Problem] { allProblems.filter { !($0.severity == .info && dismissedInfos.contains($0.id)) } }
+
+    private var allProblems: [Problem] {
+        let kind = Self.messageKind(message, hint: showsCaptureHint, waiting: waitingMessage, engineRunning: isRunning)
+        let present = Set(devices.map(\.uid))
+        let list = Problems.problems(from: Problems.Inputs(
+            running: settings.running, startFailure: kind.startFailure, noSpeaker: kind.noSpeaker, captureSilent: showsCaptureHint,
+            lost: Array(lostDuringPlay), stuttering: stuttering, notHeard: Array(notHeard), micBlocked: showsMicHint,
+            moved: settings.speakers.filter { $0.value.enabled && present.contains($0.key) && $0.value.isStale(listenerX: settings.listenerX, listenerY: settings.listenerY) }.map(\.key),
+            noRear: noSurroundBehind && settings.upmixMode != 0,
+            guessing: playing.contains { settings.speakers[$0]?.measuredLatencyMs == nil }, notice: kind.notice))
+        return list
+    }
+
+    /// The menu bar icon's symbol (design §3.1).
+    var menuBarSymbol: String { Problems.menuBarSymbol(running: settings.running, problems: problems) }
+
+    /// Sorts `message` into the problem it belongs to. The capture hint and the waiting text have their own places.
+    nonisolated static func messageKind(_ message: String?, hint: Bool, waiting: String?, engineRunning: Bool)
+        -> (startFailure: String?, noSpeaker: Problem.NoSpeakerReason?, notice: String?) {
+        guard let message, !hint else { return (nil, nil, nil) }
+        switch message {
+        case noSpeakerMessage: return (nil, .nothingTicked, nil)
+        case disconnectedMessage: return (nil, .allAbsent, nil)
+        case wiredNeededMessage: return (nil, .wiredNeeded, nil)
+        default: return message == waiting || engineRunning ? (nil, nil, message) : (message, nil, nil)
+        }
+    }
+
+    /// The user closed an info banner, or a "disconnected" banner.
+    func dismiss(_ problem: Problem) {
+        if case .lost(let uid) = problem { dismissLost(uid) } else if problem.severity == .info { dismissedInfos.insert(problem.id) }
+    }
+
+    func dismissLost(_ uid: String) { lostDuringPlay.remove(uid) }
+
+    /// Views showing meters call this with true on appear and false on disappear; polling runs while any is showing.
+    func watchLevels(_ on: Bool) {
+        levelWatchers = max(0, levelWatchers + (on ? 1 : -1))
+        guard !isUnitTestHost else { return }
+        if levelWatchers == 0 { levelTask?.cancel(); levelTask = nil; levels = [:]; return }
+        guard levelTask == nil else { return }
+        levelTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(33))
+                guard let self, !Task.isCancelled else { return }
+                self.levels = self.outputs.mapValues {
+                    Problems.smoothed(new: Problems.meterFraction(peak: $0.context.lastBlockPeak),
+                                      previous: self.levels[$0.device.uid] ?? 0, seconds: 1.0 / 30)
+                }
+            }
+        }
+    }
 
     func openCaptureSettings() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture")!)
@@ -162,18 +277,23 @@ final class AppModel {
         notHeard = []
         showsMicHint = false
         calibrationStatus = nil
+        lineUpOutcome = nil
         guard await MicInput.allowed() else {
             calibrationStatus = Self.micHint
             showsMicHint = true
+            lineUpOutcome = .failed(.micNotAllowed)
             return
         }
-        guard let mic = microphone else { calibrationStatus = "No microphone found."; return }
+        guard let mic = microphone else { calibrationStatus = "No microphone found."; lineUpOutcome = .failed(.noMicrophone); return }
         guard self.engine == engine, !outputs.isEmpty else { return }   // stopped while asking
         calibrating = true
         holdEq(delayMs: 0)
         toneAtCalibrationStart = settings.matchTone
         calibrationStatus = "Getting ready…"
         let speakers = outputs.map { (uid: $0.key, slot: $0.value.slot) }
+        calibrationOrder = speakers.map(\.uid)
+        calibrationPhase = .preparing
+        let count = speakers.count
         silenceWatch?.cancel()
         silenceWatch = nil
         engine_set_master(engine, 0)
@@ -184,18 +304,26 @@ final class AppModel {
         tap = nil
         nonisolated(unsafe) let e = engine   // used by the calibrator only; nothing frees it while `calibrating`
         do {
-            let results = try await Calibrator.run(engine: e, captureRate: engineRate, mic: mic, speakers: speakers) { text in
-                Task { @MainActor [weak self] in if self?.calibrating == true { self?.calibrationStatus = text } }
+            let results = try await Calibrator.run(engine: e, captureRate: engineRate, mic: mic, speakers: speakers) { phase in
+                Task { @MainActor [weak self] in
+                    guard let self, calibrating else { return }
+                    calibrationPhase = phase
+                    if let text = phase.text(of: count) { calibrationStatus = text }
+                }
             }
             store(results)
             calibrationStatus = notHeard.isEmpty ? "Calibrated \(results.count) speaker\(results.count == 1 ? "" : "s")." : nil
+            lineUpOutcome = .finished
         } catch is CancellationError {
             calibrationStatus = "Calibration stopped."
+            lineUpOutcome = .stopped
         } catch CalibrationError.silentMicrophone {
             calibrationStatus = Self.micHint
             showsMicHint = true
+            lineUpOutcome = .failed(.silentMicrophone)
         } catch {
             calibrationStatus = error.localizedDescription
+            lineUpOutcome = .failed(CalibrationFailure(error, name: speakerName))
         }
         finishCalibration(engine: engine)
     }
@@ -204,6 +332,7 @@ final class AppModel {
     private func finishCalibration(engine: OpaquePointer) {
         resumeCapture(engine: engine)
         calibrating = false
+        calibrationPhase = nil
         if settings.matchTone != toneAtCalibrationStart {   // the switch was flipped during the run (its didSet did nothing)
             let trimmed = Self.retrimmed(settings, among: Self.balanceSet(running: Set(outputs.keys), notHeard: notHeard))
             if trimmed != settings { settings = trimmed }
@@ -233,16 +362,71 @@ final class AppModel {
         settings = Self.applying(results, to: settings)
     }
 
+    /// A speaker's name for a message: the device's, else the one last seen, else `uid` itself.
+    private func speakerName(_ uid: String) -> String {
+        devices.first { $0.uid == uid }?.name ?? settings.speakers[uid]?.name ?? uid
+    }
+
+    /// Sound is checked for sync: the speakers play clicks, the microphone listens, and the offsets between speakers are reported.
+    func checkSync() {
+        if let refusal = Self.calibrationRefusal(fileActive: fileSource || pendingFile != nil || player != nil) {
+            message = refusal
+            return
+        }
+        guard calibrationTask == nil, let engine, !outputs.isEmpty else { return }
+        calibrationTask = Task {
+            await runSyncCheck(engine: engine)
+            calibrationTask = nil
+        }
+    }
+
+    /// The same envelope as `runCalibration`: capture off, master 0, `calibrating` holds the mixing; every exit resumes it.
+    private func runSyncCheck(engine: OpaquePointer) async {
+        syncCheck = nil
+        showsMicHint = false
+        guard await MicInput.allowed() else { calibrationStatus = Self.micHint; showsMicHint = true; return }
+        guard let mic = microphone else { calibrationStatus = "No microphone found."; return }
+        guard self.engine == engine, !outputs.isEmpty else { return }
+        let speakers = outputs.compactMap { uid, output in
+            settings.speakers[uid]?.measuredLatencyMs.map { (uid: uid, slot: output.slot, latencyMs: Double($0)) }
+        }
+        guard speakers.count == outputs.count else { return }   // every playing speaker needs a measured delay
+        calibrating = true
+        checkingSync = true
+        toneAtCalibrationStart = settings.matchTone
+        silenceWatch?.cancel()
+        silenceWatch = nil
+        engine_set_master(engine, 0)
+        engine_set_night(engine, 0)
+        engine_set_dialogue(engine, 0)
+        try? await Task.sleep(for: .milliseconds(50))
+        tap?.stop()
+        tap = nil
+        nonisolated(unsafe) let e = engine   // used by the check only; nothing frees it while `calibrating`
+        do {
+            let report = try await SelfTest.run(engine: e, captureRate: engineRate, mic: mic, speakers: speakers, progress: { _ in })
+            syncCheck = SyncCheck(report, at: Date())
+        } catch is CancellationError {
+        } catch {
+            calibrationStatus = error.localizedDescription
+        }
+        checkingSync = false
+        finishCalibration(engine: engine)
+    }
+
     /// `settings` with a run's results stored. A heard speaker without band data (`tone == nil`) has no fresh mid level:
     /// its old one is dropped so the fresh sweep level is used; its old cuts and their loss are kept.
     // lean: an unheard speaker keeps a curve matched to an older target; clear it if it sounds off after a partial calibration.
-    nonisolated static func applying(_ results: [CalibrationResult], to settings: Settings) -> Settings {
+    nonisolated static func applying(_ results: [CalibrationResult], to settings: Settings, at now: Date = Date()) -> Settings {
         var s = settings
         var heard = Set<String>()
         for r in results {
             guard let ms = r.latencyMs else { continue }
             heard.insert(r.uid)
             s.speakers[r.uid, default: SpeakerSettings()].measuredLatencyMs = ms
+            s.speakers[r.uid, default: SpeakerSettings()].calibratedAt = now
+            s.speakers[r.uid, default: SpeakerSettings()].calibratedDistance =
+                s.speakers[r.uid].map { hypot($0.x - s.listenerX, $0.y - s.listenerY) }
             if let level = r.levelDb { s.speakers[r.uid, default: SpeakerSettings()].measuredLevelDb = level }
             if let t = r.tone {
                 s.speakers[r.uid, default: SpeakerSettings()].eqDb = t.eqDb
@@ -551,8 +735,17 @@ final class AppModel {
         }
     }
 
+    /// Ticked speakers that vanished while playing, plus those already lost and still gone.
+    nonisolated static func lost(previous: Set<String>, running: Set<String>, present: Set<String>, enabled: Set<String>) -> Set<String> {
+        previous.union(running).subtracting(present).intersection(enabled)
+    }
+
     private func devicesChanged() {
+        let before = Set(devices.map(\.uid))
         devices = audio.outputs()
+        let present = Set(devices.map(\.uid))
+        lostDuringPlay = Self.lost(previous: lostDuringPlay, running: Set(outputs.keys).intersection(before), present: present,
+                                   enabled: enabledUIDs(settings))
         inputs = audio.inputs()
         placeNewSpeakers()   // a speaker that appears later (replug) gets its spot too
         guard !calibrating else { return }   // the run checks its own devices; its end calls this again
@@ -722,6 +915,7 @@ final class AppModel {
 
     /// Returns whether audio is now running.
     private func start() -> Bool {
+        lostDuringPlay.subtract(devices.map(\.uid))   // back since it went
         message = nil
         showsCaptureHint = false
         guard !wantedDevices.isEmpty else { message = noSpeakerText; return false }
@@ -734,7 +928,7 @@ final class AppModel {
             let rate = tap?.sampleRate ?? Self.waitingRate
             guard let engine = engine_new(rate) else {
                 tap?.stop()
-                message = "Surround cannot use the capture rate of \(rate) Hz."
+                message = "Surround can’t work with your Mac’s current sound settings. Try another output in System Settings › Sound, then try again."
                 return false
             }
             self.engine = engine
@@ -785,6 +979,13 @@ final class AppModel {
         clearWaiting()
         for output in outputs.values { output.stop() }
         outputs = [:]
+        playing = []
+        levels = [:]
+        roles = [:]
+        dropoutHistory = [:]
+        dropoutsLastMinute = [:]
+        stuttering = [:]
+        hasHeardSound = false
         if let engine {
             engine_free(engine)
             ProcessInfo.processInfo.enableSuddenTermination()
@@ -848,6 +1049,7 @@ final class AppModel {
             do { outputs[uid] = try startOutput(engine: engine, device: device) }
             catch { failure = "\(device.name): \(error.localizedDescription)"; message = failure }
         }
+        playing = Set(outputs.keys)
         syncMixing()
         return failure
     }
@@ -856,12 +1058,12 @@ final class AppModel {
     /// Drags come here too: only `engine_set_*` calls, no start, stop or rebuild. A calibration run owns the mixing meanwhile.
     private func syncMixing() {
         guard let engine, !outputs.isEmpty, !calibrating else { return }
-        let running = outputs.map { uid, output in (s: settings.speakers[uid] ?? SpeakerSettings(), output: output) }
+        let running = outputs.map { uid, output in (uid: uid, s: settings.speakers[uid] ?? SpeakerSettings(), output: output) }
         let mix = Self.steered(listenerX: settings.listenerX, listenerY: settings.listenerY,
                                speakers: running.map { Self.MixInput(x: $0.s.x, y: $0.s.y, width: $0.s.width, hasBass: $0.s.hasBass,
                                                                        volume: $0.s.volume, trimDb: $0.s.trimDb) })
         let result = applyMixing(engine: engine, speakers: running.indices.map { i in
-            let (s, output) = running[i]
+            let (_, s, output) = running[i]
             return (slot: output.slot, latencyMs: Double(s.measuredLatencyMs ?? Float(output.device.reportedLatencyMs)),
                     nudgeMs: Double(s.nudgeMs), matrix: mix.matrices[i])
         }, eqDb: running.map { settings.matchTone || eqHeldSlots.contains($0.output.slot) ? $0.s.eqDb : SpeakerSettings.flatEq })
@@ -874,6 +1076,10 @@ final class AppModel {
         engine_set_surround_level(engine, mix.behind ? Self.clampedVolume(settings.surroundLevel) : 0)
         syncScene(engine: engine)
         noSurroundBehind = !mix.behind
+        let found = Dictionary(uniqueKeysWithValues: zip(running.map { $0.uid }, Self.roleChannels(listenerX: settings.listenerX, listenerY: settings.listenerY, speakers: running.map {
+            MixInput(x: $0.s.x, y: $0.s.y, width: $0.s.width, hasBass: $0.s.hasBass, volume: 1, trimDb: nil) })))
+        if found != roles { roles = found }
+        dismissedInfos.formIntersection(Set(allProblems.map(\.id)))   // an info that went away comes back un-dismissed
         mixTotalMs = result.totalMs   // the picture follows a change within a poll (watchPlayer)
         totalDelayMs = pictureDelayMs   // the Mac's sound counts as stereo
 
@@ -887,6 +1093,9 @@ final class AppModel {
             copy.speakers[uid]!.y = p.y
             copy.speakers[uid]!.hasBass = devices.first { $0.uid == uid }?.name.contains("Creative") == true
             copy.speakers[uid]!.placed = true
+        }
+        for d in devices where copy.speakers[d.uid] != nil && copy.speakers[d.uid]?.name != d.name {
+            copy.speakers[d.uid]?.name = SpeakerSettings.cleanedName(d.name)   // for its row while it is unplugged
         }
         if copy != settings { settings = copy }   // one write; the re-entry finds nothing left to place
     }
@@ -914,6 +1123,9 @@ final class AppModel {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, !Task.isCancelled, let engine = self.engine else { return }
                 self.underruns = self.outputs.mapValues { engine_underruns(engine, $0.slot) }
+                self.dropoutHistory = self.underruns.reduce(into: [:]) { h, u in h[u.key] = Array(((self.dropoutHistory[u.key] ?? []) + [u.value]).suffix(61)) }
+                self.dropoutsLastMinute = self.dropoutHistory.mapValues(Problems.dropoutsInLastMinute)
+                self.stuttering = Problems.stutterers(previous: Set(self.stuttering.keys), counts: self.dropoutsLastMinute)
             }
         }
     }
@@ -955,6 +1167,14 @@ final class AppModel {
         return (matrices, behind)
     }
 
+    /// Each speaker's main bed channels by direction alone (before volume and loudness), strongest first.
+    nonisolated static func roleChannels(listenerX: Float, listenerY: Float, speakers: [MixInput]) -> [[Int]] {
+        let geoms = speakers.map { EngineSpeakerGeom(x: $0.x, y: $0.y, width: $0.width, has_bass: $0.hasBass) }
+        var m = [Float](repeating: 0, count: speakers.count * 12)
+        _ = engine_steer(listenerX, listenerY, geoms, speakers.count, &m, nil)
+        return speakers.indices.map { Problems.roles(matrix: Array(m[$0 * 12..<($0 + 1) * 12]), hasBass: speakers[$0].hasBass) }
+    }
+
     /// Plain stereo into one speaker at `volume`.
     nonisolated static func passThrough(volume: Float) -> [Float] {
         let v = clampedVolume(volume)
@@ -980,11 +1200,13 @@ final class AppModel {
     }
 
     private func watchSilence() {
+        hasHeardSound = false
         silenceWatch = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, let tap = self.tap else { return }
                 if tap.heardSound {
+                    hasHeardSound = true
                     if showsCaptureHint { message = nil; showsCaptureHint = false }
                     return   // the hint is only for "nothing ever arrived"
                 }
@@ -997,8 +1219,8 @@ final class AppModel {
     }
 }
 
-/// True inside the unit-test host: no saved settings are read or written and no audio starts.
-let isUnitTestHost = ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil
+/// True inside the unit-test host, and for `--render-ui`: no saved settings are read or written and no audio starts.
+let isUnitTestHost = ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil || CommandLine.arguments.contains("--render-ui")
 
 /// Sets every speaker's 12-float matrix, added delay and, when `eqDb` is given (ten gains per speaker, in order),
 /// tone correction. Returns what `AppModel.delays` computed.

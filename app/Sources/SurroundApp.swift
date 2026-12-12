@@ -124,7 +124,8 @@ enum Launcher {
             var results: [CalibrationResult] = []
             var allHeard = true
             for run in 1...(args.contains("--calibrate") ? repeats : 1) {
-                results = try await Calibrator.run(engine: engine, captureRate: rate, mic: mic, speakers: speakers, progress: log)
+                results = try await Calibrator.run(engine: engine, captureRate: rate, mic: mic, speakers: speakers,
+                                                 progress: { if let t = $0.text(of: speakers.count) { log(t) } })
                 allHeard = allHeard && results.allSatisfy { $0.latencyMs != nil }
                 func list(_ v: [Float]?) -> Any { v.map { $0.map { $0.isFinite ? rounded(Double($0)) : NSNull() } } ?? NSNull() }
                 json(["run": run, "mic": mic.uid, "matchTone": matchTone, "speakers": results.map {
@@ -418,7 +419,7 @@ struct SurroundApp: App {
                 }
                 ScenePicker(model: model)
                 if model.settings.scene == .night {
-                    Text("Tames loud moments and trims bass. Turn the volume up to taste.").font(.caption).foregroundStyle(.secondary)
+                    Text("Tames loud moments and trims bass.").font(.caption).foregroundStyle(.secondary)
                 }
                 if let total = model.totalDelayMs {
                     let text = "\(Int(total.rounded())) ms"

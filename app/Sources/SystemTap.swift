@@ -1,16 +1,19 @@
 import CoreAudio
 import Foundation
 import Synchronization
+import os
 
 enum AudioError: LocalizedError {
     case deviceGone(String), tooManySpeakers, nothingPlaying, osStatus(OSStatus, String)
 
     var errorDescription: String? {
         switch self {
-        case .deviceGone(let name): "\(name) is not available."
-        case .tooManySpeakers: "Surround can play on at most 8 speakers."
-        case .nothingPlaying: "None of the chosen apps is playing."
-        case .osStatus(let status, let what): "\(what) (error \(status))."
+        case .deviceGone(let name): return "\(name) isn’t connected."
+        case .tooManySpeakers: return "Surround can play on up to 8 speakers. Untick one to add another."
+        case .nothingPlaying: return "None of the chosen apps is playing."
+        case .osStatus(let status, let what):
+            Logger(subsystem: "local.surround", category: "audio").error("\(what, privacy: .public) (error \(status))")
+            return what
         }
     }
 }
