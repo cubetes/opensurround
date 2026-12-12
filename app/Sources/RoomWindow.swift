@@ -139,6 +139,7 @@ struct RoomWindow: View {
     @State private var showLineUp = false
     @State private var focusRequest: String?
     @State private var moreOpen = false
+    @State private var suggesting = false   // the placement helper's ghosts are shown
     private var dragging: String?   // snapshots only: a marker shown mid-drag
     @Environment(RoomRouter.self) private var router: RoomRouter?
     @Environment(\.openWindow) private var openWindow
@@ -146,9 +147,10 @@ struct RoomWindow: View {
     @Environment(\.undoManager) private var undoManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(model: AppModel, selection: String? = nil, dragging: String? = nil) {
+    init(model: AppModel, selection: String? = nil, dragging: String? = nil, suggesting: Bool = false) {
         self.model = model
         _selection = State(initialValue: selection)
+        _suggesting = State(initialValue: suggesting)
         self.dragging = dragging
     }
 
@@ -198,7 +200,7 @@ struct RoomWindow: View {
             VStack(spacing: 0) {
                 bannerArea
                 RoomPlanView(model: model, selection: $selection, focusRequest: $focusRequest, dragging: dragging,
-                             showDetails: { inspectorShown = true })
+                             ghosts: suggesting ? model.placementSuggestion() : [], showDetails: { inspectorShown = true })
             }
             .inspector(isPresented: $inspectorShown) {
                 inspector.inspectorColumnWidth(min: 280 * scale, ideal: 300 * scale, max: 360 * scale)
@@ -219,10 +221,17 @@ struct RoomWindow: View {
             if let uid = selection, model.settings.speakers[uid] != nil || model.devices.contains(where: { $0.uid == uid }) {
                 SpeakerInspector(model: model, uid: uid, onButton: handle)
             } else {
-                RoomInspector(model: model, lineUp: { showLineUp = true })
+                RoomInspector(model: model, suggesting: $suggesting, lineUp: { showLineUp = true }, usePositions: usePositions)
             }
         }
         .animation(.easeInOut(duration: 0.2), value: selection)
+    }
+
+    /// "Use These Positions": every suggested speaker moves in one undoable step. The line-up goes stale by itself, as after a drag.
+    private func usePositions(_ spots: [Placement.Spot]) {
+        RoomPlanView.commit(spots.map { (id: $0.uid, old: model.settings.spot(of: $0.uid), new: PlanSpot(x: $0.x, y: $0.y)) },
+                            name: "Use Suggested Positions", model: model, undo: undoManager,
+                            animation: reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.9))
     }
 
     // MARK: toolbar and shortcuts (design §3.3.1, §5.4)

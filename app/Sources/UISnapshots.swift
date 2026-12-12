@@ -264,13 +264,13 @@ enum UISnapshots {
              titled: false, sample: { AppModel.SampleState() }, view: { _ in AnyView(MenuBarIcons(dark: appearance == "dark")) })
     }
 
-    /// The Room window, 1120 x 720 (1280 x 800 at Largest). `selected` is the speaker open in the inspector, `dragging` one shown mid-drag.
+    /// The Room window, 1120 x 720 (1280 x 800 at Largest). `selected` is the speaker open in the inspector, `dragging` one shown mid-drag, `suggesting` the placement helper open.
     private static func room(_ n: Int, _ state: String, _ appearance: String, _ textSize: String = "std", selected: String? = nil,
-                             dragging: String? = nil, edits: [Edit] = []) -> Shot {
+                             dragging: String? = nil, suggesting: Bool = false, edits: [Edit] = []) -> Shot {
         Shot(number: n, screen: "room", state: state, appearance: appearance, textSize: textSize,
              size: textSize == "largest" ? CGSize(width: 1280, height: 800) : CGSize(width: 1120, height: 720),
              sample: { var s = sample(); for e in edits { e(&s) }; return s },
-             view: { AnyView(RoomWindow(model: $0, selection: selected, dragging: dragging)) })
+             view: { AnyView(RoomWindow(model: $0, selection: selected, dragging: dragging, suggesting: suggesting)) })
     }
 
     /// The line-up sheet, 520 pt wide, as tall as its content. It is a sheet over the Room window; drawn alone, on the window colour.
@@ -297,7 +297,7 @@ enum UISnapshots {
 
     private static let videoSize = CGSize(width: 960, height: 600), audioSize = CGSize(width: 420, height: 520)
 
-    /// Design §7.3, rows 01 to 48.
+    /// Design §7.3, rows 01 to 48, and 49 to 50 from the plan's task 17b (ruled: the table grows from 48 to 50).
     static let table: [Shot] = [
         icons(1, "light"),
         icons(2, "dark"),
@@ -347,6 +347,8 @@ enum UISnapshots {
         player(46, "audio", "light", size: audioSize, edits: [healthy, { $0.player = nightDrive }]),
         player(47, "error", "light", size: CGSize(width: 420, height: 300), edits: [healthy, unreadable]),
         player(48, "audio", "dark", "largest", size: CGSize(width: 420, height: 560), edits: [healthy, { $0.player = nightDrive }]),
+        room(49, "suggest", "light", suggesting: true, edits: [healthy]),
+        room(50, "suggest", "dark", suggesting: true, edits: [healthy]),
     ]
 
     /// The shot a `--show-ui` argument names: its number ("04"), its `screen-state` ("popover-on", the first), or its file name.

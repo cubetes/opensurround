@@ -176,6 +176,7 @@ struct RoomPlanView: View {
     var compact = false               // set-up step 3: no meters, no role lines
     @Binding var focusRequest: String?   // the sidebar asks for the keyboard to go to this marker
     var showDetails: () -> Void
+    var ghosts: [Placement.Spot] = []   // the placement helper's spots: drawn, never focused or clicked
 
     private struct Drag: Equatable {
         var id: String
@@ -194,8 +195,9 @@ struct RoomPlanView: View {
 
     /// `dragging` (snapshots only) shows that marker mid-drag.
     init(model: AppModel, selection: Binding<String?>, compact: Bool = false, focusRequest: Binding<String?> = .constant(nil),
-         dragging: String? = nil, showDetails: @escaping () -> Void = {}) {
+         dragging: String? = nil, ghosts: [Placement.Spot] = [], showDetails: @escaping () -> Void = {}) {
         self.model = model
+        self.ghosts = ghosts
         _selection = selection
         self.compact = compact
         _focusRequest = focusRequest
@@ -242,16 +244,22 @@ struct RoomPlanView: View {
     /// Moves `id` to `new` and registers a way back to `old`. Undoing registers the redo the same way.
     static func commit(_ id: String, from old: PlanSpot, to new: PlanSpot, name: String, model: AppModel, undo: UndoManager?,
                        animation: Animation? = nil) {
+        commit([(id, old, new)], name: name, model: model, undo: undo, animation: animation)
+    }
+
+    /// Moves several markers in one write and one undo step (the placement helper's "Use These Positions").
+    static func commit(_ moves: [(id: String, old: PlanSpot, new: PlanSpot)], name: String, model: AppModel, undo: UndoManager?,
+                       animation: Animation? = nil) {
         withAnimation(animation) {
             var copy = model.settings
-            copy.place(id, at: new)
+            for m in moves { copy.place(m.id, at: m.new) }
             model.settings = copy
         }
-        let landed = model.settings.spot(of: id)
-        guard landed != old, let undo else { return }
+        let back = moves.map { (id: $0.id, old: model.settings.spot(of: $0.id), new: $0.old) }
+        guard back.contains(where: { $0.old != $0.new }), let undo else { return }
         nonisolated(unsafe) let u = undo   // the handler runs on the main thread, where the manager lives
         undo.registerUndo(withTarget: model) { m in
-            MainActor.assumeIsolated { commit(id, from: landed, to: old, name: name, model: m, undo: u, animation: animation) }
+            MainActor.assumeIsolated { commit(back, name: name, model: m, undo: u, animation: animation) }
         }
         undo.setActionName(name)
     }
@@ -367,6 +375,15 @@ struct RoomPlanView: View {
                         ctx.stroke(arc(a, b), with: .color(Style.outline), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [4, 4]))
                     }
                 }
+                // placement ghosts: a dashed ring at each suggested spot, with a thin line from the speaker's puck
+                for g in ghosts {
+                    let to = screen(PlanSpot(x: g.x, y: g.y), size), from = screen(s.spot(of: g.uid), size)
+                    var line = Path(); line.move(to: from); line.addLine(to: to)
+                    ctx.stroke(line, with: .color(Style.outline), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                    let ring = Path(ellipseIn: CGRect(x: to.x - 18, y: to.y - 18, width: 36, height: 36))
+                    ctx.fill(ring, with: .color(Style.surface.opacity(0.7)))
+                    ctx.stroke(ring, with: .color(Color.accentColor), style: StrokeStyle(lineWidth: 2, dash: [4, 3]))
+                }
                 // width bars: the line between a speaker's left and right sides, across its direction from the listener
                 for (a, b) in widthBars(rows, size: size, listener: listener) {
                     var bar = Path(); bar.move(to: a); bar.addLine(to: b)
@@ -456,12 +473,13 @@ struct RoomPlanView: View {
         let r = max(scale(size), 44)
         let side = CGSize(width: r / 2 + 6, height: r * 0.866 + 6)   // each surround arc's box (90° to 150° from the front)
         let ends = widthBars(rows, size: size, listener: listener).flatMap { [$0.0, $0.1] }.map { CGRect(x: $0.x - 6, y: $0.y - 6, width: 12, height: 12) }
+        let ghostBoxes = ghosts.map { g -> CGRect in let c = screen(PlanSpot(x: g.x, y: g.y), size); return CGRect(x: c.x - 18, y: c.y - 18, width: 36, height: 36) }
         let rects = PlanLabels.place(sizes: lines.map { PlanLabels.size(name: $0.0, role: $0.1, scale: model.settings.textScale) },
                                      centres: rows.map { screen(PlanSpot(x: s.speakers[$0.uid]?.x ?? 0, y: s.speakers[$0.uid]?.y ?? 0), size) },
                                      room: room, blocked: [CGRect(x: listener.x - 24, y: listener.y - 24, width: 48, height: 48)],   // the listener;
                                      soft: [CGRect(x: listener.x - r / 2, y: listener.y - r - 3, width: r, height: r * 0.134 + 6),   // the front arc (±30° of radius r),
                                             CGRect(x: listener.x + r / 2 - 3, y: listener.y - 3, width: side.width, height: side.height),   // both surround arcs,
-                                            CGRect(x: listener.x - r - 3, y: listener.y - 3, width: side.width, height: side.height)] + ends)   // and the width-bar ends
+                                            CGRect(x: listener.x - r - 3, y: listener.y - 3, width: side.width, height: side.height)] + ends + ghostBoxes)   // the width-bar ends, and the placement ghosts
         return ZStack {
             ForEach(rows.indices.filter { rows[$0].uid != drag?.id }, id: \.self) { i in   // the readout stands in for the label being dragged
                 VStack(spacing: 0) {

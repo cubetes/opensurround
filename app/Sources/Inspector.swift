@@ -214,7 +214,41 @@ struct RoomSizeField: View {
 /// What is shown when nothing, or the listener, is selected (design §3.3.6).
 struct RoomInspector: View {
     @Bindable var model: AppModel
+    @Binding var suggesting: Bool
     var lineUp: () -> Void
+    var usePositions: ([Placement.Spot]) -> Void
+
+    /// The placement helper (plan task 17b): the button, then the advice with Use These Positions and Done.
+    @ViewBuilder private func placement(_ spots: [Placement.Spot]) -> some View {
+        let s = model.settings
+        let now = Dictionary(uniqueKeysWithValues: model.placementSpeakers().map { ($0.uid, $0) })
+        if suggesting && !spots.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(spots, id: \.uid) { spot in
+                    if let from = now[spot.uid] {
+                        Text(Placement.advice(for: spot, name: model.speakerName(spot.uid), from: from, listenerX: s.listenerX, listenerY: s.listenerY))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .accessibilityElement(children: .contain).accessibilityLabel("Suggested placement")
+            Helper("Move the speakers, then press Use These Positions and line up again.")
+            HStack {
+                Button { usePositions(spots); suggesting = false } label: { Text("Use These Positions").frame(maxWidth: .infinity).hitTarget() }
+                    .buttonStyle(.borderedProminent).controlSize(s.textScale >= 1.4 ? .large : .regular)
+                    .accessibilityHint("Moves the speakers on the plan to the suggested spots. You can undo it.")
+                Button { suggesting = false } label: { Text("Done").hitTarget() }
+                    .buttonStyle(.bordered).controlSize(s.textScale >= 1.4 ? .large : .regular)
+                    .accessibilityHint("Hides the suggested spots.")
+            }
+        } else {
+            Button { suggesting = true } label: { Text("Suggest Placement").frame(maxWidth: .infinity).hitTarget() }
+                .buttonStyle(.bordered).controlSize(s.textScale >= 1.4 ? .large : .regular)
+                .disabled(spots.isEmpty)
+                .accessibilityHint(spots.isEmpty ? "Tick a speaker that is connected first." : "Shows where to put your speakers for the best surround.")
+            if spots.isEmpty { Helper("Tick a speaker that is connected, then ask where to put it.") }
+        }
+    }
 
     private func sizeRow(_ name: String, _ key: WritableKeyPath<Settings, Float>) -> some View {
         LabeledContent(name) {
@@ -239,6 +273,7 @@ struct RoomInspector: View {
             Section("Room") {
                 sizeRow("Width", \.roomWidth)
                 sizeRow("Depth", \.roomDepth)
+                placement(model.placementSuggestion())
                 Helper("The plan is the room seen from above. You are the arrow, facing the front.")
             }
             Section("Lining up") {

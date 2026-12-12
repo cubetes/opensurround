@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import Surround
 
-/// The set-up flow's rules (design §3.4), the Player window's words (§3.6), and the snapshot rows 36 to 48.
+/// The set-up flow's rules (design §3.4), the Player window's words (§3.6), and the snapshot rows 36 to 50.
 @MainActor
 struct SetUpPlayerTests {
     private func device(_ uid: String, id: AudioDeviceID) -> AudioDevice {
@@ -203,15 +203,15 @@ struct SetUpPlayerTests {
     // MARK: snapshot rows 36 to 48
 
     @Test func theSetUpAndPlayerRowsHaveTheDesignsNamesAndSizes() {
-        #expect(UISnapshots.table.count == 48)
+        #expect(UISnapshots.table.count == 50)   // ruled 2026-12-12: task 17b adds 49 and 50
         let rows = UISnapshots.table.dropFirst(35)
         #expect(rows.map(\.file) == [
             "36-setup-1-welcome-light-std.png", "37-setup-2-speakers-light-std.png", "38-setup-3-place-light-std.png",
             "39-setup-4-listen-light-std.png", "40-setup-4-capture-light-std.png", "41-setup-5-micblocked-dark-std.png",
             "42-setup-6-done-light-std.png", "43-setup-2-speakers-dark-largest.png", "44-player-video-light-std.png",
             "45-player-video-dark-std.png", "46-player-audio-light-std.png", "47-player-error-light-std.png",
-            "48-player-audio-dark-largest.png"])
-        #expect(UISnapshots.table.map(\.number) == Array(1...48) && Set(UISnapshots.table.map(\.file)).count == 48)
+            "48-player-audio-dark-largest.png", "49-room-suggest-light-std.png", "50-room-suggest-dark-std.png"])
+        #expect(UISnapshots.table.map(\.number) == Array(1...50) && Set(UISnapshots.table.map(\.file)).count == 50)
         #expect(rows.prefix(8).allSatisfy { $0.size == CGSize(width: 760, height: 620) })
         #expect(UISnapshots.shot(named: "44")?.size == CGSize(width: 960, height: 600) && UISnapshots.shot(named: "45")?.size == CGSize(width: 960, height: 600))
         #expect(UISnapshots.shot(named: "46")?.size == CGSize(width: 420, height: 520) && UISnapshots.shot(named: "48")?.size == CGSize(width: 420, height: 560))   // the fixed window grows 100 pt per +1.0 of text scale
