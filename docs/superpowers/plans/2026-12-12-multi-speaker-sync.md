@@ -505,3 +505,19 @@ final class FilePlayer: @unchecked Sendable {
 - [ ] **Step 3: Agent check (no microphone needed).** Generate `channel-id.caf`: 6 s, one second of 440 Hz at 0.25 in each bed channel in turn, silence elsewhere. Run `--play-file channel-id.caf --plan --speaker <dell> --speaker <macbook>` with `--volume` 0.05 for both: `sourceChannels` 6, both speakers `peakOut` > 0, underruns 0. Then a per-second variant (`--seconds 1` windows or a per-second peak list in the JSON) showing that with two speakers placed front-left and front-right, the L second is louder on the left speaker and the R second on the right.
 - [ ] **Step 4: 👂 (owner sitting 4):** play a 5.1 film file: speech from the front, effects around; lips match speech; pause and resume stay matched; a channel-identification file names each speaker correctly.
 - [ ] **Step 5:** Commit "app: built-in 5.1 file player".
+
+### Task 14: Choose which apps play through the speakers
+
+Added 2026-12-12 at the owner's request (Spotify to the surround system, the rest left alone).
+
+**Files:** Modify `SystemTap.swift`, `Settings.swift`, `AppModel.swift`, `SurroundApp.swift`
+
+- `Settings` gains `captureApps: [String] = []` (bundle identifiers; empty = everything, as today).
+- `SystemTap.init(bundleIDs: [String])`: empty → today's global tap excluding our own process; otherwise a stereo mixdown tap of only the processes whose bundle identifier matches (`kAudioHardwarePropertyProcessObjectList`, `kAudioProcessPropertyBundleID`; helper processes such as "com.spotify.client.helper" match by prefix), still `.mutedWhenTapped` so only those apps are silenced on the normal output. Processes that start later: rebuild the tap when the process list changes (`kAudioHardwarePropertyProcessObjectList` listener, coalesced 0.5 s).
+- Menu: "Source" submenu — "Everything", then one tick per app currently making sound or already chosen (name from `NSRunningApplication`). Changing it restarts only the tap.
+- Headless: `--capture-app <bundle id>` (repeatable) for `--run-seconds`.
+- [ ] **Step 1: Failing tests** for the pure matcher (bundle list + chosen ids → process objects; prefix rule; empty = all).
+- [ ] **Step 2:** Implement. **Step 3: Agent check:** with the afplay loop running, `--run-seconds 5 --capture-app com.apple.afplay` (or whatever identifier `afplay` reports — check the process list; if it has none, use a small app that has one) gives `peakIn` > 0; `--capture-app com.example.none` gives `peakIn` 0 and the loop stays audible on the normal output.
+- [ ] **Step 4: 👂:** Spotify chosen: music from the speakers, a system alert from the Mac's normal output.
+- [ ] **Step 5:** Commit "app: choose which apps play".
+
