@@ -1,5 +1,6 @@
 pub mod calib;
 pub mod engine;
+pub mod ffi;
 pub mod resample;
 pub mod ring;
 pub mod steer;

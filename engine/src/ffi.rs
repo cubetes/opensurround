@@ -1,0 +1,349 @@
+//! C interface. Thin wrappers only; the header is `include/engine.h`, written by hand.
+//! No wrapper indexes or unwraps in a way that can panic, so nothing unwinds across the boundary.
+use crate::calib;
+use crate::engine::Engine;
+use crate::steer::{self, Matrix, Pos, SpeakerGeom};
+use crate::{BASE_MS, BED};
+use std::slice::{from_raw_parts, from_raw_parts_mut};
+
+#[repr(C)]
+pub struct EngineSpeakerGeom {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub has_bass: bool,
+}
+
+/// Borrow `len` items; None for a null pointer, zero length or a length that overflows.
+unsafe fn input<'a, T>(p: *const T, len: usize) -> Option<&'a [T]> {
+    (!p.is_null() && len > 0).then(|| from_raw_parts(p, len))
+}
+unsafe fn output<'a, T>(p: *mut T, len: usize) -> Option<&'a mut [T]> {
+    (!p.is_null() && len > 0).then(|| from_raw_parts_mut(p, len))
+}
+
+/// Run `f` on the engine unless the pointer is null.
+unsafe fn with<R>(e: *const Engine, f: impl FnOnce(&Engine) -> R) -> Option<R> {
+    e.as_ref().map(f)
+}
+
+#[no_mangle]
+pub extern "C" fn engine_new(capture_rate: f64) -> *mut Engine {
+    Box::into_raw(Box::new(Engine::new(capture_rate)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_free(e: *mut Engine) {
+    if !e.is_null() {
+        drop(Box::from_raw(e));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_add_speaker(e: *const Engine, device_rate: f64) -> i32 {
+    with(e, |e| e.add_speaker(device_rate)).flatten().map_or(-1, |id| id as i32)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_remove_speaker(e: *const Engine, id: u32) {
+    with(e, |e| e.remove_speaker(id));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_set_matrix(e: *const Engine, id: u32, m: *const f32) {
+    if let Some(m) = input(m, 2 * BED) {
+        let mut mat: Matrix = [[0.0; BED]; 2];
+        mat[0].copy_from_slice(&m[..BED]);
+        mat[1].copy_from_slice(&m[BED..]);
+        with(e, |e| e.set_matrix(id, &mat));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_set_delay_ms(e: *const Engine, id: u32, added_ms: f32) {
+    with(e, |e| e.set_delay_ms(id, added_ms));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_set_master(e: *const Engine, gain: f32) {
+    with(e, |e| e.set_master(gain));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_set_surround_level(e: *const Engine, level: f32) {
+    with(e, |e| e.set_surround_level(level));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_underruns(e: *const Engine, id: u32) -> u64 {
+    with(e, |e| e.underruns(id)).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn engine_base_ms() -> f64 {
+    BASE_MS
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_push_stereo(e: *const Engine, stereo: *const f32, frames: usize, host_ns: u64) {
+    if let Some(s) = input(stereo, frames.saturating_mul(2)) {
+        with(e, |e| e.push_stereo(s, host_ns));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_push_bed(e: *const Engine, bed: *const f32, frames: usize, host_ns: u64) {
+    if let Some(s) = input(bed, frames.saturating_mul(BED)) {
+        with(e, |e| e.push_bed(s, host_ns));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_push_solo(e: *const Engine, id: u32, stereo: *const f32, frames: usize, host_ns: u64) {
+    if let Some(s) = input(stereo, frames.saturating_mul(2)) {
+        with(e, |e| e.push_solo(id, s, host_ns));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_render(e: *const Engine, id: u32, out_stereo: *mut f32, frames: usize, host_ns: u64) {
+    if let Some(o) = output(out_stereo, frames.saturating_mul(2)) {
+        with(e, |e| e.render(id, o, host_ns));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_steer(
+    listener_x: f32,
+    listener_y: f32,
+    speakers: *const EngineSpeakerGeom,
+    count: usize,
+    out_matrices: *mut f32,
+    out_distance_gains: *mut f32,
+) -> bool {
+    let Some(sp) = input(speakers, count) else { return false };
+    let geoms: Vec<SpeakerGeom> = sp
+        .iter()
+        .map(|g| SpeakerGeom { pos: Pos { x: g.x, y: g.y }, width: g.width, has_bass: g.has_bass })
+        .collect();
+    let me = Pos { x: listener_x, y: listener_y };
+    if let Some(o) = output(out_matrices, count.saturating_mul(2 * BED)) {
+        for (chunk, m) in o.chunks_exact_mut(2 * BED).zip(steer::steer(me, &geoms)) {
+            chunk[..BED].copy_from_slice(&m[0]);
+            chunk[BED..].copy_from_slice(&m[1]);
+        }
+    }
+    if let Some(o) = output(out_distance_gains, count) {
+        for (d, g) in o.iter_mut().zip(steer::distance_gains(me, &geoms)) {
+            *d = g;
+        }
+    }
+    steer::has_rear(me, &geoms)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_sweep(sample_rate: f32, out: *mut f32, capacity: usize) -> usize {
+    let s = calib::sweep(sample_rate);
+    if let Some(o) = output(out, capacity).filter(|o| o.len() >= s.len()) {
+        o[..s.len()].copy_from_slice(&s);
+    }
+    s.len()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_measure(
+    recording: *const f32,
+    n: usize,
+    sweep: *const f32,
+    m: usize,
+    out_delay_samples: *mut f32,
+    out_level_db: *mut f32,
+) -> bool {
+    let (Some(r), Some(s)) = (input(recording, n), input(sweep, m)) else { return false };
+    let Some(x) = calib::measure(r, s) else { return false };
+    if !out_delay_samples.is_null() {
+        *out_delay_samples = x.delay_samples;
+    }
+    if !out_level_db.is_null() {
+        *out_level_db = x.level_db;
+    }
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_alignment(latency_ms: *const f32, nudge_ms: *const f32, count: usize, out_added_ms: *mut f32) {
+    if let (Some(l), Some(n), Some(o)) = (input(latency_ms, count), input(nudge_ms, count), output(out_added_ms, count)) {
+        for (d, v) in o.iter_mut().zip(calib::alignment(l, n)) {
+            *d = v;
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn engine_trims_db(level_db: *const f32, count: usize, out_trim_db: *mut f32) {
+    if let (Some(l), Some(o)) = (input(level_db, count), output(out_trim_db, count)) {
+        for (d, v) in o.iter_mut().zip(calib::trims_db(l)) {
+            *d = v;
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::steer::{self, Pos, SpeakerGeom};
+    use std::ptr::{null, null_mut};
+
+    #[test]
+    fn round_trip_through_c_api() {
+        unsafe {
+        let e = engine_new(48000.0);
+        assert!(!e.is_null());
+        assert_eq!(engine_base_ms(), crate::BASE_MS);
+        let id = engine_add_speaker(e, 48000.0);
+        assert_eq!(id, 0);
+        let mut m = [0f32; 12];
+        m[0] = 1.0; // left driver gets L
+        m[6 + 1] = 1.0; // right driver gets R
+        engine_set_matrix(e, id as u32, m.as_ptr());
+        engine_set_delay_ms(e, id as u32, 0.0);
+        engine_set_master(e, 1.0);
+        engine_set_surround_level(e, 1.0);
+        let stereo: Vec<f32> = (0..2 * 4800).map(|i| if i % 2 == 0 { 0.5 } else { -0.5 }).collect();
+        let mut out = vec![0f32; 2 * 480];
+        let mut peak = 0f32;
+        for k in 0..20u64 {
+            let t = k * 10_000_000;
+            engine_push_stereo(e, stereo[..960].as_ptr(), 480, t);
+            engine_render(e, id as u32, out.as_mut_ptr(), 480, t);
+            peak = out.iter().fold(peak, |p, v| p.max(v.abs()));
+        }
+        assert!(peak > 0.0, "audio should come out");
+        let _ = engine_underruns(e, id as u32);
+        engine_push_bed(e, vec![0.0; 6 * 480].as_ptr(), 480, 0);
+        engine_push_solo(e, id as u32, stereo.as_ptr(), 480, 0);
+        engine_remove_speaker(e, id as u32);
+        engine_free(e);
+        }
+    }
+
+    #[test]
+    fn null_engine_is_ignored() {
+        unsafe {
+        let s = [0f32; 12];
+        let mut o = [0f32; 12];
+        let g = EngineSpeakerGeom { x: 0.0, y: 0.0, width: 0.1, has_bass: false };
+        engine_free(null_mut());
+        assert_eq!(engine_add_speaker(null_mut(), 48000.0), -1);
+        engine_remove_speaker(null_mut(), 0);
+        engine_set_matrix(null_mut(), 0, s.as_ptr());
+        engine_set_delay_ms(null_mut(), 0, 1.0);
+        engine_set_master(null_mut(), 1.0);
+        engine_set_surround_level(null_mut(), 1.0);
+        assert_eq!(engine_underruns(null_mut(), 0), 0);
+        engine_push_stereo(null_mut(), s.as_ptr(), 1, 0);
+        engine_push_bed(null_mut(), s.as_ptr(), 1, 0);
+        engine_push_solo(null_mut(), 0, s.as_ptr(), 1, 0);
+        engine_render(null_mut(), 0, o.as_mut_ptr(), 1, 0);
+        // null sample pointers on a live engine
+        let e = engine_new(48000.0);
+        let id = engine_add_speaker(e, 48000.0) as u32;
+        engine_set_matrix(e, id, null());
+        engine_push_stereo(e, null(), 4, 0);
+        engine_push_bed(e, null(), 4, 0);
+        engine_push_solo(e, id, null(), 4, 0);
+        engine_render(e, id, null_mut(), 4, 0);
+        engine_push_stereo(e, s.as_ptr(), 0, 0);
+        engine_remove_speaker(e, 99);
+        assert_eq!(engine_underruns(e, 99), 0);
+        engine_free(e);
+        // steer, calib
+        engine_steer(0.0, 0.0, &g, 1, null_mut(), null_mut());
+        assert!(!engine_steer(0.0, 0.0, null(), 1, o.as_mut_ptr(), null_mut()));
+        assert!(!engine_steer(0.0, 0.0, &g, 0, o.as_mut_ptr(), null_mut()));
+        assert!(!engine_measure(null(), 4, s.as_ptr(), 4, null_mut(), null_mut()));
+        assert!(!engine_measure(s.as_ptr(), 4, null(), 4, null_mut(), null_mut()));
+        engine_alignment(null(), s.as_ptr(), 2, o.as_mut_ptr());
+        engine_alignment(s.as_ptr(), s.as_ptr(), 2, null_mut());
+        engine_trims_db(null(), 2, o.as_mut_ptr());
+        engine_trims_db(s.as_ptr(), 2, null_mut());
+        assert_eq!(engine_sweep(48000.0, null_mut(), 0), crate::calib::sweep(48000.0).len());
+        }
+    }
+
+    #[test]
+    fn add_returns_minus_one_when_full() {
+        unsafe {
+        let e = engine_new(48000.0);
+        for i in 0..crate::MAX_SPEAKERS {
+            assert_eq!(engine_add_speaker(e, 48000.0), i as i32);
+        }
+        assert_eq!(engine_add_speaker(e, 48000.0), -1);
+        engine_free(e);
+        }
+    }
+
+    #[test]
+    fn steer_matches_rust() {
+        unsafe {
+        let geoms = [
+            EngineSpeakerGeom { x: -1.0, y: 2.0, width: 0.2, has_bass: true },
+            EngineSpeakerGeom { x: 1.0, y: 2.0, width: 0.2, has_bass: false },
+            EngineSpeakerGeom { x: 0.0, y: -2.0, width: 0.1, has_bass: false },
+        ];
+        let rust: Vec<SpeakerGeom> = geoms
+            .iter()
+            .map(|g| SpeakerGeom { pos: Pos { x: g.x, y: g.y }, width: g.width, has_bass: g.has_bass })
+            .collect();
+        let me = Pos { x: 0.0, y: 0.0 };
+        let mut mats = [0f32; 36];
+        let mut dist = [0f32; 3];
+        let rear = engine_steer(me.x, me.y, geoms.as_ptr(), 3, mats.as_mut_ptr(), dist.as_mut_ptr());
+        assert_eq!(rear, steer::has_rear(me, &rust));
+        for (i, m) in steer::steer(me, &rust).iter().enumerate() {
+            assert_eq!(mats[i * 12..i * 12 + 6], m[0]);
+            assert_eq!(mats[i * 12 + 6..i * 12 + 12], m[1]);
+        }
+        assert_eq!(dist.to_vec(), steer::distance_gains(me, &rust));
+        }
+    }
+
+    #[test]
+    fn calib_wrappers_match_rust() {
+        unsafe {
+        let n = engine_sweep(48000.0, null_mut(), 0);
+        let mut sw = vec![0f32; n];
+        assert_eq!(engine_sweep(48000.0, sw.as_mut_ptr(), n - 1), n);
+        assert!(sw.iter().all(|v| *v == 0.0), "too small: nothing written");
+        engine_sweep(48000.0, sw.as_mut_ptr(), n);
+        assert_eq!(sw, crate::calib::sweep(48000.0));
+        let mut rec = vec![0f32; 100];
+        rec.extend(sw.iter().map(|v| v * 0.5));
+        rec.extend(vec![0f32; 1000]);
+        let (mut d, mut l) = (0f32, 0f32);
+        assert!(engine_measure(rec.as_ptr(), rec.len(), sw.as_ptr(), n, &mut d, &mut l));
+        let want = crate::calib::measure(&rec, &sw).unwrap();
+        assert_eq!((d, l), (want.delay_samples, want.level_db));
+        assert!(!engine_measure(rec.as_ptr(), 3, sw.as_ptr(), n, null_mut(), null_mut()));
+        let mut out = [0f32; 2];
+        engine_alignment([10.0, 30.0].as_ptr(), [0.0, 0.0].as_ptr(), 2, out.as_mut_ptr());
+        assert_eq!(out.to_vec(), crate::calib::alignment(&[10.0, 30.0], &[0.0, 0.0]));
+        engine_trims_db([-10.0, -20.0].as_ptr(), 2, out.as_mut_ptr());
+        assert_eq!(out.to_vec(), crate::calib::trims_db(&[-10.0, -20.0]));
+        }
+    }
+
+    #[test]
+    fn header_declares_every_exported_function() {
+        let h = include_str!("../include/engine.h");
+        for name in [
+            "engine_new", "engine_free", "engine_add_speaker", "engine_remove_speaker",
+            "engine_set_matrix", "engine_set_delay_ms", "engine_set_master",
+            "engine_set_surround_level", "engine_underruns", "engine_base_ms",
+            "engine_push_stereo", "engine_push_bed", "engine_push_solo", "engine_render",
+            "engine_steer", "engine_sweep", "engine_measure", "engine_alignment",
+            "engine_trims_db", "EngineSpeakerGeom",
+        ] {
+            assert!(h.contains(name), "header misses {name}");
+        }
+    }
+}
