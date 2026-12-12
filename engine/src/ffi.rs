@@ -378,39 +378,51 @@ mod tests {
         let e = engine_new(48000.0);
         let id = engine_add_speaker(e, 48000.0) as u32;
         let mut m = [0f32; 12];
-        m[0] = 1.0; // L and R only: Spatial moves mono out of them into C
-        m[6 + 1] = 1.0;
+        m[2] = 1.0; // left driver: C only
+        m[6 + 4] = 1.0; // right driver: Ls + Rs only
+        m[6 + 5] = 1.0;
         engine_set_matrix(e, id, m.as_ptr());
-        // 480 frames are exactly ten periods of 1 kHz, so every block is the same.
-        let mono: Vec<f32> =
-            (0..960).map(|i| (0.5 * (std::f64::consts::TAU * 1000.0 * (i / 2) as f64 / 48000.0).sin()) as f32).collect();
+        // L = 1 kHz + 3 kHz, R = 1 kHz: a mono part (Spatial: C) and a left-only part (Ambience: Ls, Rs).
+        // 480 frames hold whole periods of both, so every block is the same.
+        let w = |f: f64, n: usize| 0.3 * (std::f64::consts::TAU * f * n as f64 / 48000.0).sin();
+        let st: Vec<f32> = (0..480).flat_map(|n| [(w(1000.0, n) + w(3000.0, n)) as f32, w(1000.0, n) as f32]).collect();
         let mut k = 0u64;
         let mut out = vec![0f32; 960];
-        // One second of push and render; the peak of its last 0.3 s.
+        // One second of push and render; per driver, the peak of its last 0.3 s.
         let mut play = |e: *mut Engine| {
-            let mut p = 0f32;
+            let mut p = [0f32; 2];
             for j in 0..100 {
                 let t = k * 10_000_000;
-                engine_push_stereo(e, mono.as_ptr(), 480, t);
+                engine_push_stereo(e, st.as_ptr(), 480, t);
                 engine_render(e, id, out.as_mut_ptr(), 480, t);
                 if j >= 70 {
-                    p = out.iter().fold(p, |p, v| p.max(v.abs()));
+                    for f in out.chunks(2) {
+                        p = [p[0].max(f[0].abs()), p[1].max(f[1].abs())];
+                    }
                 }
                 k += 1;
             }
             p
         };
+        let spatial = |[c, rear]: [f32; 2]| c > 0.3 && rear < 0.05;
+        let ambience = |[c, rear]: [f32; 2]| c < 0.01 && rear > 0.1;
+        let off = |[c, rear]: [f32; 2]| c < 0.01 && rear < 0.01;
         engine_set_upmix_mode(e, 2);
         engine_set_upmix_mode(e, 3); // ignored
-        assert!(play(e) < 0.05, "spatial");
+        let p = play(e);
+        assert!(spatial(p), "spatial {p:?}");
         engine_set_upmix_mode(e, 1);
-        assert!(play(e) > 0.4, "ambience");
-        engine_set_upmix_mode(e, 2);
-        assert!(play(e) < 0.05, "spatial again");
+        let p = play(e);
+        assert!(ambience(p), "ambience {p:?}");
         engine_set_upmix_mode(e, 0);
-        assert!(play(e) > 0.4, "off");
+        let p = play(e);
+        assert!(off(p), "off {p:?}");
         engine_set_upmix_mode(e, u32::MAX); // ignored
-        assert!(play(e) > 0.4, "still off");
+        let p = play(e);
+        assert!(off(p), "still off {p:?}");
+        engine_set_upmix_mode(e, 2);
+        let p = play(e);
+        assert!(spatial(p), "spatial again {p:?}");
         engine_free(e);
         }
     }

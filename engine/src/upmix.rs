@@ -16,6 +16,17 @@ impl Upmix {
         Upmix { line: vec![0.0; d_rs + 1], pos: 0, d_ls, d_rs, a: a as f32, lp: 0.0 }
     }
 
+    /// Forget all history, as if new. No allocation.
+    pub fn reset(&mut self) {
+        self.line.fill(0.0);
+        (self.pos, self.lp) = (0, 0.0);
+    }
+
+    /// Frames after a reset until every output holds only new input.
+    pub fn settle_frames(&self) -> usize {
+        self.line.len()
+    }
+
     pub fn process(&mut self, stereo: &[f32], surround_level: f32, bed: &mut [f32]) {
         let len = self.line.len();
         for (st, out) in stereo.chunks_exact(2).zip(bed.chunks_exact_mut(6)) {
@@ -78,6 +89,16 @@ mod tests {
         assert_eq!(first(4), 720);
         assert_eq!(first(5), 1056);
         assert!(bed[720 * 6 + 4] > 0.0 && bed[1056 * 6 + 5] > 0.0);
+    }
+
+    #[test]
+    fn reset_forgets_everything() {
+        let st: Vec<f32> = (0..6000).map(|i| ((i * 7 % 13) as f32 - 6.0) / 6.0).collect();
+        let mut u = Upmix::new(48000.0);
+        run(&mut u, &st[..3000], 0.8);
+        u.reset();
+        assert_eq!(u.settle_frames(), 1057);
+        assert_eq!(run(&mut u, &st, 0.8), run(&mut Upmix::new(48000.0), &st, 0.8));
     }
 
     #[test]

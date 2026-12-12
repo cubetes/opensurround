@@ -53,6 +53,15 @@ impl Upmix3d {
         }
     }
 
+    /// Forget all history, as if new. No allocation.
+    pub fn reset(&mut self) {
+        let Upmix3d { inp, fill, ready, acc, pll, prr, plr, .. } = self;
+        *fill = 0;
+        for v in inp.iter_mut().chain(acc.iter_mut()).chain([ready, pll, prr, plr]) {
+            v.fill(0.0);
+        }
+    }
+
     pub fn latency_frames(&self) -> usize {
         WINDOW
     }
@@ -74,6 +83,7 @@ impl Upmix3d {
     }
 
     /// One STFT frame over `inp`: steer, overlap-add, and refill `ready` with the next HOP frames.
+    // lean: no zero padding, so per-bin gains wrap in time within the frame (pre-echo on transients); zero-pad to 2×WINDOW if cymbals or applause smear
     fn hop(&mut self, s: f32) {
         let Upmix3d { fft, win, alpha, cut, inp, ready, acc, spec, pll, prr, plr, gain, xr, xi, .. } = self;
         let [lr, li, rr, ri] = spec;
@@ -90,14 +100,17 @@ impl Upmix3d {
             if !(pll[k] + prr[k] + plr[k]).is_finite() {
                 (pll[k], prr[k], plr[k]) = (0.0, 0.0, 0.0); // overflowed: forget rather than poison forever
             }
+            // lean: hard edge between unsteered and steered bins; taper over an octave if bass sounds split between front and centre
             if k < *cut {
                 (gf[k], gc[k], gs[k]) = (1.0, 0.0, 0.0);
                 continue;
             }
-            let phi = (plr[k].max(0.0) / (pll[k] * prr[k] + EPS).sqrt()).min(1.0);
+            let norm = (pll[k] * prr[k] + EPS).sqrt();
+            let (phi, psi) = ((plr[k].max(0.0) / norm).min(1.0), ((-plr[k]).max(0.0) / norm).min(1.0));
             let p = (prr[k] - pll[k]) / (pll[k] + prr[k] + EPS);
-            // A hard-panned source is primary, not ambient: PCA share, = φ when the channels are balanced.
-            let phi = (p * p + (1.0 - p * p) * phi * phi).sqrt().min(1.0);
+            // A hard-panned source is primary, not ambient (PCA share; = φ when the channels are balanced).
+            // Anti-phase content (ψ) is ambient even when panned: C's L + R would cancel it.
+            let phi = (p * p * (1.0 - psi * psi) + (1.0 - p * p) * phi * phi).sqrt().min(1.0);
             let c = 1.0 - p.abs();
             gf[k] = (1.0 - s * (phi * c + (1.0 - phi) * 0.5)).max(0.0).sqrt();
             gc[k] = s * (phi * c).sqrt() * 0.7071;
@@ -179,7 +192,11 @@ mod tests {
     }
 
     fn run(st: &[f32], strength: f32, block: usize) -> Vec<f32> {
-        let mut u = Upmix3d::new(FS);
+        run_at(FS, st, strength, block)
+    }
+
+    fn run_at(fs: f64, st: &[f32], strength: f32, block: usize) -> Vec<f32> {
+        let mut u = Upmix3d::new(fs);
         let mut bed = vec![7.0; st.len() / 2 * BED];
         for (s, b) in st.chunks(block * 2).zip(bed.chunks_mut(block * BED)) {
             u.process(s, strength, b);
@@ -203,7 +220,11 @@ mod tests {
     }
 
     fn shares(st: &[f32]) -> [f64; BED] {
-        let e = energies(&run(st, 1.0, 512));
+        shares_of(&run(st, 1.0, 512))
+    }
+
+    fn shares_of(bed: &[f32]) -> [f64; BED] {
+        let e = energies(bed);
         let t: f64 = e.iter().sum();
         let s = e.map(|x| x / t);
         eprintln!("shares L {:.4} R {:.4} C {:.4} LFE {:.4} Ls {:.4} Rs {:.4}", s[0], s[1], s[2], s[3], s[4], s[5]);
@@ -233,15 +254,43 @@ mod tests {
     #[test]
     fn strength_zero_is_delayed_stereo() {
         let st = uncorrelated();
-        let bed = run(&st, 0.0, 512);
+        let err = delay_error(&st, &run(&st, 0.0, 512));
+        eprintln!("strength 0: max error {err:e}");
+        assert!(err <= 1e-4, "max error {err}");
+    }
+
+    /// Largest difference between L, R and the input WINDOW frames earlier; C, LFE, Ls, Rs must be exactly 0.
+    fn delay_error(st: &[f32], bed: &[f32]) -> f32 {
         let mut err = 0.0f32;
         for (i, f) in bed.chunks(BED).enumerate() {
             let want = if i < WINDOW { [0.0, 0.0] } else { [st[2 * (i - WINDOW)], st[2 * (i - WINDOW) + 1]] };
             err = err.max((f[L] - want[0]).abs()).max((f[R] - want[1]).abs());
             assert!(f[C] == 0.0 && f[3] == 0.0 && f[LS] == 0.0 && f[RS] == 0.0, "frame {i}: {f:?}");
         }
-        eprintln!("strength 0: max error {err:e}");
+        err
+    }
+
+    #[test]
+    fn spatial_at_44100_hz() {
+        let fs = 44_100.0;
+        let st = uncorrelated();
+        let err = delay_error(&st, &run_at(fs, &st, 0.0, 480));
+        let s = shares_of(&run_at(fs, &mono(), 1.0, 441));
+        eprintln!("44.1 kHz: strength 0 max error {err:e}; mono C {:.4}, Ls+Rs {:.4}", s[C], s[LS] + s[RS]);
         assert!(err <= 1e-4, "max error {err}");
+        assert!(s[C] >= 0.85, "C {}", s[C]);
+        assert!(s[LS] + s[RS] < 0.02, "Ls + Rs {}", s[LS] + s[RS]);
+    }
+
+    #[test]
+    fn reset_forgets_everything() {
+        let st = uncorrelated();
+        let mut u = Upmix3d::new(FS);
+        let mut a = vec![0.0; st.len() / 2 * BED];
+        u.process(&st[..2 * 5000], 0.7, &mut a[..BED * 5000]);
+        u.reset();
+        u.process(&st, 0.7, &mut a);
+        assert!(a == run(&st, 0.7, st.len() / 2), "reset differs from new");
     }
 
     #[test]
@@ -264,6 +313,25 @@ mod tests {
         let s = shares(&stereo(&v, &v.iter().map(|x| 0.5 * x).collect::<Vec<f32>>()));
         assert!(s[LS] + s[RS] < 0.05, "Ls + Rs {}", s[LS] + s[RS]);
         assert!(s[L] > s[R], "L {} R {}", s[L], s[R]);
+    }
+
+    #[test]
+    fn panned_out_of_phase_goes_behind() {
+        let v = speech(1);
+        let st = stereo(&v, &v.iter().map(|x| -0.577 * x).collect::<Vec<f32>>());
+        let bed = run(&st, 1.0, 512);
+        let db = 10.0 * (energies(&bed).iter().sum::<f64>() / input_energy(&st)).log10();
+        let s = shares_of(&bed);
+        eprintln!("panned out of phase: {db:+.3} dB, Ls+Rs {:.4}", s[LS] + s[RS]);
+        assert!(db.abs() <= 1.0, "{db:+.3} dB");
+        // The split sends half of all ambience behind, so 0.5 is the ceiling.
+        assert!(s[LS] + s[RS] >= 0.45, "Ls + Rs {}", s[LS] + s[RS]);
+    }
+
+    #[test]
+    fn left_ambience_goes_to_left_surround() {
+        let s = shares(&stereo(&noise(1), &noise(2).iter().map(|x| 0.25 * x).collect::<Vec<f32>>()));
+        assert!(s[LS] > 4.0 * s[RS], "Ls {} Rs {}", s[LS], s[RS]);
     }
 
     #[test]

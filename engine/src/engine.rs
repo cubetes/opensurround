@@ -121,12 +121,14 @@ struct PushState {
     mode: UpmixMode, // in effect
     prev: UpmixMode, // faded out over the next `fade` frames
     fade: usize,
+    wake: usize, // frames left of the bed's silence + fade-in after an upmix reset
     st: Vec<f32>,
     gen: [u32; MAX_SPEAKERS],
     gains: [Matrix; MAX_SPEAKERS], // gains at the end of the last block
     m: [Matrix; MAX_SPEAKERS],     // last good matrix read
     last: [[f32; 2]; MAX_SPEAKERS], // last frame pushed to each ring
     solo: bool,                     // the last block was push_solo
+    stereo: bool,                   // the last block was push_stereo
 }
 
 #[derive(Clone, Copy)]
@@ -229,12 +231,14 @@ impl Engine {
                 mode: UpmixMode::Ambience,
                 prev: UpmixMode::Ambience,
                 fade: 0,
+                wake: 0,
                 st: vec![0.0; CHUNK * 2],
                 gen: [0; MAX_SPEAKERS],
                 gains: [ZERO; MAX_SPEAKERS],
                 m: [ZERO; MAX_SPEAKERS],
                 last: [[0.0; 2]; MAX_SPEAKERS],
                 solo: false,
+                stereo: false,
             }),
         }
     }
@@ -328,20 +332,36 @@ impl Engine {
         if n == 0 {
             return;
         }
-        let PushState { frames, next_host, run, upmix, upmix3d, bed, bed3, mode, prev, fade, st, gen, gains, m, last, solo } = ps;
+        let PushState { frames, next_host, run, upmix, upmix3d, bed, bed3, mode, prev, fade, wake, st, gen, gains, m, last, solo, stereo } =
+            ps;
+        let h = host as f64;
+        let new_run = next_host.is_nan() || (h - *next_host).abs() > GAP_S * 1e9;
+        if new_run {
+            *run = *frames;
+        }
+        *next_host = h + n as f64 * 1e9 / self.rate;
+        let flen = (FADE_S * self.rate) as usize;
         // One bad sample would poison the upmix filter and every mix that touches it.
         let input: &[f32] = match src {
             Src::Stereo => {
                 sanitise(&data[..n * 2], &mut st[..n * 2]);
+                if new_run || !*stereo {
+                    // The upmixes hold audio from before the gap (or before solo / bed): drop it, then keep
+                    // the bed silent until every mode's output is new audio, and fade it in.
+                    upmix.reset();
+                    upmix3d.reset();
+                    // lean: every resume starts with ~42 ms of silence and fade in all modes; shorten for Off/Ambience if resumes feel late
+                    *wake = upmix.settle_frames().max(upmix3d.latency_frames()) + flen;
+                }
                 let level = f32_of(&self.surround);
                 upmix.process(&st[..n * 2], level, &mut bed[..n * BED]);
                 // lean: 3D upmix runs in every mode so switching is seamless; gate it if CPU matters
                 upmix3d.process(&st[..n * 2], level, &mut bed3[..n * BED]);
                 if *fade == 0 && want != *mode {
                     // A switch during a fade waits for it to end, so the output never jumps.
-                    (*prev, *mode, *fade) = (*mode, want, (FADE_S * self.rate) as usize);
+                    (*prev, *mode, *fade) = (*mode, want, flen);
                 }
-                let len = (FADE_S * self.rate) as f32;
+                let len = flen as f32;
                 for ((b, b3), x) in bed[..n * BED].chunks_exact_mut(BED).zip(bed3.chunks_exact(BED)).zip(st.chunks_exact(2)) {
                     let pick = |md: UpmixMode| -> [f32; BED] {
                         match md {
@@ -352,11 +372,17 @@ impl Engine {
                     };
                     let mut v = pick(*mode);
                     if *fade > 0 {
+                        // lean: blends two beds delayed differently (0 vs WINDOW frames), combing for 20 ms; delay-match them if a switch sounds phasey
                         *fade -= 1;
                         let t = *fade as f32 / len; // weight of the old mode
                         for (v, p) in v.iter_mut().zip(pick(*prev)) {
                             *v += (p - *v) * t;
                         }
+                    }
+                    if *wake > 0 {
+                        *wake -= 1;
+                        let g = 1.0 - (*wake).min(flen) as f32 / len;
+                        v.iter_mut().for_each(|v| *v *= g);
                     }
                     b.copy_from_slice(&v);
                 }
@@ -373,11 +399,7 @@ impl Engine {
         };
         let entering_solo = matches!(src, Src::Solo(_)) && !*solo;
         *solo = matches!(src, Src::Solo(_));
-        let h = host as f64;
-        if next_host.is_nan() || (h - *next_host).abs() > GAP_S * 1e9 {
-            *run = *frames;
-        }
-        *next_host = h + n as f64 * 1e9 / self.rate;
+        *stereo = matches!(src, Src::Stereo);
         let master = f32_of(&self.master);
         let out = &mut st[..n * 2];
         for (i, s) in self.slots.iter().enumerate() {
@@ -1004,6 +1026,44 @@ mod tests {
         eprintln!("mode switch: peak spatial {spatial}, ambience {ambience}; step {step} vs bound {}", 1.5 * sine_step(200.0, 0.5));
         assert!((spatial - 0.5).abs() < 0.01 && (ambience - 0.5).abs() < 0.01, "{spatial} {ambience}");
         assert!(step <= 1.5 * sine_step(200.0, 0.5), "step {step}");
+    }
+
+    #[test]
+    fn resume_has_no_click_in_any_mode() {
+        use UpmixMode::*;
+        let f = 190.3; // not a whole number of cycles over any gap, so a stale splice would show
+        let gap = |b: u64| (100..200).contains(&b) || (300..315).contains(&b);
+        let cases: [(&str, UpmixMode, Vec<(u64, UpmixMode)>, bool); 4] = [
+            ("spatial", Spatial, vec![], false),
+            ("ambience", Ambience, vec![], false),
+            ("switch during and just after a resume", Ambience, vec![(200, Spatial), (316, Ambience)], false),
+            ("spatial after solo", Spatial, vec![], true),
+        ];
+        for (name, start, switches, solo) in cases {
+            let mut s = sim(&[(48e3, 48e3, 0.0), (48e3, 48e3, 1.3)]);
+            for id in 0..2 {
+                s.e.set_matrix(id, &lrc());
+            }
+            s.e.set_upmix_mode(start);
+            let mut tone = stereo(sine(f, 0.5));
+            s.run(4000.0, &mut |e: &Engine, b: u64, t: u64| {
+                if let Some((_, md)) = switches.iter().find(|(at, _)| *at == b) {
+                    e.set_upmix_mode(*md);
+                }
+                if solo && (103..113).contains(&b) {
+                    e.push_solo(1, &[0.0; SB as usize * 2], t);
+                } else if solo || !gap(b) {
+                    tone(e, b, t);
+                }
+            });
+            for d in &s.devs {
+                let step = max_step(d.left());
+                let tail = peak(d.left().skip(d.rec.len() / 2 - 14_400));
+                eprintln!("resume, {name}, slot {}: step {step} (bound {}), tail peak {tail}", d.id, 1.5 * sine_step(f, 0.5));
+                assert!(step <= 1.5 * sine_step(f, 0.5), "{name}, slot {}: step {step}", d.id);
+                assert!((tail - 0.5).abs() < 0.01, "{name}, slot {}: tail peak {tail}", d.id);
+            }
+        }
     }
 
     #[test]
