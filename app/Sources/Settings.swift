@@ -11,9 +11,36 @@ struct SpeakerSettings: Codable, Equatable {
     var measuredLatencyMs: Float? = nil
     var trimDb: Float? = nil
     var placed = false   // false until the model gives it a first spot on the plan
+    // Tone matching, from the last calibration. eqDb: the ten cuts (31.5 Hz ... 16 kHz), 0 = flat.
+    var eqDb = SpeakerSettings.flatEq
+    var measuredLevelDb: Float? = nil   // the sweep's level; what loudness trims start from
+    var midLevelDb: Float? = nil        // mid-band level (250 Hz..4 kHz); nil = unknown
+    var toneLossDb: Float? = nil        // how much the cuts lower that mid band (<= 0)
+
+    /// Whether a calibration has given this speaker tone data.
+    var hasTone: Bool { midLevelDb != nil || eqDb != Self.flatEq }
+
+    static let eqBands = 10
+    static let flatEq = [Float](repeating: 0, count: eqBands)
+
+    /// A stored curve cleaned: exactly ten values, each clamped to -12...0 (NaN counts as 0); any other length is flat.
+    static func cleanedEq(_ gains: [Float]) -> [Float] {
+        gains.count == eqBands ? gains.map { $0.isNaN ? 0 : min(max($0, -12), 0) } : flatEq
+    }
+
+    /// `<uid>=g0,g1,...,g9` (ten finite dB values, clamped to -12...0) from the command line; nil if malformed.
+    static func parseEq(_ text: String) -> (uid: String, gains: [Float])? {
+        guard let eq = text.lastIndex(of: "=") else { return nil }
+        let values = text[text.index(after: eq)...].split(separator: ",", omittingEmptySubsequences: false).map { Double($0) }
+        guard values.count == eqBands, values.allSatisfy({ $0?.isFinite == true }) else { return nil }
+        return (String(text[..<eq]), cleanedEq(values.map { Float(max(min($0!, 0), -12)) }))
+    }
 
     init(enabled: Bool = false, volume: Float = 1, nudgeMs: Float = 0, x: Float = 0, y: Float = 2,
-         width: Float = 0.3, hasBass: Bool = false, measuredLatencyMs: Float? = nil, trimDb: Float? = nil, placed: Bool = false) {
+         width: Float = 0.3, hasBass: Bool = false, measuredLatencyMs: Float? = nil, trimDb: Float? = nil, placed: Bool = false,
+         eqDb: [Float] = SpeakerSettings.flatEq, measuredLevelDb: Float? = nil, midLevelDb: Float? = nil, toneLossDb: Float? = nil) {
+        self.eqDb = Self.cleanedEq(eqDb); self.measuredLevelDb = measuredLevelDb; self.midLevelDb = midLevelDb
+        self.toneLossDb = toneLossDb
         self.enabled = enabled; self.volume = volume; self.nudgeMs = nudgeMs; self.x = x; self.y = y
         self.width = width; self.hasBass = hasBass; self.measuredLatencyMs = measuredLatencyMs; self.trimDb = trimDb
         self.placed = placed
@@ -37,6 +64,11 @@ struct SpeakerSettings: Codable, Equatable {
         measuredLatencyMs = Self.bounded(try c.decodeIfPresent(Float.self, forKey: .measuredLatencyMs), 0...2000, default: nil)
         trimDb = Self.bounded(try c.decodeIfPresent(Float.self, forKey: .trimDb), -60...0, default: nil)
         placed = (try? c.decodeIfPresent(Bool.self, forKey: .placed)) ?? false   // a wrong type must not wipe the file
+        // Tone fields: a wrong type loses only that field.
+        eqDb = Self.cleanedEq((try? c.decodeIfPresent([Float].self, forKey: .eqDb)) ?? [])
+        measuredLevelDb = Self.bounded((try? c.decodeIfPresent(Float.self, forKey: .measuredLevelDb)) ?? nil, -200...100, default: nil)
+        midLevelDb = Self.bounded((try? c.decodeIfPresent(Float.self, forKey: .midLevelDb)) ?? nil, -200...100, default: nil)
+        toneLossDb = Self.bounded((try? c.decodeIfPresent(Float.self, forKey: .toneLossDb)) ?? nil, -12...0, default: nil)
     }
 }
 
@@ -52,6 +84,7 @@ struct Settings: Codable, Equatable {
     var micUID: String? = nil
     var running = false
     var captureApps: [String] = []   // bundle ids whose sound is played; empty = everything
+    var matchTone = true             // apply each speaker's tone correction from the last calibration
 
     init() {}
 
@@ -87,6 +120,7 @@ struct Settings: Codable, Equatable {
         running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
         // A wrong-typed list, or entry, must not wipe the file.
         captureApps = Self.cleanedApps(((try? c.decodeIfPresent([LossyString].self, forKey: .captureApps)) ?? nil)?.map(\.value) ?? [])
+        matchTone = (try? c.decodeIfPresent(Bool.self, forKey: .matchTone)) ?? true
         fitToRoom()
     }
 

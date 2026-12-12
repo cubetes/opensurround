@@ -12,6 +12,7 @@ struct SpeakerListView: View {
                 calibration.padding([.horizontal, .top])
                 source.padding(.horizontal)
                 mixControls.padding(.horizontal)
+                toneControls.padding(.horizontal)
                 List(model.devices) { device in row(device) }
             }
             .frame(minWidth: 420)
@@ -40,6 +41,41 @@ struct SpeakerListView: View {
         }
     }
 
+    private var toneControls: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("Match speaker tone", isOn: $model.settings.matchTone)
+                .accessibilityLabel("Match speaker tone")
+            Text("Uses the last speaker check to make all speakers sound alike.").font(.caption).foregroundStyle(.secondary)
+            if !model.settings.speakers.values.contains(where: \.hasTone) {
+                Text("Line up the speakers to measure their tone.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private nonisolated static let bandNames = ["31.5 hertz", "63 hertz", "125 hertz", "250 hertz", "500 hertz", "1 kilohertz", "2 kilohertz",
+                                    "4 kilohertz", "8 kilohertz", "16 kilohertz"]
+
+    /// "none", or the largest cut in whole decibels and where it is, for a screen reader.
+    nonisolated static func toneSummary(_ eqDb: [Float]) -> String {
+        guard let top = eqDb.indices.min(by: { eqDb[$0] < eqDb[$1] }), eqDb.count == bandNames.count else { return "none" }
+        let db = Int((-eqDb[top]).rounded())
+        return db < 1 ? "none" : "largest cut \(db) decibel\(db == 1 ? "" : "s") at \(bandNames[top])"
+    }
+
+    /// Ten bars, one per band, hanging down by the size of the cut (12 dB = full height). Read only.
+    private func toneBars(_ device: AudioDevice, _ speaker: SpeakerSettings) -> some View {
+        let eq = model.settings.matchTone ? speaker.eqDb : SpeakerSettings.flatEq
+        return HStack(alignment: .top, spacing: 2) {
+            ForEach(eq.indices, id: \.self) { i in
+                Rectangle().fill(Color.accentColor).frame(width: 8, height: max(1, CGFloat(-eq[i]) / 12 * 20))
+                    .frame(height: 20, alignment: .top)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Tone correction for \(device.name)")
+        .accessibilityValue(Self.toneSummary(eq))
+    }
+
     private var source: some View {
         let chosen = choosingApps || !model.settings.captureApps.isEmpty
         let mode = Binding(get: { chosen }, set: { on in
@@ -65,6 +101,9 @@ struct SpeakerListView: View {
                             model.settings.captureApps = apps
                         }))
                         .accessibilityLabel("Play sound from \(app.name)")
+                }
+                if model.settings.captureApps.isEmpty {
+                    Text("Nothing ticked: all sound plays through Surround.").font(.caption).foregroundStyle(.secondary)
                 }
                 Text("Other apps keep playing on the Mac's own speakers.").font(.caption).foregroundStyle(.secondary)
             }
@@ -144,6 +183,7 @@ struct SpeakerListView: View {
                 "Measured latency: \(Int(ms.rounded())) ms" + (speaker.trimDb.map { String(format: ", trim %.1f dB", $0) } ?? "")
             } ?? "not calibrated — using the Mac's guess")
                 .font(.caption).foregroundStyle(.secondary)
+            if speaker.hasTone { toneBars(device, speaker) }
             if model.notHeard.contains(uid) {
                 Text("Could not hear \(device.name) — turn it up or move the microphone closer")
                     .font(.caption).foregroundStyle(.orange)

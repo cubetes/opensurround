@@ -13,9 +13,15 @@ enum Launcher {
         if let i = args.firstIndex(of: "--play-file") { exit(playFile(args, at: i)) }
         if let i = args.firstIndex(of: "--run-seconds") {
             guard i + 1 < args.count, let seconds = Double(args[i + 1]), seconds > 0 else {
-                FileHandle.standardError.write(Data("usage: Surround --run-seconds N [--speaker <uid>]... [--capture-app <bundle id>]... [--nudge <uid>=<ms>]... [--volume <uid>=<0..1>]...\n".utf8))
+                FileHandle.standardError.write(Data("usage: Surround --run-seconds N [--speaker <uid>]... [--capture-app <bundle id>]... [--nudge <uid>=<ms>]... [--volume <uid>=<0..1>]... [--eq <uid>=g0,...,g9]...\n".utf8))
                 exit(1)
             }
+            let eqArgs = args.indices.dropLast().filter { args[$0] == "--eq" }.map { SpeakerSettings.parseEq(args[$0 + 1]) }
+            guard !eqArgs.contains(where: { $0 == nil }) else {
+                FileHandle.standardError.write(Data("Surround: --eq takes <uid>=<ten comma-separated dB values>.\n".utf8))
+                exit(1)
+            }
+            let eqs = Dictionary(eqArgs.compactMap { $0 }.map { ($0.uid, $0.gains) }, uniquingKeysWith: { _, last in last })
             let uids = args.indices.dropLast().filter { args[$0] == "--speaker" }.map { args[$0 + 1] }
             let nudges = pairs("--nudge", in: args), volumes = pairs("--volume", in: args)
             guard let nudges, let volumes else {
@@ -24,7 +30,7 @@ enum Launcher {
             }
             let sources = onStopSignals { CFRunLoopStop(CFRunLoopGetMain()) }
             let apps = Settings.cleanedApps(args.indices.dropLast().filter { args[$0] == "--capture-app" }.map { args[$0 + 1] })
-            withExtendedLifetime(sources) { exit(run(seconds: seconds, uids: uids, apps: apps, nudges: nudges, volumes: volumes)) }
+            withExtendedLifetime(sources) { exit(run(seconds: seconds, uids: uids, apps: apps, nudges: nudges, volumes: volumes, eqs: eqs)) }
         }
         if args.contains("--calibrate") || args.contains("--selftest") {
             let task = Task { exit(await measure(args)) }
@@ -42,7 +48,8 @@ enum Launcher {
         withExtendedLifetime(sources) { SurroundApp.main() }
     }
 
-    /// Agent check: `--calibrate [--mic <uid>] --speaker <uid>... [--repeat N] [--plan]` prints one JSON line per run;
+    /// Agent check: `--calibrate [--mic <uid>] --speaker <uid>... [--repeat N] [--plan]` prints one JSON line per run
+    /// (per speaker latency, level, `bandDb`, `eqDb`, `midLevelDb`, `toneLossDb`; and `matchTone`);
     /// `--selftest` calibrates once, then plays through the aligned path and prints the self-test JSON line;
     /// with `--plan` the speakers sit on the room plan's default circle and play its steered 5.1 mix.
     /// Exit 0 when every speaker is heard (and the self-test passes), 2 without microphone access, else 1.
@@ -113,8 +120,11 @@ enum Launcher {
             for run in 1...(args.contains("--calibrate") ? repeats : 1) {
                 results = try await Calibrator.run(engine: engine, captureRate: rate, mic: mic, speakers: speakers, progress: log)
                 allHeard = allHeard && results.allSatisfy { $0.latencyMs != nil }
-                json(["run": run, "mic": mic.uid, "speakers": results.map {
-                    ["uid": $0.uid, "latencyMs": rounded($0.latencyMs.map(Double.init)), "levelDb": rounded($0.levelDb.map(Double.init))]
+                func list(_ v: [Float]?) -> Any { v.map { $0.map { $0.isFinite ? rounded(Double($0)) : NSNull() } } ?? NSNull() }
+                json(["run": run, "mic": mic.uid, "matchTone": Settings().matchTone, "speakers": results.map {
+                    ["uid": $0.uid, "latencyMs": rounded($0.latencyMs.map(Double.init)), "levelDb": rounded($0.levelDb.map(Double.init)),
+                     "bandDb": list($0.bandDb), "eqDb": list($0.tone?.eqDb ?? SpeakerSettings.flatEq),
+                     "midLevelDb": rounded($0.tone?.midLevelDb.map(Double.init)), "toneLossDb": rounded($0.tone.map { Double($0.lossDb) })]
                 }])
             }
             guard args.contains("--selftest") else { return allHeard ? 0 : 1 }
@@ -240,7 +250,8 @@ enum Launcher {
     }
 
     /// Agent check: capture to the given speakers for `seconds`, print one JSON line. No UI, no saved settings.
-    private static func run(seconds: Double, uids: [String], apps: [String], nudges: [String: Double], volumes: [String: Double]) -> Int32 {
+    private static func run(seconds: Double, uids: [String], apps: [String], nudges: [String: Double], volumes: [String: Double],
+                            eqs: [String: [Float]]) -> Int32 {
         guard !uids.isEmpty else {
             FileHandle.standardError.write(Data("Surround: give at least one --speaker <uid>.\n".utf8))
             return 1
@@ -276,7 +287,7 @@ enum Launcher {
             mix = applyMixing(engine: e, speakers: outputs.map {
                 (slot: $0.slot, latencyMs: $0.device.reportedLatencyMs, nudgeMs: nudges[$0.device.uid] ?? 0,
                  matrix: AppModel.passThrough(volume: Float(volumes[$0.device.uid] ?? 1)))
-            })
+            }, eqDb: outputs.map { eqs[$0.device.uid] ?? SpeakerSettings.flatEq })
             try tap?.start(engine: e)
         } catch {
             stopAll()

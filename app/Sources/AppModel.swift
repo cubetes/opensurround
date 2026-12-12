@@ -14,6 +14,10 @@ final class AppModel {
                 if !settings.running { calibrationTask?.cancel() }
                 return
             }
+            if settings.matchTone != oldValue.matchTone {   // the trims follow the switch; the write comes back here and syncs
+                let trimmed = Self.retrimmed(settings)
+                if trimmed != settings { settings = trimmed; return }
+            }
             // Slider drags (volume, nudge) only retune running speakers; ticks and running rebuild.
             if settings.running == oldValue.running, enabledUIDs(settings) == enabledUIDs(oldValue) {
                 syncMixing()
@@ -128,7 +132,7 @@ final class AppModel {
             message = refusal
             return
         }
-        guard calibrationTask == nil, let engine, tap != nil, !outputs.isEmpty else { return }
+        guard calibrationTask == nil, let engine, !outputs.isEmpty else { return }   // no tap needed while waiting for a chosen app
         calibrationTask = Task {
             await runCalibration(engine: engine)
             calibrationTask = nil
@@ -145,7 +149,7 @@ final class AppModel {
             return
         }
         guard let mic = microphone else { calibrationStatus = "No microphone found."; return }
-        guard self.engine == engine, tap != nil, !outputs.isEmpty else { return }   // stopped while asking
+        guard self.engine == engine, !outputs.isEmpty else { return }   // stopped while asking
         calibrating = true
         calibrationStatus = "Getting ready…"
         let speakers = outputs.map { (uid: $0.key, slot: $0.value.slot) }
@@ -188,14 +192,33 @@ final class AppModel {
         engine_set_master(engine, Self.clampedVolume(settings.master))
     }
 
-    /// Heard speakers get their latency and trim; the others keep their old values.
+    /// Heard speakers get their latency, levels, tone and trim; the others keep their old values.
     private func store(_ results: [CalibrationResult]) {
-        let trims = Calibrator.trimsDb(results)
+        var s = settings
         for r in results {
             guard let ms = r.latencyMs else { notHeard.insert(r.uid); continue }
-            settings.speakers[r.uid, default: SpeakerSettings()].measuredLatencyMs = ms
-            if let t = trims[r.uid] { settings.speakers[r.uid, default: SpeakerSettings()].trimDb = t }
+            s.speakers[r.uid, default: SpeakerSettings()].measuredLatencyMs = ms
+            if let level = r.levelDb { s.speakers[r.uid, default: SpeakerSettings()].measuredLevelDb = level }
+            if let t = r.tone {   // a speaker without band data keeps its old tone
+                s.speakers[r.uid, default: SpeakerSettings()].eqDb = t.eqDb
+                s.speakers[r.uid, default: SpeakerSettings()].midLevelDb = t.midLevelDb
+                s.speakers[r.uid, default: SpeakerSettings()].toneLossDb = t.lossDb
+            }
         }
+        settings = Self.retrimmed(s)
+    }
+
+    /// Loudness trims from the stored levels (mid-band level, less the tone cuts when matching is on) of the ticked speakers.
+    nonisolated static func retrimmed(_ settings: Settings) -> Settings {
+        var s = settings
+        var levels: [String: Float] = [:]
+        for (uid, sp) in s.speakers where sp.enabled {
+            if let l = Calibrator.trimLevel(measured: sp.measuredLevelDb, mid: sp.midLevelDb, loss: sp.toneLossDb, matchTone: s.matchTone) {
+                levels[uid] = l
+            }
+        }
+        for (uid, t) in Calibrator.trimsDb(levels: levels) { s.speakers[uid]?.trimDb = t }
+        return s
     }
 
     // MARK: file player
@@ -321,6 +344,7 @@ final class AppModel {
             silenceWatch?.cancel()
             silenceWatch = nil
             if showsCaptureHint { message = nil; showsCaptureHint = false }
+            clearWaiting()   // no "Waiting for … to play." while a file plays
             try? await Task.sleep(for: .milliseconds(50))   // a few capture blocks carry the fade before capture stops
             tap?.stop()
             tap = nil
@@ -536,6 +560,10 @@ final class AppModel {
     private func syncCapture() {
         guard let engine, settings.running, !fileSource, !calibrating, !outputs.isEmpty else { return }   // those paths rebuild capture themselves
         let wanted = SystemTap.scope(chosen: settings.captureApps, processes: SystemTap.audioProcesses(), ownPID: getpid())
+        if captureScope == .waiting, wanted == .waiting {   // still waiting, maybe for another app: refresh the name
+            clearWaiting()
+            setWaiting()
+        }
         guard SystemTap.shouldRebuild(current: captureScope, wanted: wanted) else { return }
         silenceWatch?.cancel()
         silenceWatch = nil
@@ -729,7 +757,7 @@ final class AppModel {
         return failure
     }
 
-    /// Set every running speaker's delay and matrix, and the surround level. One speaker's latency or nudge moves all the others' delays.
+    /// Set every running speaker's delay, tone and matrix, and the surround level. One speaker's latency or nudge moves all the others' delays.
     /// Drags come here too: only `engine_set_*` calls, no start, stop or rebuild. A calibration run owns the mixing meanwhile.
     private func syncMixing() {
         guard let engine, !outputs.isEmpty, !calibrating else { return }
@@ -741,7 +769,7 @@ final class AppModel {
             let (s, output) = running[i]
             return (slot: output.slot, latencyMs: Double(s.measuredLatencyMs ?? Float(output.device.reportedLatencyMs)),
                     nudgeMs: Double(s.nudgeMs), matrix: mix.matrices[i])
-        })
+        }, eqDb: running.map { settings.matchTone ? $0.s.eqDb : SpeakerSettings.flatEq })
         if appliedUpmix != settings.upmixMode {
             engine_set_upmix_mode(engine, UInt32(settings.upmixMode))
             appliedUpmix = settings.upmixMode
@@ -876,14 +904,17 @@ final class AppModel {
 /// True inside the unit-test host: no saved settings are read or written and no audio starts.
 let isUnitTestHost = ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil
 
-/// Sets every speaker's 12-float matrix and added delay. Returns what `AppModel.delays` computed.
+/// Sets every speaker's 12-float matrix, added delay and, when `eqDb` is given (ten gains per speaker, in order),
+/// tone correction. Returns what `AppModel.delays` computed.
 @discardableResult
-func applyMixing(engine: OpaquePointer, speakers: [(slot: UInt32, latencyMs: Double, nudgeMs: Double, matrix: [Float])])
-    -> (addedMs: [Double], totalMs: Double) {
+func applyMixing(engine: OpaquePointer, speakers: [(slot: UInt32, latencyMs: Double, nudgeMs: Double, matrix: [Float])],
+                 eqDb: [[Float]]? = nil) -> (addedMs: [Double], totalMs: Double) {
     let result = AppModel.delays(latenciesMs: speakers.map(\.latencyMs), nudgesMs: speakers.map(\.nudgeMs))
-    for (speaker, ms) in zip(speakers, result.addedMs) where speaker.matrix.count == 12 {
-        // Delay first: a new slot's matrix is zero (silent) until this line sets it.
+    for (i, (speaker, ms)) in zip(speakers, result.addedMs).enumerated() where speaker.matrix.count == 12 {
+        // Delay, then tone, then matrix: a new slot's matrix is zero (silent) until the last line, so it is never heard
+        // late or untoned.
         engine_set_delay_ms(engine, speaker.slot, Float(ms))
+        if let eqDb, eqDb.indices.contains(i), eqDb[i].count == SpeakerSettings.eqBands { engine_set_eq(engine, speaker.slot, eqDb[i]) }
         engine_set_matrix(engine, speaker.slot, speaker.matrix)
     }
     return result

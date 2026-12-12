@@ -13,7 +13,7 @@ struct SelfTestReport: Sendable {
     }
 }
 
-/// Plays eight sweeps per speaker through the normal aligned path and checks they arrive together.
+/// Plays eight sweeps per speaker (1.5 s apart) through the normal aligned path and checks they arrive together.
 enum SelfTest {
     static let clicks = 8
     static let bedChannels = [0, 1, 2, 4, 5]   // L R C Ls Rs; the bass stays empty
@@ -38,7 +38,7 @@ enum SelfTest {
         let matrix = { (i: Int) in matrices?[i] ?? AppModel.passThrough(volume: 1) }
         let mix = applyMixing(engine: engine, speakers: speakers.enumerated().map {
             (slot: $1.slot, latencyMs: $1.latencyMs, nudgeMs: 0, matrix: matrix($0))
-        })
+        })   // flat tone: this checks alignment only
         let before = speakers.map { engine_underruns(engine, $0.slot) }
         // Aligned, every speaker's sound arrives at stamp + total delay.
         let arrival = UInt64((mix.totalMs * 1e6).rounded())
@@ -79,15 +79,19 @@ enum SelfTest {
         return summary(uids: speakers.map(\.uid), offsetsMs: offsets, underruns: underruns, clicks: clicks)
     }
 
-    /// Self-test schedule after t0: `clicks` sweeps per speaker, one a second, and how long to record.
+    /// Time between sweeps: the 0.8 s sweep plus room for the lag search, with the next window starting after this one ends.
+    static let spacingNs = 3 * Calibrator.second / 2
+
+    /// Self-test schedule after t0: `clicks` sweeps per speaker, one every 1.5 s, and how long to record.
     static func schedule(speakers n: Int, arrivalNs: UInt64) -> (stamps: [UInt64], recordUntilNs: UInt64) {
-        let stamps = (0..<n * clicks).map { Calibrator.sweepStampNs(t0: 0, k: $0, spacingNs: Calibrator.second) }
+        let stamps = (0..<n * clicks).map { Calibrator.sweepStampNs(t0: 0, k: $0, spacingNs: spacingNs) }
         return (stamps, Calibrator.recordUntilNs(lastWindow: window(expectedNs: (stamps.last ?? 0) + arrivalNs)))
     }
 
-    /// Where to look for a sweep expected at `expectedNs`: 0.2 s before to 0.7 s after (the next one is 1 s later).
+    /// Where to look for a sweep expected at `expectedNs`: from 0.2 s before, 1.4 s long (the whole 0.8 s sweep, found
+    /// anywhere from 0.2 s early to 0.4 s late, so the window ends 1.2 s after; the next sweep's window starts 1.3 s after).
     static func window(expectedNs: UInt64) -> (fromNs: UInt64, lengthNs: UInt64) {
-        (expectedNs - Calibrator.second / 5, 9 * Calibrator.second / 10)
+        (expectedNs - Calibrator.second / 5, Calibrator.sweepNs + 3 * Calibrator.second / 5)
     }
 
     /// Mean and spread (max − min) of each speaker's heard offsets; the largest gap between speakers' means.

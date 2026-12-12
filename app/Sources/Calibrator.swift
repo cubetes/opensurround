@@ -1,7 +1,13 @@
 import CoreAudio
 import Foundation
 
-struct CalibrationResult: Sendable { let uid: String; let latencyMs: Float?; let levelDb: Float? }   // nil = not heard
+struct CalibrationResult: Sendable {
+    let uid: String
+    let latencyMs: Float?   // nil = not heard
+    let levelDb: Float?
+    var bandDb: [Float]? = nil          // ten octave bands, NaN where not measured; nil = no band data
+    var tone: Calibrator.Tone? = nil    // the matched curve for this speaker; nil when it has no band data
+}
 
 enum CalibrationError: LocalizedError {
     case silentMicrophone, droppedAudio, noUsableAudio, lateFeed
@@ -16,7 +22,7 @@ enum CalibrationError: LocalizedError {
     }
 }
 
-/// Measures each speaker's latency and loudness: one sweep per speaker at a known host time, one recording.
+/// Measures each speaker's latency, loudness and tone: one sweep per speaker at a known host time, one recording.
 struct Calibrator {
     /// Added delay on every slot during the run; it absorbs feeder jitter so playback timing is exact.
     static let addedMs = 300.0
@@ -27,7 +33,10 @@ struct Calibrator {
     static func run(engine: OpaquePointer, captureRate: Double, mic: AudioDevice,
                     speakers: [(uid: String, slot: UInt32)], progress: @Sendable (String) -> Void) async throws -> [CalibrationResult] {
         let input = try MicInput(device: mic)
-        for s in speakers { engine_set_delay_ms(engine, s.slot, Float(addedMs)) }
+        for s in speakers {
+            engine_set_delay_ms(engine, s.slot, Float(addedMs))
+            engine_set_eq(engine, s.slot, SpeakerSettings.flatEq)   // the bands must be measured without the old correction
+        }
         let plan = schedule(speakers: speakers.count)
         let clips = zip(speakers, plan.stamps).map { (slot: $0.slot, offsetNs: $1) }
         progress("Playing test sounds…")
@@ -36,7 +45,7 @@ struct Calibrator {
         }
         try checkPresent(speakers.map(\.uid))
         let micSweep = sweep(rate: input.sampleRate)
-        var found: [(latencyMs: Float, levelDb: Float)?] = []
+        var found: [(latencyMs: Float, levelDb: Float, bandDb: [Float]?)?] = []
         for k in speakers.indices {
             try Task.checkCancellation()
             progress("Measuring speaker \(k + 1) of \(speakers.count)…")
@@ -45,7 +54,11 @@ struct Calibrator {
                                         departureNs: departureNs(stampNs: rec.t0 + clips[k].offsetNs, addedMs: addedMs)))
         }
         let latencies = lifted(found.map { $0?.latencyMs })
-        return speakers.indices.map { CalibrationResult(uid: speakers[$0].uid, latencyMs: latencies[$0], levelDb: found[$0]?.levelDb) }
+        let tones = matchTone(found.map { $0?.bandDb })
+        return speakers.indices.map {
+            CalibrationResult(uid: speakers[$0].uid, latencyMs: latencies[$0], levelDb: found[$0]?.levelDb,
+                              bandDb: found[$0]?.bandDb, tone: tones[$0])
+        }
     }
 
     // MARK: timing arithmetic (pure)
@@ -56,8 +69,12 @@ struct Calibrator {
         return (stamps, recordUntilNs(lastWindow: window(departureNs: departureNs(stampNs: stamps.last ?? 0, addedMs: addedMs))))
     }
 
-    /// Where to look for a sweep that leaves at `departureNs`: 0.1 s before to 1.9 s after (latencies up to 1.4 s,
-    /// never the next sweep).
+    /// The engine's sweep is 0.8 s long.
+    static let sweepNs: UInt64 = 8 * second / 10
+
+    /// Where to look for a sweep that leaves at `departureNs`: 0.1 s before to 1.9 s after. The whole 0.8 s sweep must
+    /// fit, so latencies up to 1.1 s are measurable (a slower speaker counts as not heard); the next sweep leaves 2 s
+    /// after, never inside the window. The 0.1 s lead is also the noise the band measurement listens to first.
     static func window(departureNs: UInt64) -> (fromNs: UInt64, lengthNs: UInt64) {
         (departureNs - second / 10, 2 * second)
     }
@@ -108,16 +125,74 @@ struct Calibrator {
         return lo + n <= count ? lo..<(lo + n) : nil
     }
 
-    /// One speaker's latency (ms, may be negative before `lifted`) and level, searched in `window`. nil = not heard.
+    /// One speaker's latency (ms, may be negative before `lifted`), level and band levels, searched in `window`.
+    /// nil = not heard. Bands are measured only for a speaker that was heard, from the same recording.
     static func measureLatency(samples: [Float], startHostNs: UInt64, micRate: Double, micLatencyMs: Double, sweep: [Float],
-                               departureNs: UInt64) -> (latencyMs: Float, levelDb: Float)? {
+                               departureNs: UInt64) -> (latencyMs: Float, levelDb: Float, bandDb: [Float]?)? {
         let w = window(departureNs: departureNs)
         guard let range = sliceRange(fromNs: w.fromNs, lengthNs: w.lengthNs, recordingStartNs: startHostNs,
                                      rate: micRate, count: samples.count),
               let m = measure(samples, range: range, sweep: sweep),
               let ms = latencyMs(recordingStartNs: startHostNs, delaySamples: m.delay, micRate: micRate,
                                  micLatencyMs: micLatencyMs, departureNs: departureNs) else { return nil }
-        return (ms, m.levelDb)
+        return (ms, m.levelDb, bandResponse(samples, range: range, delay: m.delay, micRate: micRate))
+    }
+
+    // MARK: tone
+
+    /// Recorded seconds the band measurement needs before the sweep, as room noise. The engine wants at least 60 ms
+    /// and uses up to 0.2 s.
+    static let preRollSeconds = 0.1
+
+    /// The slice for `engine_band_response`: `range` (the one the sweep was found in), moved earlier if needed so at
+    /// least `preRollSeconds` of real recording come before the sweep, which starts at `delay` samples from the
+    /// recording start. Returns the slice and the delay relative to it; nil if the recording does not go back that far
+    /// (zeros are never added). Normally nothing moves: the window starts 0.1 s before the departure and a sweep heard
+    /// has arrived at or after it, so the lead is already 0.1 s.
+    static func bandSlice(range: Range<Int>, delay: Double, rate: Double) -> (range: Range<Int>, delay: Double)? {
+        guard delay.isFinite, rate > 0, delay >= Double(range.lowerBound) else { return nil }
+        let start = min(range.lowerBound, Int(delay.rounded(.down)) - Int((preRollSeconds * rate).rounded(.up)))
+        guard start >= 0 else { return nil }
+        return (start..<range.upperBound, delay - Double(start))
+    }
+
+    /// The level of the ten bands of the sweep heard at `delay` (from the recording start), NaN for a band not measured;
+    /// nil when no band was measured or there was not enough lead.
+    static func bandResponse(_ samples: [Float], range: Range<Int>, delay: Double, micRate: Double) -> [Float]? {
+        guard let s = bandSlice(range: range, delay: delay, rate: micRate), s.range.upperBound <= samples.count else { return nil }
+        var db = [Float](repeating: 0, count: SpeakerSettings.eqBands), valid = [UInt8](repeating: 0, count: SpeakerSettings.eqBands)
+        let n = samples.withUnsafeBufferPointer {
+            engine_band_response($0.baseAddress! + s.range.lowerBound, UInt32(s.range.count), micRate, s.delay, &db, &valid)
+        }
+        return n == 0 ? nil : zip(db, valid).map { $1 != 0 && $0.isFinite ? $0 : .nan }
+    }
+
+    /// One speaker's tone from a run: the ten cuts, its mid-band level (nil = unknown) and what the cuts take off it.
+    struct Tone: Equatable, Sendable { let eqDb: [Float]; let midLevelDb: Float?; let lossDb: Float }
+
+    /// Matches the speakers that have band data to a common tone; nil for the others.
+    static func matchTone(_ bands: [[Float]?]) -> [Tone?] {
+        let have = bands.indices.filter { bands[$0]?.count == SpeakerSettings.eqBands }
+        let n = have.count
+        guard n > 0, n <= 8 else { return bands.map { _ in nil } }
+        let db = have.flatMap { bands[$0]!.map { $0.isFinite ? $0 : 0 } }
+        let valid = have.flatMap { bands[$0]!.map { UInt8($0.isFinite ? 1 : 0) } }
+        var gains = [Float](repeating: 0, count: n * SpeakerSettings.eqBands)
+        var level = [Float](repeating: .nan, count: n), loss = [Float](repeating: 0, count: n)
+        engine_match_gains(db, valid, UInt32(n), &gains, &level, &loss)
+        var tones = [Tone?](repeating: nil, count: bands.count)
+        for (j, i) in have.enumerated() {
+            let g = SpeakerSettings.cleanedEq(Array(gains[j * SpeakerSettings.eqBands..<(j + 1) * SpeakerSettings.eqBands]))
+            tones[i] = Tone(eqDb: g, midLevelDb: level[j].isFinite ? level[j] : nil, lossDb: loss[j].isFinite ? min(loss[j], 0) : 0)
+        }
+        return tones
+    }
+
+    /// The level loudness trims start from: the mid-band level, minus what tone matching cuts from it when it is on;
+    /// the sweep's own level where the mid band is unknown.
+    static func trimLevel(measured: Float?, mid: Float?, loss: Float?, matchTone: Bool) -> Float? {
+        guard let mid, mid.isFinite else { return measured }
+        return matchTone ? mid + min(loss ?? 0, 0) : mid
     }
 
     /// Feeder block `k` (`buffer.count / 2` frames, stereo): its stamp, the latest host time it may be pushed, and
@@ -137,12 +212,12 @@ struct Calibrator {
         return (stamp, stamp - second / 10, clip)
     }
 
-    /// Cut-only level trims over the speakers that were heard, by UID.
-    static func trimsDb(_ results: [CalibrationResult]) -> [String: Float] {
-        let heard = results.compactMap { r in r.levelDb.map { (r.uid, $0) } }
+    /// Cut-only level trims for the speakers that have a level, by UID.
+    static func trimsDb(levels: [String: Float]) -> [String: Float] {
+        let heard = levels.sorted { $0.key < $1.key }
         var trims = [Float](repeating: 0, count: heard.count)
-        engine_trims_db(heard.map(\.1), heard.count, &trims)
-        return Dictionary(zip(heard.map(\.0), trims), uniquingKeysWith: { a, _ in a })
+        engine_trims_db(heard.map(\.value), heard.count, &trims)
+        return Dictionary(uniqueKeysWithValues: zip(heard.map(\.key), trims))
     }
 
     // MARK: shared with SelfTest
@@ -186,7 +261,7 @@ struct Calibrator {
         let playback = sweep(rate: captureRate).map { $0 * sweepGain }
         let block = max(1, Int((captureRate / 100).rounded()))
         let starts = clips.map { Int((Double($0.offsetNs) * captureRate / 1e9).rounded()) }
-        let total = starts.last! + Int(captureRate)   // one second of silence after the last sweep
+        let total = starts.last! + playback.count + Int(captureRate / 2)   // half a second of silence after the last sweep
         var buffer = [Float](repeating: 0, count: block * 2)
         var k = 0
         while k * block < total {

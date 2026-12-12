@@ -17,7 +17,10 @@ struct SettingsTests {
         s.running = true
         s.micUID = "mic-1"
         s.speakers["uid-a"] = SpeakerSettings(enabled: true, volume: 0.8, nudgeMs: 3, x: 1, y: -2, width: 0.5,
-                                              hasBass: true, measuredLatencyMs: 42, trimDb: -1.5)
+                                              hasBass: true, measuredLatencyMs: 42, trimDb: -1.5,
+                                              eqDb: [0, 0, -1, -2, -3, -4, -5, -6, -7, -8], measuredLevelDb: -20,
+                                              midLevelDb: -22, toneLossDb: -3)
+        s.matchTone = false
         s.save(to: d)
         #expect(Settings.load(from: d) == s)
     }
@@ -103,5 +106,54 @@ struct SettingsTests {
         let expected = Double(ticks) * Double(tb.numer) / Double(tb.denom)
         #expect(abs(Double(hostNanos(ticks)) - expected) <= expected / 1e9 + 1)
         #expect(hostNanos(1_000_000_000_000_000) > 0)   // ~460 days of uptime: no overflow trap
+    }
+
+    @Test func toneDefaultsAreFlatAndOn() throws {
+        let s = try JSONDecoder().decode(Settings.self, from: Data("{}".utf8))
+        #expect(s.matchTone)
+        let sp = try JSONDecoder().decode(SpeakerSettings.self, from: Data("{}".utf8))
+        #expect(sp.eqDb == [Float](repeating: 0, count: 10) && sp.midLevelDb == nil && sp.toneLossDb == nil && !sp.hasTone)
+    }
+
+    @Test func eqIsCleanedAtLoad() throws {
+        func eq(_ json: String) throws -> [Float] { try JSONDecoder().decode(SpeakerSettings.self, from: Data(json.utf8)).eqDb }
+        let flat = [Float](repeating: 0, count: 10)
+        #expect(try eq(#"{"eqDb":[0,-1,-2,-3,-4,-5,-6,-7,-8,-9]}"#) == [0, -1, -2, -3, -4, -5, -6, -7, -8, -9])
+        #expect(try eq(#"{"eqDb":[5,-1e30,-2,-3,-4,-5,-6,-7,-8,-13]}"#) == [0, -12, -2, -3, -4, -5, -6, -7, -8, -12])   // clamped
+        #expect(try eq(#"{"eqDb":[-1,-2,-3]}"#) == flat)                                  // wrong count: flat
+        #expect(try eq(#"{"eqDb":[-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]}"#) == flat)
+        #expect(try eq(#"{"eqDb":"loud"}"#) == flat)                                     // wrong type
+        #expect(try eq(#"{"eqDb":[1,2,"x",4,5,6,7,8,9,0]}"#) == flat)                     // wrong element type
+        #expect(try eq(#"{"eqDb":null}"#) == flat)
+        // Non-finite values (cannot come from JSON, but can come from code) are cleaned too.
+        let wild = SpeakerSettings.cleanedEq([.nan, .infinity, -.infinity, 1, -50, -3, 0, -12, -0.5, -11.9])
+        #expect(wild == [0, 0, -12, 0, -12, -3, 0, -12, -0.5, -11.9])
+    }
+
+    @Test func aWrongTypedToneFieldDoesNotWipeTheOtherSettings() throws {
+        let json = #"{"matchTone":"yes","master":0.4,"speakers":{"u":{"enabled":true,"volume":0.5,"eqDb":7,"midLevelDb":"x","toneLossDb":[1],"measuredLevelDb":{}}}}"#
+        let s = try JSONDecoder().decode(Settings.self, from: Data(json.utf8))
+        #expect(s.matchTone && s.master == 0.4)
+        let u = try #require(s.speakers["u"])
+        #expect(u.enabled && u.volume == 0.5 && !u.hasTone && u.midLevelDb == nil && u.toneLossDb == nil && u.measuredLevelDb == nil)
+        #expect(try JSONDecoder().decode(Settings.self, from: Data(#"{"matchTone":false}"#.utf8)).matchTone == false)
+    }
+
+    @Test func toneLevelsAreBounded() throws {
+        let sp = try JSONDecoder().decode(SpeakerSettings.self, from: Data(#"{"midLevelDb":1e30,"measuredLevelDb":-1e30,"toneLossDb":5}"#.utf8))
+        #expect(sp.midLevelDb == 100 && sp.measuredLevelDb == -200 && sp.toneLossDb == 0)
+        let low = try JSONDecoder().decode(SpeakerSettings.self, from: Data(#"{"toneLossDb":-40}"#.utf8))
+        #expect(low.toneLossDb == -12)
+    }
+
+    @Test func eqCommandLineValueIsValidatedAndClamped() {
+        let ok = SpeakerSettings.parseEq("UID-1=0,0,0,0,0,-12,-12,-12,-12,-12")
+        #expect(ok?.uid == "UID-1" && ok?.gains == [0, 0, 0, 0, 0, -12, -12, -12, -12, -12])
+        #expect(SpeakerSettings.parseEq("a=3,-30,0,0,0,0,0,0,0,0")?.gains == [0, -12, 0, 0, 0, 0, 0, 0, 0, 0])
+        #expect(SpeakerSettings.parseEq("a=0,0,0")?.gains == nil)             // wrong count
+        #expect(SpeakerSettings.parseEq("a=0,0,0,0,0,0,0,0,0,x") == nil)       // not a number
+        #expect(SpeakerSettings.parseEq("a=0,0,0,0,0,0,0,0,0,nan") == nil)     // not finite
+        #expect(SpeakerSettings.parseEq("a=0,0,0,0,0,0,0,0,0,") == nil)        // empty value
+        #expect(SpeakerSettings.parseEq("no equals sign") == nil)
     }
 }

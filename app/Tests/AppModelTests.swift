@@ -220,12 +220,46 @@ struct CalibrationTimingTests {
         let w = Calibrator.window(departureNs: lastLeaves)
         #expect(w.fromNs + w.lengthNs == lastLeaves + 1_900_000_000)
         #expect(c.recordUntilNs >= w.fromNs + w.lengthNs + half)
-        // Self-test, 2 speakers × 8 clicks, one a second, arriving 400 ms after their stamps.
+        // Self-test, 2 speakers × 8 clicks, one every 1.5 s (was 1 s: the sweep is 0.8 s now, was 0.5 s),
+        // arriving 400 ms after their stamps. The last stamp is 1 s + 15 × 1.5 s.
         let t = SelfTest.schedule(speakers: 2, arrivalNs: 400_000_000)
-        #expect(t.stamps.count == 16 && t.stamps.last == 16_000_000_000)
-        let sw = SelfTest.window(expectedNs: 16_400_000_000)
-        #expect(sw.fromNs + sw.lengthNs == 17_100_000_000)
+        #expect(t.stamps.count == 16 && t.stamps.last == 23_500_000_000)
+        let sw = SelfTest.window(expectedNs: 23_900_000_000)
+        #expect(sw.fromNs + sw.lengthNs == 25_100_000_000)   // was 0.9 s long, ending 0.7 s after
         #expect(t.recordUntilNs >= sw.fromNs + sw.lengthNs + half)
+    }
+
+    @Test func theSweepIsTheLengthTheWindowsAssume() {
+        for rate in [44_100.0, 48_000.0] {
+            #expect(Double(Calibrator.sweep(rate: rate).count) == rate * 0.8)
+        }
+        #expect(Calibrator.sweepNs == 800_000_000)
+    }
+
+    @Test func calibrationWindowHoldsTheWholeSweepUpToTheStatedLatency() {
+        let departure: UInt64 = 10_000_000_000
+        let w = Calibrator.window(departureNs: departure)
+        let end = w.fromNs + w.lengthNs
+        // Latency 1.1 s: the 0.8 s sweep arrives 11.1 s .. 11.9 s, inside the window (ends 11.9 s).
+        #expect(departure + 1_100_000_000 + Calibrator.sweepNs <= end)
+        #expect(departure + 1_200_000_000 + Calibrator.sweepNs > end)
+        // The next speaker's sweep leaves 2 s later, after this window.
+        #expect(end <= departure + 2 * Calibrator.second)
+    }
+
+    @Test func selfTestWindowHoldsTheWholeSweepAndNeverTheNeighbours() {
+        let expected: UInt64 = 20_000_000_000, spacing = SelfTest.spacingNs
+        #expect(spacing >= 3 * Calibrator.second / 2)
+        let w = SelfTest.window(expectedNs: expected)
+        #expect(w.lengthNs >= 12 * Calibrator.second / 10)
+        let end = w.fromNs + w.lengthNs
+        // Aligned (0 ms), 0.2 s early and 0.4 s late sweeps fit entirely; 0.5 s late does not.
+        #expect(expected + Calibrator.sweepNs <= end && expected - 200_000_000 >= w.fromNs)
+        #expect(expected + 400_000_000 + Calibrator.sweepNs <= end)
+        #expect(expected + 500_000_000 + Calibrator.sweepNs > end)
+        // The previous sweep ends before the window starts; the next one arrives after it ends.
+        #expect(expected - spacing + 400_000_000 + Calibrator.sweepNs <= w.fromNs)
+        #expect(expected + spacing - 200_000_000 >= end)
     }
 
     @Test func overstatedMicLatencyLiftsTheWholeRun() {
@@ -335,9 +369,9 @@ struct CalibrationTimingTests {
     }
 
     @Test func trimsCutOnlyAndSkipUnheard() {
-        let trims = Calibrator.trimsDb([CalibrationResult(uid: "a", latencyMs: 10, levelDb: -20),
-                                        CalibrationResult(uid: "b", latencyMs: nil, levelDb: nil),
-                                        CalibrationResult(uid: "c", latencyMs: 30, levelDb: -26)])
+        // Speakers without a level ("b") are simply not in the dictionary; it takes levels, not results, so the stored
+        // levels can be re-trimmed when tone matching is switched.
+        let trims = Calibrator.trimsDb(levels: ["a": -20, "c": -26])
         #expect(trims == ["a": -6, "c": 0])
     }
 
@@ -540,5 +574,86 @@ struct PersistenceTests {
         #expect(try JSONDecoder().decode(Settings.self, from: Data(#"{"master":7}"#.utf8)).master == 1)
         #expect(try JSONDecoder().decode(Settings.self, from: Data(#"{"master":-1e30}"#.utf8)).master == 0)
         #expect(try JSONDecoder().decode(Settings.self, from: Data("{}".utf8)).master == 1)
+    }
+}
+
+
+struct ToneMatchingTests {
+    @Test func trimLevelFollowsTheRecipe() {
+        // On: mid + loss. Off: mid. Unknown mid (NaN or nil): the sweep's own level, whatever the switch.
+        #expect(Calibrator.trimLevel(measured: -20, mid: -22, loss: -3, matchTone: true) == -25)
+        #expect(Calibrator.trimLevel(measured: -20, mid: -22, loss: -3, matchTone: false) == -22)
+        #expect(Calibrator.trimLevel(measured: -20, mid: .nan, loss: -3, matchTone: true) == -20)
+        #expect(Calibrator.trimLevel(measured: -20, mid: nil, loss: nil, matchTone: false) == -20)
+        #expect(Calibrator.trimLevel(measured: nil, mid: nil, loss: nil, matchTone: true) == nil)
+        #expect(Calibrator.trimLevel(measured: nil, mid: -22, loss: nil, matchTone: true) == -22)   // no loss stored: none
+        #expect(Calibrator.trimLevel(measured: -20, mid: -22, loss: 4, matchTone: true) == -22)     // a loss never boosts
+    }
+
+    @Test func switchingToneMatchingRetrimsWithoutANewCalibration() {
+        var s = Settings()
+        s.speakers["a"] = SpeakerSettings(enabled: true, measuredLevelDb: -20, midLevelDb: -20, toneLossDb: 0)
+        s.speakers["b"] = SpeakerSettings(enabled: true, measuredLevelDb: -20, midLevelDb: -20, toneLossDb: -6)
+        s.speakers["c"] = SpeakerSettings(enabled: true)                       // never calibrated: untouched
+        s.speakers["d"] = SpeakerSettings(enabled: false, measuredLevelDb: -50)   // not ticked: not part of the balance
+        let on = AppModel.retrimmed(s)
+        #expect(on.speakers["a"]?.trimDb == -6 && on.speakers["b"]?.trimDb == 0)   // b is 6 dB quieter once cut, so a is cut to match
+        #expect(on.speakers["c"]?.trimDb == nil && on.speakers["d"]?.trimDb == nil)
+        s.matchTone = false
+        let off = AppModel.retrimmed(s)
+        #expect(off.speakers["a"]?.trimDb == 0 && off.speakers["b"]?.trimDb == 0)
+    }
+
+    @Test func matchesSpeakersThatHaveBandData() {
+        let n = Float.nan
+        let flat: [Float] = [n, -20, -20, -20, -20, -20, -20, -20, -20, -20]
+        let bright: [Float] = [n, n, n, -20, -20, -20, -20, -14, -10, -8]   // no bass, loud highs
+        let tones = Calibrator.matchTone([flat, nil, bright])
+        #expect(tones.count == 3 && tones[1] == nil)
+        let a = tones[0]!, b = tones[2]!
+        for t in [a, b] {
+            #expect(t.eqDb.count == 10 && t.eqDb.allSatisfy { (-12...0).contains($0) } && t.eqDb.max() == 0)
+            #expect(t.lossDb <= 0)
+        }
+        #expect(b.eqDb[9] < a.eqDb[9])                 // the bright one is cut more at 16 kHz
+        #expect(b.eqDb[0] == 0 && b.eqDb[1] == 0)      // bands it cannot play are left alone
+        #expect(Calibrator.matchTone([nil, [1, 2]]) == [nil, nil])   // wrong length: no data
+        #expect(Calibrator.matchTone([]).isEmpty)
+    }
+
+    @Test func bandMeasurementAlwaysHasRealLeadBeforeTheSweep() {
+        let rate = 48_000.0, lead = Int(Calibrator.preRollSeconds * rate)
+        // Normal case: the window starts 0.1 s before the departure, the sweep arrives later: nothing moves.
+        let ok = Calibrator.bandSlice(range: 10_000..<106_000, delay: 10_000 + 4_800 + 300, rate: rate)!
+        #expect(ok.range == 10_000..<106_000 && ok.delay == 5_100)
+        // Less than 0.1 s of lead in the slice: the slice starts earlier, by exactly what is missing.
+        let short = Calibrator.bandSlice(range: 10_000..<106_000, delay: 10_000 + 1_000, rate: rate)!
+        #expect(short.range == (11_000 - lead)..<106_000 && short.delay == Double(lead))
+        // The recording does not go back far enough: no zeros are added, nothing is measured.
+        #expect(Calibrator.bandSlice(range: 2_000..<98_000, delay: 3_000, rate: rate) == nil)
+        #expect(Calibrator.bandSlice(range: 2_000..<98_000, delay: 1_000, rate: rate) == nil)   // delay before the slice
+        #expect(Calibrator.bandSlice(range: 0..<10, delay: .nan, rate: rate) == nil)
+    }
+
+    @Test func bandsOfASyntheticRecordingComeFromTheSameSlice() throws {
+        // Noise, then the sweep at a known sample: the engine reports bands, and the same call with too little lead gives none.
+        let rate = 48_000.0, at = 20_000
+        var seed: UInt32 = 7
+        var samples = (0..<80_000).map { _ in
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            return (Float(seed >> 8) / Float(1 << 24) - 0.5) * 0.002
+        }
+        for (i, v) in Calibrator.sweep(rate: rate).enumerated() { samples[at + i] += 0.2 * v }
+        let bands = try #require(Calibrator.bandResponse(samples, range: 10_000..<80_000, delay: Double(at), micRate: rate))
+        #expect(bands.count == 10 && bands.contains { $0.isFinite })
+        #expect(Calibrator.bandResponse(samples, range: 0..<80_000, delay: 500, micRate: rate) == nil)
+    }
+
+    @Test func toneSummaryReadsTheLargestCut() {
+        #expect(SpeakerListView.toneSummary(SpeakerSettings.flatEq) == "none")
+        #expect(SpeakerListView.toneSummary([0, 0, 0, 0, 0, 0, -5, -1, 0, 0]) == "largest cut 5 decibels at 2 kilohertz")
+        #expect(SpeakerListView.toneSummary([-1, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == "largest cut 1 decibel at 31.5 hertz")
+        #expect(SpeakerListView.toneSummary([0, 0, 0, 0, 0, 0, 0, 0, 0, -0.3]) == "none")
+        #expect(SpeakerListView.toneSummary([-3]) == "none")
     }
 }
