@@ -22,6 +22,7 @@ final class AppModel {
     @ObservationIgnored private var tap: SystemTap?
     @ObservationIgnored private var outputs: [String: SpeakerOutput] = [:]   // key: device UID
     @ObservationIgnored private var silenceWatch: Task<Void, Never>?
+    @ObservationIgnored private var failedStart: StartAttempt?   // inputs of the last failed start; nil = none
 
     init() {
         devices = audio.outputs()
@@ -51,25 +52,51 @@ final class AppModel {
     /// Bring the running audio in line with `settings` and `devices`.
     /// The tap mutes the Mac while it runs, so it runs only while at least one output plays.
     private func apply() {
-        guard settings.running, !isUnitTestHost else { stopAll(); return }
-        guard engine != nil else { start(); return }
+        guard settings.running, !isUnitTestHost else {
+            failedStart = nil
+            stopAll()
+            if message == Self.noSpeakerMessage { message = nil }
+            return
+        }
+        guard engine != nil else {
+            let attempt = currentAttempt
+            guard Self.shouldRetry(lastFailed: failedStart, now: attempt) else { return }
+            failedStart = start() ? nil : attempt
+            return
+        }
         let failure = syncOutputs()
         if outputs.isEmpty {
             stopAll()
             message = failure ?? Self.noSpeakerMessage
+            failedStart = currentAttempt
         }
     }
 
-    private func start() {
+    /// What a start attempt depends on: whether running is on, and each wanted speaker's rate.
+    struct StartAttempt: Equatable {
+        var running: Bool
+        var rates: [String: Double]   // key: device UID
+    }
+
+    private var currentAttempt: StartAttempt {
+        StartAttempt(running: settings.running, rates: wantedDevices.mapValues(\.sampleRate))
+    }
+
+    /// A failed start is retried only once its inputs change, so settings edits do not rebuild the tap each time.
+    nonisolated static func shouldRetry(lastFailed: StartAttempt?, now: StartAttempt) -> Bool { lastFailed != now }
+
+    /// Returns whether audio is now running.
+    private func start() -> Bool {
         message = nil
         showsCaptureHint = false
-        guard !wantedDevices.isEmpty else { message = Self.noSpeakerMessage; return }
+        guard !wantedDevices.isEmpty else { message = Self.noSpeakerMessage; return false }
         do {
+            // The engine needs the tap's rate and outputs need the engine, so the tap is made first (but started last).
             let tap = try SystemTap()
             guard let engine = engine_new(tap.sampleRate) else {
                 tap.stop()
                 message = "Surround cannot use the capture rate of \(tap.sampleRate) Hz."
-                return
+                return false
             }
             self.engine = engine
             ProcessInfo.processInfo.disableSuddenTermination()   // balanced in stopAll
@@ -80,13 +107,15 @@ final class AppModel {
             guard !outputs.isEmpty else {
                 stopAll()
                 message = failure ?? Self.noSpeakerMessage
-                return
+                return false
             }
             try tap.start(engine: engine)
             watchSilence()
+            return true
         } catch {
             stopAll()
             message = error.localizedDescription
+            return false
         }
     }
 

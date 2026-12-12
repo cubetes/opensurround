@@ -22,3 +22,23 @@ struct AppModelTests {
         #expect(defaults.string(forKey: sentinelKey) == "untouched")
     }
 }
+
+struct StartRetryTests {
+    private let failed = AppModel.StartAttempt(running: true, rates: ["dell": 48000])
+
+    @Test func sameInputsAfterFailureDoNotRetry() {
+        #expect(!AppModel.shouldRetry(lastFailed: failed, now: failed))
+    }
+
+    @Test func changedInputsRetry() {
+        #expect(AppModel.shouldRetry(lastFailed: failed, now: .init(running: true, rates: ["dell": 48000, "mac": 48000])))
+        #expect(AppModel.shouldRetry(lastFailed: failed, now: .init(running: true, rates: [:])))
+        #expect(AppModel.shouldRetry(lastFailed: failed, now: .init(running: true, rates: ["dell": 44100])))
+    }
+
+    @Test func runningOffThenOnRetries() {
+        // Turning running off clears the failure (apply sets it to nil); on again starts from nothing.
+        #expect(AppModel.shouldRetry(lastFailed: failed, now: .init(running: false, rates: ["dell": 48000])))
+        #expect(AppModel.shouldRetry(lastFailed: nil, now: failed))
+    }
+}

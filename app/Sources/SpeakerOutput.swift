@@ -116,7 +116,8 @@ final class SpeakerOutput: @unchecked Sendable {
             let stopStatus = AudioDeviceStop(device.id, procID)
             let destroyStatus = AudioDeviceDestroyIOProcID(device.id, procID)
             self.procID = nil
-            // lean: a failed stop/destroy leaks the context, as the IOProc may live on; revisit if such failures are ever seen.
+            // lean: a failed stop/destroy leaks the context, as the IOProc may live on, and engine_free still runs;
+            // a surviving callback would use a freed engine. Revisit if such failures are ever seen.
             if stopStatus != noErr || destroyStatus != noErr { retained = nil }
         }
         retained?.release()
