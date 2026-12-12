@@ -17,7 +17,7 @@ enum Launcher {
             let uids = args.indices.dropLast().filter { args[$0] == "--speaker" }.map { args[$0 + 1] }
             let nudges = pairs("--nudge", in: args), volumes = pairs("--volume", in: args)
             guard let nudges, let volumes else {
-                FileHandle.standardError.write(Data("Surround: --nudge and --volume take <uid>=<number>.\n".utf8))
+                FileHandle.standardError.write(Data("Surround: --nudge and --volume take <uid>=<finite number>.\n".utf8))
                 exit(1)
             }
             let sources = onStopSignals { CFRunLoopStop(CFRunLoopGetMain()) }
@@ -32,7 +32,7 @@ enum Launcher {
     private static func pairs(_ flag: String, in args: [String]) -> [String: Double]? {
         var result: [String: Double] = [:]
         for i in args.indices.dropLast() where args[i] == flag {
-            guard let eq = args[i + 1].lastIndex(of: "="), let v = Double(args[i + 1][args[i + 1].index(after: eq)...])
+            guard let eq = args[i + 1].lastIndex(of: "="), let v = Double(args[i + 1][args[i + 1].index(after: eq)...]), v.isFinite
             else { return nil }
             result[String(args[i + 1][..<eq])] = v
         }
@@ -78,7 +78,7 @@ enum Launcher {
                 throw AudioError.osStatus(0, "The engine rejected the capture rate \(t.sampleRate) Hz")
             }
             engine = e
-            for d in wanted { outputs.append(try startStereoOutput(engine: e, device: d)) }
+            for d in wanted { outputs.append(try startOutput(engine: e, device: d)) }
             mix = applyMixing(engine: e, speakers: outputs.map {
                 (slot: $0.slot, latencyMs: $0.device.reportedLatencyMs, nudgeMs: nudges[$0.device.uid] ?? 0,
                  volume: Float(volumes[$0.device.uid] ?? 1))

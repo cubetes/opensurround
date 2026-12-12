@@ -59,13 +59,34 @@ struct DelayTests {
     }
 
     @Test func positiveNudgeDelaysOnlyThatSpeaker() {
-        expect(AppModel.delays(latenciesMs: [20, 180], nudgesMs: [0, 40]).addedMs, [160, 40])
+        let r = AppModel.delays(latenciesMs: [20, 180], nudgesMs: [0, 40])
+        expect(r.addedMs, [160, 40])
+        #expect(abs(r.totalMs - (engine_base_ms() + 220)) < 0.001)
+    }
+
+    @Test func totalCountsAPositiveNudge() {
+        let r = AppModel.delays(latenciesMs: [20], nudgesMs: [300])
+        expect(r.addedMs, [300])
+        #expect(abs(r.totalMs - (engine_base_ms() + 320)) < 0.001)
+    }
+
+    @Test func nudgeIsClampedAndBadNumbersAreHarmless() {
+        expect(AppModel.delays(latenciesMs: [0, 0, 0, 0], nudgesMs: [1e30, -1e30, .nan, .infinity]).addedMs,
+               [400, 0, 100, 100])   // nudges 300, -100, 0, 0 (non-finite = 0); lifted by 100
+        let r = AppModel.delays(latenciesMs: [.nan, .infinity, -5], nudgesMs: [0, 0, 0])
+        expect(r.addedMs, [0, 0, 0])
+        #expect(r.totalMs == engine_base_ms())
+    }
+
+    @Test func volumeIsClamped() {
+        #expect(AppModel.clampedVolume(2) == 1 && AppModel.clampedVolume(-1) == 0)
+        #expect(AppModel.clampedVolume(.nan) == 0 && AppModel.clampedVolume(0.4) == 0.4)
     }
 
     @Test func negativeNudgeOnSlowestLiftsOthersEqually() {
         let r = AppModel.delays(latenciesMs: [20, 180], nudgesMs: [0, -50])
         expect(r.addedMs, [210, 0])
-        #expect(abs(r.totalMs - (engine_base_ms() + 180 + 50)) < 0.001)
+        #expect(abs(r.totalMs - (engine_base_ms() + 230)) < 0.001)
     }
 
     @Test func noSpeakersIsJustTheBase() {

@@ -52,6 +52,7 @@ final class AppModel {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture")!)
     }
 
+    // lean: a crash or force-quit loses up to 0.5 s of slider changes; save on every change if that matters.
     /// Writes settings at most once per 0.5 s while they change, and once more after the last change.
     private func scheduleSave() {
         guard !isUnitTestHost, pendingSave == nil else { return }
@@ -184,7 +185,7 @@ final class AppModel {
         }
         var failure: String?
         for (uid, device) in wanted where outputs[uid] == nil {
-            do { outputs[uid] = try startStereoOutput(engine: engine, device: device) }
+            do { outputs[uid] = try startOutput(engine: engine, device: device) }
             catch { failure = "\(device.name): \(error.localizedDescription)"; message = failure }
         }
         syncMixing()
@@ -214,18 +215,25 @@ final class AppModel {
         }
     }
 
+    /// Nudge limited to the slider range; a non-finite value (bad stored settings) counts as 0.
+    nonisolated static func clampedNudge(_ ms: Double) -> Double { ms.isFinite ? min(max(ms, -100), 300) : 0 }
+
+    /// Volume limited to 0...1; a non-finite value is silence.
+    nonisolated static func clampedVolume(_ v: Float) -> Float { v.isFinite ? min(max(v, 0), 1) : 0 }
+
     /// Added delay per speaker so all arrive together, plus each speaker's nudge; and the total delay.
     /// The engine clamps added delay to 0...1500 ms, so a negative result is lifted for all speakers equally.
     nonisolated static func delays(latenciesMs: [Double], nudgesMs: [Double]) -> (addedMs: [Double], totalMs: Double) {
         let n = min(latenciesMs.count, nudgesMs.count)
         guard n > 0 else { return ([], engine_base_ms()) }
-        let latencies = latenciesMs.prefix(n).map { Float($0) }
+        let latencies = latenciesMs.prefix(n).map { $0.isFinite ? Float(max($0, 0)) : 0 }
         var added = [Float](repeating: 0, count: n)
         engine_alignment(latencies, [Float](repeating: 0, count: n), n, &added)   // nudges added below, unfloored
-        var raw = (0..<n).map { Double(added[$0]) + nudgesMs[$0] }
+        var raw = (0..<n).map { Double(added[$0]) + clampedNudge(nudgesMs[$0]) }
         let lift = max(0, -(raw.min() ?? 0))
         raw = raw.map { $0 + lift }
-        return (raw, engine_base_ms() + Double(latencies.max() ?? 0) + lift)
+        // The sound lands at the latest of (latency + added delay) after the base delay.
+        return (raw, engine_base_ms() + (0..<n).map { Double(latencies[$0]) + raw[$0] }.max()!)
     }
 
     private func watchSilence() {
@@ -255,20 +263,18 @@ func applyMixing(engine: OpaquePointer, speakers: [(slot: UInt32, latencyMs: Dou
     -> (addedMs: [Double], totalMs: Double) {
     let result = AppModel.delays(latenciesMs: speakers.map(\.latencyMs), nudgesMs: speakers.map(\.nudgeMs))
     for (speaker, ms) in zip(speakers, result.addedMs) {
-        let v = min(max(speaker.volume, 0), 1)
-        engine_set_matrix(engine, speaker.slot, [v, 0, 0, 0, 0, 0, 0, v, 0, 0, 0, 0])
+        let v = AppModel.clampedVolume(speaker.volume)
+        // Delay first: a new slot's matrix is zero (silent) until this line sets it.
         engine_set_delay_ms(engine, speaker.slot, Float(ms))
+        engine_set_matrix(engine, speaker.slot, [v, 0, 0, 0, 0, 0, 0, v, 0, 0, 0, 0])
     }
     return result
 }
 
-/// Starts `device` on its own slot with L→left driver, R→right driver at gain 1 and no added delay;
-/// the caller then sets the real volume and delay with `applyMixing`.
-func startStereoOutput(engine: OpaquePointer, device: AudioDevice) throws -> SpeakerOutput {
+/// Starts `device` on its own slot. The slot starts with a zero matrix, so it is silent until
+/// the caller sets the real volume and delay with `applyMixing`.
+func startOutput(engine: OpaquePointer, device: AudioDevice) throws -> SpeakerOutput {
     let output = try SpeakerOutput(engine: engine, device: device)
-    let matrix: [Float] = [1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
-    engine_set_matrix(engine, output.slot, matrix)
-    engine_set_delay_ms(engine, output.slot, 0)
     do { try output.start() } catch { output.stop(); throw error }
     return output
 }
