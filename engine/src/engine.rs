@@ -202,6 +202,16 @@ fn sanitise(src: &[f32], dst: &mut [f32]) {
 
 /// One block of bed → stereo, gains ramping linearly from `from` to `to`.
 fn mix(bed: &[f32], from: &Matrix, to: &Matrix, out: &mut [f32]) {
+    if from == to {
+        // No ramp: f + (g − f)·t is f + 0 at every t, so each gain is that constant.
+        let e = from.map(|row| row.map(|f| f + 0.0));
+        for (o, b) in out.chunks_exact_mut(2).zip(bed.chunks_exact(BED)) {
+            for (od, e) in o.iter_mut().zip(&e) {
+                *od = e.iter().zip(b).map(|(e, x)| e * x).sum();
+            }
+        }
+        return;
+    }
     let step = 1.0 / (out.len() / 2).max(1) as f32;
     for (j, (o, b)) in out.chunks_exact_mut(2).zip(bed.chunks_exact(BED)).enumerate() {
         let t = (j + 1) as f32 * step;
