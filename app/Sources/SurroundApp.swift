@@ -13,7 +13,7 @@ enum Launcher {
         if let i = args.firstIndex(of: "--play-file") { exit(playFile(args, at: i)) }
         if let i = args.firstIndex(of: "--run-seconds") {
             guard i + 1 < args.count, let seconds = Double(args[i + 1]), seconds > 0 else {
-                FileHandle.standardError.write(Data("usage: Surround --run-seconds N [--speaker <uid>]... [--nudge <uid>=<ms>]... [--volume <uid>=<0..1>]...\n".utf8))
+                FileHandle.standardError.write(Data("usage: Surround --run-seconds N [--speaker <uid>]... [--capture-app <bundle id>]... [--nudge <uid>=<ms>]... [--volume <uid>=<0..1>]...\n".utf8))
                 exit(1)
             }
             let uids = args.indices.dropLast().filter { args[$0] == "--speaker" }.map { args[$0 + 1] }
@@ -23,7 +23,8 @@ enum Launcher {
                 exit(1)
             }
             let sources = onStopSignals { CFRunLoopStop(CFRunLoopGetMain()) }
-            withExtendedLifetime(sources) { exit(run(seconds: seconds, uids: uids, nudges: nudges, volumes: volumes)) }
+            let apps = Settings.cleanedApps(args.indices.dropLast().filter { args[$0] == "--capture-app" }.map { args[$0 + 1] })
+            withExtendedLifetime(sources) { exit(run(seconds: seconds, uids: uids, apps: apps, nudges: nudges, volumes: volumes)) }
         }
         if args.contains("--calibrate") || args.contains("--selftest") {
             let task = Task { exit(await measure(args)) }
@@ -239,7 +240,7 @@ enum Launcher {
     }
 
     /// Agent check: capture to the given speakers for `seconds`, print one JSON line. No UI, no saved settings.
-    private static func run(seconds: Double, uids: [String], nudges: [String: Double], volumes: [String: Double]) -> Int32 {
+    private static func run(seconds: Double, uids: [String], apps: [String], nudges: [String: Double], volumes: [String: Double]) -> Int32 {
         guard !uids.isEmpty else {
             FileHandle.standardError.write(Data("Surround: give at least one --speaker <uid>.\n".utf8))
             return 1
@@ -249,6 +250,8 @@ enum Launcher {
         var engine: OpaquePointer?
         var outputs: [SpeakerOutput] = []
         var mix: (addedMs: [Double], totalMs: Double) = ([], 0)
+        var matched = 0
+        var rate = 0.0
         func stopAll() {   // capture, then outputs, then the engine
             tap?.stop()
             for o in outputs { o.stop() }
@@ -260,10 +263,13 @@ enum Launcher {
                 guard let d = devices.first(where: { $0.uid == uid }) else { throw AudioError.deviceGone(uid) }
                 return d
             }
-            let t = try SystemTap()
-            tap = t
-            guard let e = engine_new(t.sampleRate) else {
-                throw AudioError.osStatus(0, "The engine rejected the capture rate \(t.sampleRate) Hz")
+            // Chosen apps that are not playing: no tap at all (so nothing is muted), the speakers stay silent.
+            // lean: the process list is read once; the app rebuilds on changes, this check does not.
+            matched = SystemTap.select(SystemTap.audioProcesses(), chosen: apps, ownPID: getpid()).count
+            if apps.isEmpty || matched > 0 { tap = try SystemTap(bundleIDs: apps) }
+            rate = tap?.sampleRate ?? AppModel.waitingRate
+            guard let e = engine_new(rate) else {
+                throw AudioError.osStatus(0, "The engine rejected the capture rate \(rate) Hz")
             }
             engine = e
             for d in wanted { outputs.append(try startOutput(engine: e, device: d)) }
@@ -271,7 +277,7 @@ enum Launcher {
                 (slot: $0.slot, latencyMs: $0.device.reportedLatencyMs, nudgeMs: nudges[$0.device.uid] ?? 0,
                  matrix: AppModel.passThrough(volume: Float(volumes[$0.device.uid] ?? 1)))
             })
-            try t.start(engine: e)
+            try tap?.start(engine: e)
         } catch {
             stopAll()
             FileHandle.standardError.write(Data("Surround: \(error.localizedDescription)\n".utf8))
@@ -280,7 +286,6 @@ enum Launcher {
 
         _ = CFRunLoopRunInMode(.defaultMode, seconds, false)
         let underruns = outputs.map { engine_underruns(engine, $0.slot) }   // before teardown adds its own
-        let rate = tap?.sampleRate ?? 0
         stopAll()
 
         let c = tap?.context?.stats.pointee ?? CaptureStats()
@@ -293,7 +298,7 @@ enum Launcher {
         }
         let report = Report(captureRate: rate, blocks: c.blocks,
                             stepJitterMs: .init(min: c.minStepErrorNs / 1e6, max: c.maxStepErrorNs / 1e6, rms: rms / 1e6),
-                            peakIn: c.peak, totalDelayMs: mix.totalMs, speakers: speakers)
+                            peakIn: c.peak, totalDelayMs: mix.totalMs, captureApps: apps, matchedProcesses: matched, speakers: speakers)
         guard let json = try? JSONEncoder().encode(report) else { return 1 }
         print(String(decoding: json, as: UTF8.self))
         return 0
@@ -319,6 +324,8 @@ enum Launcher {
         let stepJitterMs: Jitter
         let peakIn: Float
         let totalDelayMs: Double
+        let captureApps: [String]
+        let matchedProcesses: Int
         let speakers: [Speaker]
     }
 

@@ -43,6 +43,109 @@ struct StartRetryTests {
     }
 }
 
+struct StartRetryExpiryTests {
+    private let failed = AppModel.StartAttempt(running: true, rates: ["dell": 48000])
+
+    @Test func presentSpeakerIsRetriedAfterFiveSeconds() {
+        #expect(!AppModel.shouldRetry(lastFailed: failed, now: failed, secondsSinceFailure: 4.9, retries: 0))
+        #expect(AppModel.shouldRetry(lastFailed: failed, now: failed, secondsSinceFailure: 5, retries: 0))
+    }
+
+    @Test func retriesStopAfterSixUntilInputsChange() {
+        #expect(AppModel.shouldRetry(lastFailed: failed, now: failed, secondsSinceFailure: 60, retries: 5))
+        #expect(!AppModel.shouldRetry(lastFailed: failed, now: failed, secondsSinceFailure: 60, retries: 6))
+        #expect(AppModel.shouldRetry(lastFailed: failed, now: .init(running: true, rates: ["dell": 44100]), secondsSinceFailure: 0, retries: 6))
+    }
+
+    @Test func nothingPresentIsNeverRetriedByTime() {
+        let none = AppModel.StartAttempt(running: true, rates: [:])
+        #expect(!AppModel.shouldRetry(lastFailed: none, now: none, secondsSinceFailure: 600, retries: 0))
+    }
+}
+
+struct NoSpeakerMessageTests {
+    @Test func tickedButAllAbsentSaysDisconnected() {
+        #expect(AppModel.noSpeakerText(ticked: ["dell"], present: ["mac"]) == "Your speakers are disconnected.")
+        #expect(AppModel.noSpeakerText(ticked: ["dell"], present: []) == AppModel.disconnectedMessage)
+    }
+
+    @Test func nothingTickedKeepsTheOriginalMessage() {
+        #expect(AppModel.noSpeakerText(ticked: [], present: ["mac"]) == AppModel.noSpeakerMessage)
+        #expect(AppModel.noSpeakerText(ticked: [], present: []) == AppModel.noSpeakerMessage)
+    }
+
+    @Test func waitingMessageNamesTheApps() {
+        #expect(AppModel.waitingText(["Spotify"]) == "Waiting for Spotify to play.")
+        #expect(AppModel.waitingText(["Spotify", "Music"]) == "Waiting for Spotify or Music to play.")
+    }
+}
+
+struct CaptureAppTests {
+    private func p(_ id: UInt32, _ pid: pid_t, _ bundle: String) -> AudioProcess { AudioProcess(id: id, pid: pid, bundleID: bundle) }
+    private var list: [AudioProcess] {
+        [p(10, 100, "com.spotify.client"), p(11, 101, "com.spotify.client.helper"), p(12, 102, "com.spotifyx.other"),
+         p(13, 103, "com.apple.Music"), p(14, 104, ""), p(15, 999, "local.surround")]
+    }
+
+    @Test func exactAndDottedPrefixMatch() {
+        #expect(SystemTap.matches("com.spotify.client", chosen: ["com.spotify.client"]))
+        #expect(SystemTap.matches("com.spotify.client.helper", chosen: ["com.spotify.client"]))
+        #expect(SystemTap.matches("com.spotify.client.helper.gpu", chosen: ["com.spotify.client"]))
+    }
+
+    @Test func prefixNeedsADot() {
+        #expect(!SystemTap.matches("com.spotifyx.other", chosen: ["com.spotify"]))
+        #expect(!SystemTap.matches("com.spotify", chosen: ["com.spotify.client"]))
+        #expect(!SystemTap.matches("", chosen: ["com.spotify.client"]))
+    }
+
+    @Test func selectsEveryProcessOfTheChosenApps() {
+        #expect(SystemTap.select(list, chosen: ["com.spotify.client"], ownPID: 999) == [10, 11])
+        #expect(SystemTap.select(list, chosen: ["com.spotify.client", "com.apple.Music"], ownPID: 999) == [10, 11, 13])
+        #expect(SystemTap.select(list, chosen: ["no.such.app"], ownPID: 999).isEmpty)
+    }
+
+    @Test func emptyChoiceIsAllButOurOwnProcess() {
+        #expect(SystemTap.select(list, chosen: [], ownPID: 999) == [10, 11, 12, 13, 14])
+    }
+
+    @Test func ourOwnProcessIsNeverChosen() {
+        #expect(SystemTap.select(list, chosen: ["local.surround"], ownPID: 999).isEmpty)
+    }
+
+    @Test func scopeFollowsTheChoice() {
+        #expect(SystemTap.scope(chosen: [], processes: list, ownPID: 999) == .everything)
+        #expect(SystemTap.scope(chosen: [], processes: [], ownPID: 999) == .everything)
+        #expect(SystemTap.scope(chosen: ["com.spotify.client"], processes: list, ownPID: 999) == .processes([10, 11]))
+        #expect(SystemTap.scope(chosen: ["com.spotify.client"], processes: [], ownPID: 999) == .waiting)
+    }
+
+    @Test func rebuildOnlyWhenTheMatchedSetChanges() {
+        let s = SystemTap.scope(chosen: ["com.spotify.client"], processes: list, ownPID: 999)
+        // An unrelated app starting changes the process list but not the matched set.
+        let more = list + [p(16, 105, "com.example.new")]
+        #expect(!SystemTap.shouldRebuild(current: s, wanted: SystemTap.scope(chosen: ["com.spotify.client"], processes: more, ownPID: 999)))
+        // A new Spotify helper joins: rebuild.
+        let helper = list + [p(17, 106, "com.spotify.client.helper")]
+        #expect(SystemTap.shouldRebuild(current: s, wanted: SystemTap.scope(chosen: ["com.spotify.client"], processes: helper, ownPID: 999)))
+        // The app quits: waiting, no tap.
+        #expect(SystemTap.shouldRebuild(current: s, wanted: .waiting))
+        #expect(!SystemTap.shouldRebuild(current: .waiting, wanted: .waiting))
+        #expect(SystemTap.shouldRebuild(current: nil, wanted: .waiting))
+        // Everything never depends on the list.
+        #expect(!SystemTap.shouldRebuild(current: .everything, wanted: .everything))
+        #expect(SystemTap.shouldRebuild(current: .everything, wanted: s))
+    }
+
+    @Test func helpersCountAsTheirApp() {
+        let apps: Set<String> = ["com.google.Chrome", "com.spotify.client"]
+        let found = SystemTap.appIDs(of: ["com.google.Chrome.helper", "com.google.Chrome", "com.spotify.client.helper", "com.apple.audiomxd"]) {
+            apps.contains($0)
+        }
+        #expect(found == ["com.google.Chrome", "com.spotify.client"])
+    }
+}
+
 struct DelayTests {
     private func expect(_ a: [Double], _ b: [Double]) {
         #expect(a.count == b.count && zip(a, b).allSatisfy { abs($0 - $1) < 0.001 }, "\(a) vs \(b)")

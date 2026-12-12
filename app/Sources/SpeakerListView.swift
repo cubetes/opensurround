@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SpeakerListView: View {
     @Bindable var model: AppModel
+    @State private var choosingApps = false   // "Chosen apps" picked, even before any app is ticked
 
     var body: some View {
         HStack(spacing: 0) {
@@ -9,6 +10,7 @@ struct SpeakerListView: View {
             Divider()
             VStack(alignment: .leading, spacing: 8) {
                 calibration.padding([.horizontal, .top])
+                source.padding(.horizontal)
                 mixControls.padding(.horizontal)
                 List(model.devices) { device in row(device) }
             }
@@ -35,6 +37,37 @@ struct SpeakerListView: View {
                     .accessibilityValue("\(Int((model.settings.surroundLevel * 100).rounded())) percent")
             }
             .disabled(mode == 0)   // plain stereo has no surround to scale
+        }
+    }
+
+    private var source: some View {
+        let chosen = choosingApps || !model.settings.captureApps.isEmpty
+        let mode = Binding(get: { chosen }, set: { on in
+            choosingApps = on
+            if !on { model.settings.captureApps = [] }
+        })
+        return VStack(alignment: .leading, spacing: 4) {
+            Picker("Sound from", selection: mode) {
+                Text("Everything").tag(false)
+                Text("Chosen apps").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel("Sound from")
+            if chosen {
+                if model.appChoices.isEmpty { Text("No app is using sound yet.").font(.caption).foregroundStyle(.secondary) }
+                ForEach(model.appChoices) { app in
+                    Toggle(app.name, isOn: Binding(
+                        get: { model.settings.captureApps.contains(app.bundleID) },
+                        set: { on in
+                            choosingApps = true
+                            var apps = model.settings.captureApps.filter { $0 != app.bundleID }
+                            if on, apps.count < Settings.maxCaptureApps { apps.append(app.bundleID) }
+                            model.settings.captureApps = apps
+                        }))
+                        .accessibilityLabel("Play sound from \(app.name)")
+                }
+                Text("Other apps keep playing on the Mac's own speakers.").font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 

@@ -51,8 +51,26 @@ struct Settings: Codable, Equatable {
     var upmixMode = 2   // 0 Stereo, 1 Ambience, 2 3D
     var micUID: String? = nil
     var running = false
+    var captureApps: [String] = []   // bundle ids whose sound is played; empty = everything
 
     init() {}
+
+    static let maxCaptureApps = 16, maxBundleIDLength = 255
+
+    /// A stored list reduced to valid ids: strings only, non-empty, at most 255 characters, no repeats, first 16.
+    static func cleanedApps(_ apps: [String?]) -> [String] {
+        var seen = Set<String>(), result: [String] = []
+        for id in apps.compactMap({ $0 }) where !id.isEmpty && id.count <= maxBundleIDLength && seen.insert(id).inserted {
+            result.append(id)
+            if result.count == maxCaptureApps { break }
+        }
+        return result
+    }
+
+    private struct LossyString: Decodable {
+        let value: String?
+        init(from decoder: Decoder) throws { value = try? decoder.singleValueContainer().decode(String.self) }
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -67,6 +85,8 @@ struct Settings: Codable, Equatable {
         upmixMode = (0...2).contains(mode) ? mode : 2
         micUID = try c.decodeIfPresent(String.self, forKey: .micUID)
         running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        // A wrong-typed list, or entry, must not wipe the file.
+        captureApps = Self.cleanedApps(((try? c.decodeIfPresent([LossyString].self, forKey: .captureApps)) ?? nil)?.map(\.value) ?? [])
         fitToRoom()
     }
 

@@ -15,6 +15,7 @@ struct AudioDevice: Identifiable, Hashable, Sendable {
 
 final class AudioDevices {
     var onChange: (() -> Void)?
+    var onProcessesChange: (() -> Void)?   // an app started or stopped using audio
 
     private typealias Listener = (address: AudioObjectPropertyAddress, block: AudioObjectPropertyListenerBlock)
     private var systemListeners: [Listener] = []
@@ -24,6 +25,7 @@ final class AudioDevices {
         for selector in [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultOutputDevice] {
             add(AudioObjectID(kAudioObjectSystemObject), selector) { [weak self] in self?.devicesChanged() }
         }
+        add(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList) { [weak self] in self?.onProcessesChange?() }
         watchRates()
     }
 

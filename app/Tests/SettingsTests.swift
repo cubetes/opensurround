@@ -49,6 +49,46 @@ struct SettingsTests {
         #expect(sp.x == 10 && sp.width == 0 && !sp.placed)
     }
 
+    private func apps(_ json: String) throws -> [String] {
+        try JSONDecoder().decode(Settings.self, from: Data(json.utf8)).captureApps
+    }
+
+    @Test func captureAppsRoundTripAndDefaultEmpty() {
+        let d = suite()
+        var s = Settings()
+        #expect(s.captureApps.isEmpty)
+        s.captureApps = ["com.spotify.client", "com.apple.Music"]
+        s.save(to: d)
+        #expect(Settings.load(from: d).captureApps == ["com.spotify.client", "com.apple.Music"])
+    }
+
+    @Test func captureAppsDropNonStringsAndKeepTheRest() throws {
+        #expect(try apps(#"{"captureApps":["a.b",3,null,{"x":1},["c"],true,"d.e"],"master":0.5}"#) == ["a.b", "d.e"])
+        let s = try JSONDecoder().decode(Settings.self, from: Data(#"{"captureApps":["a.b",7],"master":0.5}"#.utf8))
+        #expect(s.master == 0.5)
+    }
+
+    @Test func wrongTypedCaptureAppsDoNotWipeOtherSettings() throws {
+        let s = try JSONDecoder().decode(Settings.self, from: Data(#"{"captureApps":"com.spotify.client","master":0.25}"#.utf8))
+        #expect(s.captureApps.isEmpty && s.master == 0.25)
+        #expect(try apps(#"{"captureApps":{"a":1}}"#).isEmpty)
+    }
+
+    @Test func captureAppsLoseDuplicatesAndEmptyEntries() throws {
+        #expect(try apps(#"{"captureApps":["a","b","a","","b","c"]}"#) == ["a", "b", "c"])
+    }
+
+    @Test func captureAppsAreCappedAtSixteen() throws {
+        let many = (0..<40).map { "\"app.\($0)\"" }.joined(separator: ",")
+        let result = try apps(#"{"captureApps":["#.appending(many).appending("]}"))
+        #expect(result.count == 16 && result.first == "app.0" && result.last == "app.15")
+    }
+
+    @Test func captureAppsDropEntriesLongerThan255() throws {
+        let ok = String(repeating: "a", count: 255), long = String(repeating: "a", count: 256)
+        #expect(try apps(#"{"captureApps":["\#(long)","\#(ok)","x"]}"#) == [ok, "x"])
+    }
+
     @Test func hostNanosIsMonotonic() {
         let a = hostNanos(mach_absolute_time())
         let b = hostNanos(mach_absolute_time())

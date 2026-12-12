@@ -3,12 +3,13 @@ import Foundation
 import Synchronization
 
 enum AudioError: LocalizedError {
-    case deviceGone(String), tooManySpeakers, osStatus(OSStatus, String)
+    case deviceGone(String), tooManySpeakers, nothingPlaying, osStatus(OSStatus, String)
 
     var errorDescription: String? {
         switch self {
         case .deviceGone(let name): "\(name) is not available."
         case .tooManySpeakers: "Surround can play on at most 8 speakers."
+        case .nothingPlaying: "None of the chosen apps is playing."
         case .osStatus(let status, let what): "\(what) (error \(status))."
         }
     }
@@ -120,7 +121,19 @@ private func captureProc(_: AudioObjectID, _: UnsafePointer<AudioTimeStamp>, inD
     return noErr
 }
 
-/// The Mac's whole output mix (minus this app) through a private tap read by a private tap-only aggregate.
+/// One audio process object (an app, a helper or a daemon that has opened audio).
+struct AudioProcess: Equatable, Sendable {
+    let id: AudioObjectID
+    let pid: pid_t
+    let bundleID: String   // empty for command-line tools such as afplay
+}
+
+/// What a tap listens to. `waiting` = apps were chosen but none of them has an audio process: no tap exists.
+enum CaptureScope: Equatable, Sendable {
+    case everything, processes([AudioObjectID]), waiting
+}
+
+/// The Mac's output mix (minus this app), or only the chosen apps, through a private tap read by a private tap-only aggregate.
 // @unchecked Sendable: all methods run on one control thread; the callback touches only `CaptureContext`.
 final class SystemTap: @unchecked Sendable {
     private var tapID = AudioObjectID(kAudioObjectUnknown)
@@ -129,10 +142,70 @@ final class SystemTap: @unchecked Sendable {
     private var retained: Unmanaged<CaptureContext>?
     private(set) var context: CaptureContext?
     private var startNs: UInt64 = 0
+    /// What this tap was built for (the process list as read at creation).
+    private(set) var scope = CaptureScope.everything
 
-    /// Creates the tap and its aggregate; nothing runs until `start`.
-    init() throws {
-        do { try create() } catch { stop(); throw error }
+    /// Creates the tap and its aggregate; nothing runs until `start`. Empty `bundleIDs` = everything. Otherwise only
+    /// the processes of those apps (see `matches`); throws `nothingPlaying` if there are none.
+    init(bundleIDs: [String] = []) throws {
+        do { try create(bundleIDs) } catch { stop(); throw error }
+    }
+
+    // MARK: choosing apps
+
+    /// A process belongs to a chosen app when its bundle id is the chosen id or starts with it and a dot
+    /// (helpers: "com.spotify.client.helper" for "com.spotify.client").
+    nonisolated static func matches(_ bundleID: String, chosen: [String]) -> Bool {
+        chosen.contains { bundleID == $0 || bundleID.hasPrefix($0 + ".") }
+    }
+
+    /// Process objects of the chosen apps, sorted; this app's own process never counts. Empty `chosen` = every process.
+    nonisolated static func select(_ processes: [AudioProcess], chosen: [String], ownPID: pid_t) -> [AudioObjectID] {
+        processes.filter { $0.pid != ownPID && (chosen.isEmpty || matches($0.bundleID, chosen: chosen)) }.map(\.id).sorted()
+    }
+
+    nonisolated static func scope(chosen: [String], processes: [AudioProcess], ownPID: pid_t) -> CaptureScope {
+        if chosen.isEmpty { return .everything }
+        let ids = select(processes, chosen: chosen, ownPID: ownPID)
+        return ids.isEmpty ? .waiting : .processes(ids)
+    }
+
+    /// Rebuild only when what the tap listens to differs; other process-list changes keep it running.
+    nonisolated static func shouldRebuild(current: CaptureScope?, wanted: CaptureScope) -> Bool { current != wanted }
+
+    /// Bundle ids of the apps (not daemons) behind `bundleIDs`: each maps to its longest dotted prefix that `isApp`,
+    /// so a helper counts as its app. Sorted, no repeats.
+    nonisolated static func appIDs(of bundleIDs: [String], isApp: (String) -> Bool) -> [String] {
+        var found = Set<String>()
+        for id in bundleIDs {
+            var parts = id.split(separator: ".", omittingEmptySubsequences: false)
+            while !parts.isEmpty {
+                let candidate = parts.joined(separator: ".")
+                if isApp(candidate) { found.insert(candidate); break }
+                parts.removeLast()
+            }
+        }
+        return found.sorted()
+    }
+
+    /// Every audio process object now. Control thread only.
+    static func audioProcesses() -> [AudioProcess] {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
+                                                 mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return [] }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &ids) == noErr else { return [] }
+        return ids.compactMap { id in
+            guard let pid = audioProperty(id, kAudioProcessPropertyPID, as: pid_t.self) else { return nil }
+            var bundle: Unmanaged<CFString>?
+            var bundleAddress = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyBundleID,
+                                                           mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            var bundleSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            let ok = AudioObjectGetPropertyData(id, &bundleAddress, 0, nil, &bundleSize, &bundle) == noErr
+            return AudioProcess(id: id, pid: pid, bundleID: ok ? (bundle?.takeRetainedValue() as String?) ?? "" : "")
+        }
     }
 
     deinit { stop() }
@@ -187,25 +260,21 @@ final class SystemTap: @unchecked Sendable {
         }
     }
 
-    private func create() throws {
-        // Exclude our own process, or our speaker output would be captured again.
-        var pid = getpid()
-        var me = AudioObjectID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioObjectID>.size)
-        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
-                                                 mScope: kAudioObjectPropertyScopeGlobal,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        var status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
-                                                UInt32(MemoryLayout<pid_t>.size), &pid, &size, &me)
-        guard status == noErr, me != kAudioObjectUnknown else {
-            throw AudioError.osStatus(status, "Could not find Surround's own audio process")
+    private func create(_ bundleIDs: [String]) throws {
+        let description: CATapDescription
+        if bundleIDs.isEmpty {
+            description = CATapDescription(stereoGlobalTapButExcludeProcesses: [try ownProcessObject()])
+            scope = .everything
+        } else {
+            let ids = Self.select(Self.audioProcesses(), chosen: bundleIDs, ownPID: getpid())
+            guard !ids.isEmpty else { throw AudioError.nothingPlaying }
+            description = CATapDescription(stereoMixdownOfProcesses: ids)
+            scope = .processes(ids)
         }
-
-        let description = CATapDescription(stereoGlobalTapButExcludeProcesses: [me])
         description.name = "Surround capture"
         description.isPrivate = true
-        description.muteBehavior = .mutedWhenTapped
-        status = AudioHardwareCreateProcessTap(description, &tapID)
+        description.muteBehavior = .mutedWhenTapped   // only the tapped processes are silenced on the Mac's own output
+        var status = AudioHardwareCreateProcessTap(description, &tapID)
         guard status == noErr else { throw AudioError.osStatus(status, "Could not create the system audio tap") }
 
         guard let format = audioProperty(tapID, kAudioTapPropertyFormat, as: AudioStreamBasicDescription.self),
@@ -227,5 +296,21 @@ final class SystemTap: @unchecked Sendable {
         guard sampleRate > 0 else {
             throw AudioError.osStatus(kAudioHardwareUnknownPropertyError, "Could not read the capture rate")
         }
+    }
+
+    /// Our own audio process object: excluded from a global tap, or our speaker output would be captured again.
+    private func ownProcessObject() throws -> AudioObjectID {
+        var pid = getpid()
+        var me = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
+                                                UInt32(MemoryLayout<pid_t>.size), &pid, &size, &me)
+        guard status == noErr, me != kAudioObjectUnknown else {
+            throw AudioError.osStatus(status, "Could not find Surround's own audio process")
+        }
+        return me
     }
 }

@@ -15,8 +15,10 @@ final class AppModel {
                 return
             }
             // Slider drags (volume, nudge) only retune running speakers; ticks and running rebuild.
-            if settings.running == oldValue.running, enabledUIDs(settings) == enabledUIDs(oldValue) { syncMixing() }
-            else { apply() }
+            if settings.running == oldValue.running, enabledUIDs(settings) == enabledUIDs(oldValue) {
+                syncMixing()
+                if settings.captureApps != oldValue.captureApps { processesSettling() }   // only the tap restarts
+            } else { apply() }
         }
     }
     var devices: [AudioDevice] = []
@@ -32,8 +34,27 @@ final class AppModel {
     private(set) var noSurroundBehind = false     // running, and no speaker is behind the listener
     private(set) var player: PlayerState?          // the open file; nil = none
     private(set) var picture: AVPlayer?            // the open file's muted picture; nil for sound-only files
+    private(set) var audibleApps: [AudibleApp] = []   // apps with an audio process now, for the chooser
 
-    static let noSpeakerMessage = "Tick at least one speaker in the room window."
+    struct AudibleApp: Identifiable, Equatable {
+        let bundleID: String
+        let name: String
+        var id: String { bundleID }
+    }
+
+    nonisolated static let noSpeakerMessage = "Tick at least one speaker in the room window."
+    nonisolated static let disconnectedMessage = "Your speakers are disconnected."
+
+    /// Nothing to play on: the ticked speakers are all absent, or none is ticked.
+    nonisolated static func noSpeakerText(ticked: Set<String>, present: Set<String>) -> String {
+        !ticked.isEmpty && ticked.isDisjoint(with: present) ? disconnectedMessage : noSpeakerMessage
+    }
+
+    nonisolated static func waitingText(_ names: [String]) -> String { "Waiting for \(names.joined(separator: " or ")) to play." }
+
+    /// The rate used while no tap exists yet (chosen apps not playing); a tap with another rate restarts the engine.
+    // lean: the tap-only aggregate ran at 48 kHz on this Mac whatever the output's rate; read it if a Mac differs.
+    nonisolated static let waitingRate = 48000.0
     static let captureHint = "No sound is reaching Surround yet. Play something. If it stays silent, allow audio capture in System Settings."
     static let micHint = "Surround needs the microphone to line up your speakers. Allow it in System Settings."
 
@@ -48,6 +69,12 @@ final class AppModel {
     @ObservationIgnored private var deviceDebounce: Task<Void, Never>?
     @ObservationIgnored private var pendingSave: Task<Void, Never>?
     @ObservationIgnored private var failedStart: StartAttempt?   // inputs of the last failed start; nil = none
+    @ObservationIgnored private var failedAt: Date?              // when it failed
+    @ObservationIgnored private var failedRetries = 0            // retries made since the inputs last changed
+    @ObservationIgnored private var retryTask: Task<Void, Never>?   // wakes `apply` for the next retry; nil when none is due
+    @ObservationIgnored private var captureScope: CaptureScope?   // what capture is built for; nil = not built
+    @ObservationIgnored private var waitingMessage: String?       // `message` while the chosen apps are not playing
+    @ObservationIgnored private var processDebounce: Task<Void, Never>?
     @ObservationIgnored private var calibrationTask: Task<Void, Never>?
     @ObservationIgnored private var appliedUpmix: Int?   // last mode sent to this engine; nil = none yet
     @ObservationIgnored private var filePlayer: FilePlayer?    // the file feeding the engine
@@ -66,6 +93,10 @@ final class AppModel {
         audio.onChange = { [weak self] in
             MainActor.assumeIsolated { self?.devicesSettling() }   // onChange fires on the main queue
         }
+        audio.onProcessesChange = { [weak self] in
+            MainActor.assumeIsolated { self?.processesSettling() }
+        }
+        refreshApps()
         _ = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
                                                    queue: nil) { [weak self] _ in   // nil: runs before terminate returns
             MainActor.assumeIsolated {
@@ -151,12 +182,8 @@ final class AppModel {
 
     /// Capture back on, only while running with at least one output (the tap mutes the Mac), then master up.
     private func resumeCapture(engine: OpaquePointer) {
-        if settings.running, !outputs.isEmpty, let t = try? SystemTap() {
-            if t.sampleRate == engineRate, (try? t.start(engine: engine)) != nil {
-                tap = t
-                watchSilence()
-            } else { t.stop() }
-        }
+        // A tap with another rate is dropped here; `devicesChanged` then sees no tap and restarts everything.
+        if settings.running, !outputs.isEmpty { _ = startCapture(engine: engine) }
         masterHeld = false
         engine_set_master(engine, Self.clampedVolume(settings.master))
     }
@@ -432,30 +459,143 @@ final class AppModel {
         placeNewSpeakers()   // a speaker that appears later (replug) gets its spot too
         guard !calibrating else { return }   // the run checks its own devices; its end calls this again
         // While a file plays capture is off on purpose; its end calls this again.
-        if engine != nil, !fileSource, tap?.sampleRate != engineRate || defaultOutputDevice() != defaultOutput { stopAll() }
+        if engine != nil, !fileSource,
+           (captureScope != .waiting && tap?.sampleRate != engineRate) || defaultOutputDevice() != defaultOutput { stopAll() }
         apply()
+    }
+
+    /// Apps start and stop in bursts: handle them once, 0.3 s after the last, like devices.
+    private func processesSettling() {
+        guard !isUnitTestHost else { return }
+        processDebounce?.cancel()
+        processDebounce = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            self?.refreshApps()
+            self?.syncCapture()
+        }
+    }
+
+    /// Apps (not daemons, not helpers) that have an audio process now; no audio is touched.
+    private func refreshApps() {
+        guard !isUnitTestHost else { return }
+        let own = getpid()
+        let ids = SystemTap.appIDs(of: SystemTap.audioProcesses().filter { $0.pid != own }.map(\.bundleID).filter { !$0.isEmpty }) { id in
+            NSRunningApplication.runningApplications(withBundleIdentifier: id).contains { $0.activationPolicy == .regular }
+        }
+        let apps = ids.map { AudibleApp(bundleID: $0, name: Self.appName($0)) }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        if apps != audibleApps { audibleApps = apps }
+    }
+
+    /// The chooser's rows: apps with sound now, plus chosen ones that are not running (so they can be unticked).
+    var appChoices: [AudibleApp] {
+        audibleApps + settings.captureApps.filter { id in !audibleApps.contains { $0.bundleID == id } }.map { AudibleApp(bundleID: $0, name: Self.appName($0)) }
+    }
+
+    private static func appName(_ bundleID: String) -> String {
+        if let name = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.localizedName { return name }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        }
+        return bundleID
+    }
+
+    /// Capture for the chosen apps: a tap, or none while none of them has an audio process (outputs then stay silent).
+    /// Returns false when the new tap's rate differs from the engine's.
+    private func startCapture(engine: OpaquePointer) -> Bool {
+        captureScope = nil
+        clearWaiting()
+        let chosen = settings.captureApps
+        guard SystemTap.scope(chosen: chosen, processes: SystemTap.audioProcesses(), ownPID: getpid()) != .waiting else {
+            setWaiting()
+            return true
+        }
+        do {
+            let t = try SystemTap(bundleIDs: chosen)
+            guard t.sampleRate == engineRate else { t.stop(); return false }
+            try t.start(engine: engine)
+            tap = t
+            captureScope = t.scope
+            watchSilence()
+        } catch { message = error.localizedDescription }   // scope stays nil, so the next process change tries again
+        return true
+    }
+
+    private func setWaiting() {
+        captureScope = .waiting
+        waitingMessage = Self.waitingText(settings.captureApps.map(Self.appName))
+        if message == nil { message = waitingMessage }
+    }
+
+    private func clearWaiting() {
+        if message == waitingMessage { message = nil }
+        waitingMessage = nil
+    }
+
+    /// The chosen apps changed, or one started or stopped: rebuild the tap only if what it listens to differs.
+    private func syncCapture() {
+        guard let engine, settings.running, !fileSource, !calibrating, !outputs.isEmpty else { return }   // those paths rebuild capture themselves
+        let wanted = SystemTap.scope(chosen: settings.captureApps, processes: SystemTap.audioProcesses(), ownPID: getpid())
+        guard SystemTap.shouldRebuild(current: captureScope, wanted: wanted) else { return }
+        silenceWatch?.cancel()
+        silenceWatch = nil
+        tap?.stop()   // the engine fades a stream that stops delivering
+        tap = nil
+        if showsCaptureHint { message = nil; showsCaptureHint = false }
+        if !startCapture(engine: engine) {
+            stopAll()
+            apply()
+        }
     }
 
     /// Bring the running audio in line with `settings` and `devices`.
     /// The tap mutes the Mac while it runs, so it runs only while at least one output plays.
     private func apply() {
         guard settings.running, !isUnitTestHost else {
-            failedStart = nil
+            clearFailure()
             stopAll()
-            if message == Self.noSpeakerMessage { message = nil }
+            if message == Self.noSpeakerMessage || message == Self.disconnectedMessage { message = nil }
             return
         }
         guard engine != nil else {
             let attempt = currentAttempt
-            guard Self.shouldRetry(lastFailed: failedStart, now: attempt) else { return }
-            failedStart = start() ? nil : attempt
+            guard Self.shouldRetry(lastFailed: failedStart, now: attempt, secondsSinceFailure: failedAt.map { -$0.timeIntervalSinceNow } ?? 0,
+                                   retries: failedRetries) else { return }
+            if start() { clearFailure() } else { recordFailure(attempt) }
             return
         }
         let failure = syncOutputs()
         if outputs.isEmpty {
             stopAll()
-            message = failure ?? Self.noSpeakerMessage
-            failedStart = currentAttempt
+            message = failure ?? noSpeakerText
+            recordFailure(currentAttempt)
+        }
+    }
+
+    private var noSpeakerText: String {
+        Self.noSpeakerText(ticked: enabledUIDs(settings), present: Set(devices.map(\.uid)))
+    }
+
+    private func clearFailure() {
+        failedStart = nil
+        failedAt = nil
+        failedRetries = 0
+        retryTask?.cancel()
+        retryTask = nil
+    }
+
+    /// Remembers the failure, and while a wanted speaker is present wakes `apply` again in 5 s, up to 6 times.
+    private func recordFailure(_ attempt: StartAttempt) {
+        failedRetries = failedStart == attempt ? failedRetries + 1 : 0
+        failedStart = attempt
+        failedAt = Date()
+        retryTask?.cancel()
+        retryTask = nil
+        guard !attempt.rates.isEmpty, failedRetries < Self.maxRetries else { return }
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.retryEverySeconds + 0.1))   // a little over, so the clock check passes
+            guard !Task.isCancelled else { return }
+            self?.apply()
         }
     }
 
@@ -469,20 +609,30 @@ final class AppModel {
         StartAttempt(running: settings.running, rates: wantedDevices.mapValues(\.sampleRate))
     }
 
-    /// A failed start is retried only once its inputs change, so settings edits do not rebuild the tap each time.
-    nonisolated static func shouldRetry(lastFailed: StartAttempt?, now: StartAttempt) -> Bool { lastFailed != now }
+    nonisolated static let retryEverySeconds = 5.0, maxRetries = 6
+
+    /// A failed start is retried when its inputs change. With the same inputs and a speaker present (it may just not be
+    /// ready, like Bluetooth) it is retried every 5 s, at most 6 times; then it waits for the inputs to change.
+    nonisolated static func shouldRetry(lastFailed: StartAttempt?, now: StartAttempt, secondsSinceFailure: Double = 0,
+                                        retries: Int = 0) -> Bool {
+        lastFailed != now || (!now.rates.isEmpty && secondsSinceFailure >= retryEverySeconds && retries < maxRetries)
+    }
 
     /// Returns whether audio is now running.
     private func start() -> Bool {
         message = nil
         showsCaptureHint = false
-        guard !wantedDevices.isEmpty else { message = Self.noSpeakerMessage; return false }
+        guard !wantedDevices.isEmpty else { message = noSpeakerText; return false }
         do {
             // The engine needs the tap's rate and outputs need the engine, so the tap is made first (but started last).
-            let tap = try SystemTap()
-            guard let engine = engine_new(tap.sampleRate) else {
-                tap.stop()
-                message = "Surround cannot use the capture rate of \(tap.sampleRate) Hz."
+            // With chosen apps that are not playing there is no tap: the outputs run silent until one appears.
+            let chosen = settings.captureApps
+            let waiting = SystemTap.scope(chosen: chosen, processes: SystemTap.audioProcesses(), ownPID: getpid()) == .waiting
+            let tap = waiting ? nil : try SystemTap(bundleIDs: chosen)
+            let rate = tap?.sampleRate ?? Self.waitingRate
+            guard let engine = engine_new(rate) else {
+                tap?.stop()
+                message = "Surround cannot use the capture rate of \(rate) Hz."
                 return false
             }
             self.engine = engine
@@ -490,16 +640,19 @@ final class AppModel {
             appliedUpmix = settings.upmixMode
             ProcessInfo.processInfo.disableSuddenTermination()   // balanced in stopAll
             self.tap = tap
-            engineRate = tap.sampleRate
+            engineRate = rate
             defaultOutput = defaultOutputDevice()
             let failure = syncOutputs()
             guard !outputs.isEmpty else {
                 stopAll()
-                message = failure ?? Self.noSpeakerMessage
+                message = failure ?? noSpeakerText
                 return false
             }
-            try tap.start(engine: engine)
-            watchSilence()
+            if let tap {
+                try tap.start(engine: engine)
+                captureScope = tap.scope
+                watchSilence()
+            } else { setWaiting() }
             watchUnderruns()
             return true
         } catch {
@@ -524,6 +677,8 @@ final class AppModel {
         masterHeld = false
         tap?.stop()
         tap = nil
+        captureScope = nil
+        clearWaiting()
         for output in outputs.values { output.stop() }
         outputs = [:]
         if let engine {
