@@ -8,19 +8,29 @@ final class AppModel {
     var settings = isUnitTestHost ? Settings() : Settings.load() {
         didSet {
             scheduleSave()
+            if calibrating {   // the run's end applies whatever changed meanwhile
+                if !settings.running { calibrationTask?.cancel() }
+                return
+            }
             // Slider drags (volume, nudge) only retune running speakers; ticks and running rebuild.
             if settings.running == oldValue.running, enabledUIDs(settings) == enabledUIDs(oldValue) { syncMixing() }
             else { apply() }
         }
     }
     var devices: [AudioDevice] = []
+    private(set) var inputs: [AudioDevice] = []
     var message: String?
     private(set) var underruns: [String: UInt64] = [:]   // key: device UID; running speakers only
     private(set) var totalDelayMs: Double?               // nil while not running
     private(set) var showsCaptureHint = false   // `message` is the capture-permission hint
+    private(set) var calibrating = false
+    private(set) var calibrationStatus: String?   // progress, then the outcome
+    private(set) var showsMicHint = false         // `calibrationStatus` is the microphone-permission hint
+    private(set) var notHeard: Set<String> = []   // device UIDs the last calibration could not hear
 
     static let noSpeakerMessage = "Tick at least one speaker in the room window."
     static let captureHint = "No sound is reaching Surround yet. Play something. If it stays silent, allow audio capture in System Settings."
+    static let micHint = "Surround needs the microphone to line up your speakers. Allow it in System Settings."
 
     @ObservationIgnored private let audio = AudioDevices()
     @ObservationIgnored private var engine: OpaquePointer?
@@ -32,15 +42,21 @@ final class AppModel {
     @ObservationIgnored private var underrunWatch: Task<Void, Never>?
     @ObservationIgnored private var pendingSave: Task<Void, Never>?
     @ObservationIgnored private var failedStart: StartAttempt?   // inputs of the last failed start; nil = none
+    @ObservationIgnored private var calibrationTask: Task<Void, Never>?
 
     init() {
         devices = audio.outputs()
+        inputs = audio.inputs()
         audio.onChange = { [weak self] in
             MainActor.assumeIsolated { self?.devicesChanged() }   // onChange fires on the main queue
         }
         _ = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
                                                    queue: nil) { [weak self] _ in   // nil: runs before terminate returns
-            MainActor.assumeIsolated { self?.flushSave(); self?.stopAll() }
+            MainActor.assumeIsolated {
+                self?.flushSave()
+                // Mid-calibration the calibrator still uses the engine; process exit reclaims everything.
+                if self?.calibrating == false { self?.stopAll() }
+            }
         }
         apply()
     }
@@ -50,6 +66,83 @@ final class AppModel {
 
     func openCaptureSettings() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture")!)
+    }
+
+    func openMicrophoneSettings() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
+    }
+
+    /// The chosen microphone, else the built-in one.
+    var microphone: AudioDevice? { inputs.first { $0.uid == settings.micUID } ?? MicInput.builtIn(inputs) }
+
+    /// Measures every playing speaker's latency and loudness and stores them. Playback pauses meanwhile.
+    func calibrate() {
+        guard calibrationTask == nil, let engine, tap != nil, !outputs.isEmpty else { return }
+        calibrationTask = Task {
+            await runCalibration(engine: engine)
+            calibrationTask = nil
+        }
+    }
+
+    private func runCalibration(engine: OpaquePointer) async {
+        notHeard = []
+        showsMicHint = false
+        calibrationStatus = nil
+        guard await MicInput.allowed() else {
+            calibrationStatus = Self.micHint
+            showsMicHint = true
+            return
+        }
+        guard let mic = microphone else { calibrationStatus = "No microphone found."; return }
+        guard self.engine == engine, tap != nil, !outputs.isEmpty else { return }   // stopped while asking
+        calibrating = true
+        calibrationStatus = "Getting ready…"
+        let speakers = outputs.map { (uid: $0.key, slot: $0.value.slot) }
+        silenceWatch?.cancel()
+        silenceWatch = nil
+        engine_set_master(engine, 0)
+        try? await Task.sleep(for: .milliseconds(50))   // a few capture blocks carry the fade before capture stops
+        tap?.stop()
+        tap = nil
+        nonisolated(unsafe) let e = engine   // used by the calibrator only; nothing frees it while `calibrating`
+        do {
+            let results = try await Calibrator.run(engine: e, captureRate: engineRate, mic: mic, speakers: speakers) { text in
+                Task { @MainActor [weak self] in if self?.calibrating == true { self?.calibrationStatus = text } }
+            }
+            store(results)
+            calibrationStatus = notHeard.isEmpty ? "Calibrated \(results.count) speaker\(results.count == 1 ? "" : "s")." : nil
+        } catch is CancellationError {
+            calibrationStatus = "Calibration stopped."
+        } catch CalibrationError.silentMicrophone {
+            calibrationStatus = Self.micHint
+            showsMicHint = true
+        } catch {
+            calibrationStatus = error.localizedDescription
+        }
+        finishCalibration(engine: engine)
+    }
+
+    /// Every exit path: capture back on, master up, then the normal mixing (delays, matrices) and any changes made meanwhile.
+    private func finishCalibration(engine: OpaquePointer) {
+        if settings.running, let t = try? SystemTap() {
+            if t.sampleRate == engineRate, (try? t.start(engine: engine)) != nil {
+                tap = t
+                watchSilence()
+            } else { t.stop() }
+        }
+        engine_set_master(engine, 1)
+        calibrating = false
+        devicesChanged()   // a missing or mismatched tap restarts everything here
+    }
+
+    /// Heard speakers get their latency and trim; the others keep their old values.
+    private func store(_ results: [CalibrationResult]) {
+        let trims = Calibrator.trimsDb(results)
+        for r in results {
+            guard let ms = r.latencyMs else { notHeard.insert(r.uid); continue }
+            settings.speakers[r.uid, default: SpeakerSettings()].measuredLatencyMs = ms
+            if let t = trims[r.uid] { settings.speakers[r.uid, default: SpeakerSettings()].trimDb = t }
+        }
     }
 
     // lean: a crash or force-quit loses up to 0.5 s of slider changes; save on every change if that matters.
@@ -72,6 +165,8 @@ final class AppModel {
 
     private func devicesChanged() {
         devices = audio.outputs()
+        inputs = audio.inputs()
+        guard !calibrating else { return }   // the run checks its own devices; its end calls this again
         if engine != nil, tap?.sampleRate != engineRate || defaultOutputDevice() != defaultOutput { stopAll() }
         apply()
     }
@@ -198,7 +293,7 @@ final class AppModel {
         let running = outputs.map { uid, output in
             let s = settings.speakers[uid] ?? SpeakerSettings()
             return (slot: output.slot, latencyMs: Double(s.measuredLatencyMs ?? Float(output.device.reportedLatencyMs)),
-                    nudgeMs: Double(s.nudgeMs), volume: s.volume)
+                    nudgeMs: Double(s.nudgeMs), volume: Self.loudness(volume: s.volume, trimDb: s.trimDb))
         }
         totalDelayMs = applyMixing(engine: engine, speakers: running).totalMs
     }
@@ -220,6 +315,11 @@ final class AppModel {
 
     /// Volume limited to 0...1; a non-finite value is silence.
     nonisolated static func clampedVolume(_ v: Float) -> Float { v.isFinite ? min(max(v, 0), 1) : 0 }
+
+    /// Matrix gain: volume × the calibration trim as a gain (cut only), never above 1.
+    nonisolated static func loudness(volume: Float, trimDb: Float?) -> Float {
+        clampedVolume(clampedVolume(volume) * powf(10, min(trimDb ?? 0, 0) / 20))
+    }
 
     /// Added delay per speaker so all arrive together, plus each speaker's nudge; and the total delay.
     /// The engine clamps added delay to 0...1500 ms, so a negative result is lifted for all speakers equally.

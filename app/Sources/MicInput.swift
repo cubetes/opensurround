@@ -1,0 +1,135 @@
+import AVFoundation
+import CoreAudio
+import Foundation
+
+/// Plain fields written only by the microphone callback; read them after the IOProc is stopped.
+struct MicState {
+    var count = 0               // frames written to `buffer`
+    var startHostNs: UInt64 = 0 // host time of frame 0
+}
+
+final class MicContext {
+    let buffer: UnsafeMutablePointer<Float>
+    let capacity: Int
+    let state = UnsafeMutablePointer<MicState>.allocate(capacity: 1)
+
+    init(capacity: Int) {
+        self.capacity = capacity
+        buffer = .allocate(capacity: capacity)
+        state.initialize(to: MicState())
+    }
+
+    deinit {
+        buffer.deallocate()
+        state.deallocate()
+    }
+}
+
+/// Microphone IOProc. Realtime: averages the channels into the preallocated buffer; plain-field stores only.
+private func micProc(_: AudioObjectID, _: UnsafePointer<AudioTimeStamp>, inData: UnsafePointer<AudioBufferList>,
+                     inTime: UnsafePointer<AudioTimeStamp>, _: UnsafeMutablePointer<AudioBufferList>,
+                     _: UnsafePointer<AudioTimeStamp>, client: UnsafeMutableRawPointer?) -> OSStatus {
+    guard let client else { return noErr }
+    // Unretained: the owner holds a retain until the IOProc is stopped and destroyed.
+    let ctx = Unmanaged<MicContext>.fromOpaque(client).takeUnretainedValue()
+    let st = ctx.state
+    let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
+    var channels = 0
+    for b in 0..<list.count { channels += Int(list[b].mNumberChannels) }
+    guard channels > 0 else { return noErr }
+    let frames = Int(list[0].mDataByteSize) / (4 * max(Int(list[0].mNumberChannels), 1))
+    if st.pointee.count == 0 {
+        guard inTime.pointee.mFlags.contains(.hostTimeValid) else { return noErr }
+        st.pointee.startHostNs = hostNanos(inTime.pointee.mHostTime)
+    }
+    let n = min(frames, ctx.capacity - st.pointee.count)   // a full buffer stops writing
+    guard n > 0 else { return noErr }
+    let out = ctx.buffer + st.pointee.count
+    for f in 0..<n { out[f] = 0 }
+    for b in 0..<list.count {
+        let c = Int(list[b].mNumberChannels)
+        guard c > 0, let p = list[b].mData?.assumingMemoryBound(to: Float.self) else { continue }
+        let count = min(n, Int(list[b].mDataByteSize) / (4 * c))
+        for f in 0..<count {
+            for k in 0..<c { out[f] += p[f * c + k] }
+        }
+    }
+    let scale = 1 / Float(channels)
+    for f in 0..<n { out[f] *= scale }
+    st.pointee.count += n
+    return noErr
+}
+
+/// Records one input device, mono. Never touches the default input, its rate or its volume.
+// @unchecked Sendable: immutable; each `record` owns its own context and IOProc.
+final class MicInput: @unchecked Sendable {
+    let device: AudioDevice
+    let sampleRate: Double
+
+    init(device: AudioDevice) throws {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioObjectPropertyScopeInput,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard let rate = audioProperty(device.id, kAudioDevicePropertyNominalSampleRate, as: Float64.self), rate > 0,
+              AudioObjectGetPropertyDataSize(device.id, &address, 0, nil, &size) == noErr, size > 0 else {
+            throw AudioError.deviceGone(device.name)
+        }
+        var streams = [AudioStreamID](repeating: 0, count: Int(size) / MemoryLayout<AudioStreamID>.size)
+        guard AudioObjectGetPropertyData(device.id, &address, 0, nil, &size, &streams) == noErr else {
+            throw AudioError.deviceGone(device.name)
+        }
+        // lean: float-only, like SpeakerOutput; add integer conversion if a real microphone reports an integer format.
+        for stream in streams {
+            guard let f = audioProperty(stream, kAudioStreamPropertyVirtualFormat, as: AudioStreamBasicDescription.self),
+                  f.mFormatFlags & kAudioFormatFlagIsFloat != 0, f.mBitsPerChannel == 32 else {
+                throw AudioError.osStatus(kAudioDeviceUnsupportedFormatError, "\(device.name) does not give 32-bit float audio")
+            }
+        }
+        self.device = device
+        sampleRate = rate
+    }
+
+    /// Records for `seconds`, then always stops and destroys the IOProc. Cancellable.
+    func record(seconds: Double) async throws -> (samples: [Float], startHostNs: UInt64) {
+        let ctx = MicContext(capacity: max(1, Int((seconds * sampleRate).rounded(.up))))
+        let retained = Unmanaged.passRetained(ctx)
+        var procID: AudioDeviceIOProcID?
+        var status = AudioDeviceCreateIOProcID(device.id, micProc, retained.toOpaque(), &procID)
+        guard status == noErr, let procID else {
+            retained.release()
+            throw AudioError.osStatus(status, "Could not open \(device.name)")
+        }
+        status = AudioDeviceStart(device.id, procID)
+        var failure: Error? = status == noErr ? nil : AudioError.osStatus(status, "Could not start \(device.name)")
+        if failure == nil {
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { failure = error }
+        }
+        let stopStatus = AudioDeviceStop(device.id, procID)
+        let destroyStatus = AudioDeviceDestroyIOProcID(device.id, procID)
+        // lean: a failed stop/destroy leaks the context, as the IOProc may live on. Revisit if such failures are ever seen.
+        guard stopStatus == noErr, destroyStatus == noErr else {
+            throw failure ?? AudioError.osStatus(stopStatus != noErr ? stopStatus : destroyStatus, "Could not stop \(device.name)")
+        }
+        defer { retained.release() }
+        if let failure { throw failure }
+        let state = ctx.state.pointee
+        let alive = audioProperty(device.id, kAudioDevicePropertyDeviceIsAlive, as: UInt32.self) ?? 0
+        guard state.count > 0, alive != 0 else { throw AudioError.deviceGone(device.name) }
+        return (Array(UnsafeBufferPointer(start: ctx.buffer, count: state.count)), state.startHostNs)
+    }
+
+    /// The built-in microphone, else the first input.
+    static func builtIn(_ inputs: [AudioDevice]) -> AudioDevice? {
+        inputs.first { audioProperty($0.id, kAudioDevicePropertyTransportType, as: UInt32.self) == kAudioDeviceTransportTypeBuiltIn }
+            ?? inputs.first
+    }
+
+    /// Whether microphone access is granted; asks once when the user has not decided yet.
+    static func allowed() async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: true
+        case .notDetermined: await AVCaptureDevice.requestAccess(for: .audio)
+        default: false
+        }
+    }
+}

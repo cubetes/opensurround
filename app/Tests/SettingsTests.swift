@@ -36,6 +36,8 @@ struct SettingsTests {
         #expect(sp.nudgeMs == 300 && sp.volume == 0 && sp.measuredLatencyMs == 2000)
         let low = try JSONDecoder().decode(SpeakerSettings.self, from: Data(#"{"nudgeMs":-1e30,"measuredLatencyMs":-3}"#.utf8))
         #expect(low.nudgeMs == -100 && low.measuredLatencyMs == 0)
+        let trims = try JSONDecoder().decode([SpeakerSettings].self, from: Data(#"[{"trimDb":5},{"trimDb":-1e30},{"trimDb":-3}]"#.utf8))
+        #expect(trims.map(\.trimDb) == [0, -60, -3])
     }
 
     @Test func hostNanosIsMonotonic() {

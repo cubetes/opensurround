@@ -33,7 +33,7 @@ struct SpeakerSettings: Codable, Equatable {
         width = try c.decodeIfPresent(Float.self, forKey: .width) ?? 0.3
         hasBass = try c.decodeIfPresent(Bool.self, forKey: .hasBass) ?? false
         measuredLatencyMs = Self.bounded(try c.decodeIfPresent(Float.self, forKey: .measuredLatencyMs), 0...2000, default: nil)
-        trimDb = try c.decodeIfPresent(Float.self, forKey: .trimDb)
+        trimDb = Self.bounded(try c.decodeIfPresent(Float.self, forKey: .trimDb), -60...0, default: nil)
     }
 }
 

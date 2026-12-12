@@ -23,9 +23,89 @@ enum Launcher {
             let sources = onStopSignals { CFRunLoopStop(CFRunLoopGetMain()) }
             withExtendedLifetime(sources) { exit(run(seconds: seconds, uids: uids, nudges: nudges, volumes: volumes)) }
         }
+        if args.contains("--calibrate") || args.contains("--selftest") {
+            let task = Task { exit(await measure(args)) }
+            let sources = onStopSignals { task.cancel() }
+            withExtendedLifetime(sources) { dispatchMain() }
+        }
         // Quit through AppKit so applicationWillTerminate tears the audio down.
         let sources = onStopSignals { MainActor.assumeIsolated { NSApp.terminate(nil) } }
         withExtendedLifetime(sources) { SurroundApp.main() }
+    }
+
+    /// Agent check: `--calibrate [--mic <uid>] --speaker <uid>... [--repeat N]` prints one JSON line per run;
+    /// `--selftest` calibrates once, then plays through the aligned path and prints the self-test JSON line.
+    /// Exit 0 when every speaker is heard (and the self-test passes), 2 without microphone access, else 1.
+    /// Saved settings are neither read nor written; the Mac's sound is not captured.
+    private static func measure(_ args: [String]) async -> Int32 {
+        func fail(_ text: String, _ code: Int32 = 1) -> Int32 {
+            FileHandle.standardError.write(Data("Surround: \(text)\n".utf8))
+            return code
+        }
+        func values(_ flag: String) -> [String] { args.indices.dropLast().filter { args[$0] == flag }.map { args[$0 + 1] } }
+        let uids = values("--speaker")
+        let repeats = values("--repeat").last.map { Int($0) ?? 0 } ?? 1
+        guard !uids.isEmpty, repeats > 0 else {
+            return fail("usage: Surround --calibrate|--selftest [--mic <uid>] --speaker <uid>... [--repeat N]")
+        }
+        guard await MicInput.allowed() else {
+            return fail("microphone access is not allowed. Allow it in System Settings > Privacy & Security > Microphone "
+                        + "for the app this was started from, then run again.", 2)
+        }
+        let audio = AudioDevices()
+        let inputs = audio.inputs(), devices = audio.outputs()
+        guard let mic = values("--mic").last.map({ uid in inputs.first { $0.uid == uid } }) ?? MicInput.builtIn(inputs) else {
+            return fail("microphone not found; see --list-devices.")
+        }
+        // The rate the system tap would deliver: the default output's.
+        let rate = devices.first { $0.id == defaultOutputDevice() }?.sampleRate ?? 48000
+        guard let engine = engine_new(rate) else { return fail("the engine rejected the rate \(rate) Hz.") }
+        engine_set_upmix_mode(engine, 0)   // plain L/R, so the self-test's offsets carry no upmix filter delay
+        var outputs: [SpeakerOutput] = []
+        defer {   // outputs, then the engine they use
+            for o in outputs { o.stop() }
+            engine_free(engine)
+        }
+        let log: @Sendable (String) -> Void = { FileHandle.standardError.write(Data("\($0)\n".utf8)) }
+        func json(_ object: Any) {
+            if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) {
+                print(String(decoding: data, as: UTF8.self))
+            }
+        }
+        func rounded(_ v: Double?) -> Any { v.map { ($0 * 100).rounded() / 100 } ?? NSNull() }
+        do {
+            for uid in uids {
+                guard let d = devices.first(where: { $0.uid == uid }) else { throw AudioError.deviceGone(uid) }
+                outputs.append(try startOutput(engine: engine, device: d))
+            }
+            let speakers = outputs.map { (uid: $0.device.uid, slot: $0.slot) }
+            var results: [CalibrationResult] = []
+            var allHeard = true
+            for run in 1...(args.contains("--calibrate") ? repeats : 1) {
+                results = try await Calibrator.run(engine: engine, captureRate: rate, mic: mic, speakers: speakers, progress: log)
+                allHeard = allHeard && results.allSatisfy { $0.latencyMs != nil }
+                json(["run": run, "mic": mic.uid, "speakers": results.map {
+                    ["uid": $0.uid, "latencyMs": rounded($0.latencyMs.map(Double.init)), "levelDb": rounded($0.levelDb.map(Double.init))]
+                }])
+            }
+            guard args.contains("--selftest") else { return allHeard ? 0 : 1 }
+            let latencies = results.compactMap(\.latencyMs)
+            guard latencies.count == speakers.count else { return fail("the self-test needs every speaker heard in its calibration.") }
+            let report = try await SelfTest.run(engine: engine, captureRate: rate, mic: mic, speakers: zip(speakers, latencies).map {
+                (uid: $0.uid, slot: $0.slot, latencyMs: Double($1))
+            }, progress: log)
+            json(["speakers": report.speakers.map {
+                ["uid": $0.uid, "heard": $0.heard, "meanOffsetMs": rounded($0.meanOffsetMs), "spreadMs": rounded($0.spreadMs),
+                 "underruns": $0.underruns]
+            }, "maxMutualOffsetMs": rounded(report.maxMutualOffsetMs)])
+            return report.passed ? 0 : 1
+        } catch CalibrationError.silentMicrophone {
+            return fail(CalibrationError.silentMicrophone.localizedDescription, 2)
+        } catch is CancellationError {
+            return fail("stopped.")
+        } catch {
+            return fail(error.localizedDescription)
+        }
     }
 
     /// Every `flag <uid>=<number>` pair; nil if one is malformed.
