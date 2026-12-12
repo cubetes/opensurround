@@ -1,5 +1,5 @@
 //! Active stereo → 5.1 upmix in the frequency domain (STFT, sqrt-Hann, 50% overlap).
-use crate::fft::Fft;
+use crate::fft::RealFft;
 use crate::BED;
 
 pub const WINDOW: usize = 1024;
@@ -14,7 +14,7 @@ const OUT: [(usize, usize, f32, f32); 5] = [(0, 0, 1.0, 0.0), (1, 0, 0.0, 1.0), 
 
 /// Stereo to 5.1 bed by per-bin coherence and pan. Real-time safe: no allocation after `new`.
 pub struct Upmix3d {
-    fft: Fft,
+    fft: RealFft,
     win: Vec<f32>, // sqrt-Hann, used for analysis and synthesis
     alpha: f32,    // one-pole smoothing per hop
     cut: usize,    // bins below this (120 Hz) are not steered
@@ -22,7 +22,7 @@ pub struct Upmix3d {
     fill: usize,        // frames of the current hop received so far
     ready: Vec<f32>,    // HOP finished bed frames, played out while the next hop fills
     acc: [Vec<f32>; 5], // overlap-add, per entry of OUT
-    spec: [[Vec<f32>; 4]; 2], // the last two frames' spectra: L re, L im, R re, R im
+    spec: [[Vec<f32>; 4]; 2], // the last two frames' spectra, bins 0..BINS: L re, L im, R re, R im
     pll: Vec<f32>,
     prr: Vec<f32>,
     plr: Vec<f32>, // Re(L·conj R); only the real part is used
@@ -30,6 +30,7 @@ pub struct Upmix3d {
     cur: usize,  // index of the latest frame in `spec` and `gain`
     hops: usize, // frames analysed since the last reset, up to 2
     synth: bool, // the output is being synthesised
+    t: Vec<f32>, // WINDOW frames of scratch
     xr: Vec<f32>,
     xi: Vec<f32>,
 }
@@ -38,7 +39,7 @@ impl Upmix3d {
     pub fn new(sample_rate: f64) -> Upmix3d {
         let v = |n: usize| vec![0.0f32; n];
         Upmix3d {
-            fft: Fft::new(WINDOW),
+            fft: RealFft::new(WINDOW),
             win: (0..WINDOW).map(|i| (std::f64::consts::PI * i as f64 / WINDOW as f64).sin() as f32).collect(),
             alpha: (1.0 - (-(HOP as f64 / sample_rate) / SMOOTH_S).exp()) as f32,
             cut: ((BASS_HZ * WINDOW as f64 / sample_rate).ceil() as usize).min(BINS),
@@ -46,7 +47,7 @@ impl Upmix3d {
             fill: 0,
             ready: v(HOP * BED),
             acc: std::array::from_fn(|_| v(WINDOW)),
-            spec: std::array::from_fn(|_| std::array::from_fn(|_| v(WINDOW))),
+            spec: std::array::from_fn(|_| std::array::from_fn(|_| v(BINS))),
             pll: v(BINS),
             prr: v(BINS),
             plr: v(BINS),
@@ -54,8 +55,9 @@ impl Upmix3d {
             cur: 0,
             hops: 0,
             synth: true,
-            xr: v(WINDOW),
-            xi: v(WINDOW),
+            t: v(WINDOW),
+            xr: v(BINS),
+            xi: v(BINS),
         }
     }
 
@@ -109,13 +111,15 @@ impl Upmix3d {
     fn hop(&mut self, s: f32) {
         self.cur = 1 - self.cur;
         self.hops = (self.hops + 1).min(2);
-        let Upmix3d { fft, win, alpha, cut, inp, spec, pll, prr, plr, gain, cur, .. } = self;
+        let Upmix3d { fft, win, alpha, cut, inp, spec, pll, prr, plr, gain, cur, t, .. } = self;
         let [lr, li, rr, ri] = &mut spec[*cur];
-        for i in 0..WINDOW {
-            (lr[i], li[i], rr[i], ri[i]) = (inp[0][i] * win[i], 0.0, inp[1][i] * win[i], 0.0);
+        for (x, (re, im)) in inp.iter().zip([(lr, li), (rr, ri)]) {
+            for i in 0..WINDOW {
+                t[i] = x[i] * win[i];
+            }
+            fft.forward(t, re, im);
         }
-        fft.forward(lr, li);
-        fft.forward(rr, ri);
+        let [lr, li, rr, ri] = &spec[*cur];
         let [gf, gc, gs] = &mut gain[*cur];
         for k in 0..BINS {
             pll[k] += *alpha * (lr[k] * lr[k] + li[k] * li[k] - pll[k]);
@@ -150,18 +154,17 @@ impl Upmix3d {
 
     /// Frame `b` of `spec` and `gain` into the overlap-add, and the next HOP frames into `ready`.
     fn synthesise(&mut self, b: usize) {
-        let Upmix3d { fft, win, ready, acc, spec, gain, xr, xi, .. } = self;
+        let Upmix3d { fft, win, ready, acc, spec, gain, t, xr, xi, .. } = self;
         let [lr, li, rr, ri] = &spec[b];
         for ((ch, row, wl, wr), acc) in OUT.into_iter().zip(acc.iter_mut()) {
             let g: &[f32] = &gain[b][row];
-            for k in 0..WINDOW {
-                let gk = g[if k < BINS { k } else { WINDOW - k }]; // real gains keep the spectrum Hermitian
-                xr[k] = gk * (wl * lr[k] + wr * rr[k]);
-                xi[k] = gk * (wl * li[k] + wr * ri[k]);
+            for k in 0..BINS {
+                xr[k] = g[k] * (wl * lr[k] + wr * rr[k]);
+                xi[k] = g[k] * (wl * li[k] + wr * ri[k]);
             }
-            fft.inverse(xr, xi);
+            fft.inverse(xr, xi, t); // real gains keep the spectrum Hermitian, so the output is real
             for i in 0..WINDOW {
-                acc[i] += xr[i] * win[i];
+                acc[i] += t[i] * win[i];
             }
             for j in 0..HOP {
                 ready[j * BED + ch] = acc[j];

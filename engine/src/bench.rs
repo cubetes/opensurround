@@ -3,7 +3,7 @@
 use crate::dynamics::NightMode;
 use crate::engine::{Engine, UpmixMode};
 use crate::eq::{Eq, EQ_BANDS};
-use crate::fft::Fft;
+use crate::fft::{Fft, RealFft};
 use crate::resample::Resampler;
 use crate::ring::Ring;
 use crate::steer::Matrix;
@@ -124,15 +124,18 @@ fn bench_engine_total() {
 fn bench_upmix3d() {
     let st = stereo(SECS * 48_000);
     let mut out = vec![0f32; SECS * 48_000 * BED];
-    report("Upmix3d::process", SECS * 48_000, || {
-        let mut u = Upmix3d::new(FS);
-        let t = Instant::now();
-        for (s, b) in st.chunks(960).zip(out.chunks_mut(480 * BED)) {
-            u.process(s, 1.0, b);
-        }
-        black_box(&out);
-        t.elapsed()
-    });
+    for (name, synth) in [("Upmix3d::process", true), ("Upmix3d::process, analysis only", false)] {
+        report(name, SECS * 48_000, || {
+            let mut u = Upmix3d::new(FS);
+            u.set_synthesis(synth);
+            let t = Instant::now();
+            for (s, b) in st.chunks(960).zip(out.chunks_mut(480 * BED)) {
+                u.process(s, 1.0, b);
+            }
+            black_box(&out);
+            t.elapsed()
+        });
+    }
 }
 
 #[test]
@@ -204,6 +207,17 @@ fn bench_fft() {
             im.copy_from_slice(&im0);
         }
         black_box(&re);
+        t.elapsed()
+    });
+    let r = RealFft::new(1024);
+    let x: Vec<f32> = st.iter().step_by(2).copied().collect();
+    let (mut re, mut im) = (vec![0f32; 513], vec![0f32; 513]);
+    report("RealFft::forward 1024, per hop frame", calls * 512, || {
+        let t = Instant::now();
+        for _ in 0..calls {
+            r.forward(&x, &mut re, &mut im);
+            black_box(&re);
+        }
         t.elapsed()
     });
 }

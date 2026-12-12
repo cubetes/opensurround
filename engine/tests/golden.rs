@@ -18,7 +18,7 @@ const SECONDS: u64 = 10;
 
 /// Largest allowed |output − reference| per scenario. 0 means bit-exact (to_bits equal). A change
 /// that reorders arithmetic on a path raises its scenarios to at most 1e-6 and says so in its commit.
-const TOLERANCE: [(&str, f32); 3] = [("off", 0.0), ("ambience", 0.0), ("spatial", 0.0)];
+const TOLERANCE: [(&str, f32); 3] = [("off", 0.0), ("ambience", 1e-6), ("spatial", 1e-6)]; // 3D upmix: real FFT
 
 struct Dev {
     id: u32,
