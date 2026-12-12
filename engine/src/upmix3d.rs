@@ -128,28 +128,27 @@ impl Upmix3d {
         }
         let [lr, li, rr, ri] = &spec[*cur];
         let [gf, gc, gs] = &mut gain[*cur];
-        for k in 0..BINS {
-            pll[k] += *alpha * (lr[k] * lr[k] + li[k] * li[k] - pll[k]);
-            prr[k] += *alpha * (rr[k] * rr[k] + ri[k] * ri[k] - prr[k]);
-            plr[k] += *alpha * (lr[k] * rr[k] + li[k] * ri[k] - plr[k]);
-            if !(pll[k] + prr[k] + plr[k]).is_finite() {
-                (pll[k], prr[k], plr[k]) = (0.0, 0.0, 0.0); // overflowed: forget rather than poison forever
-            }
-            // lean: hard edge between unsteered and steered bins; taper over an octave if bass sounds split between front and centre
-            if k < *cut {
-                (gf[k], gc[k], gs[k]) = (1.0, 0.0, 0.0);
-                continue;
-            }
-            let norm = (pll[k] * prr[k] + EPS).sqrt();
-            let (phi, psi) = ((plr[k].max(0.0) / norm).min(1.0), ((-plr[k]).max(0.0) / norm).min(1.0));
-            let p = (prr[k] - pll[k]) / (pll[k] + prr[k] + EPS);
+        let powers = pll.iter_mut().zip(prr.iter_mut()).zip(plr.iter_mut());
+        for (((pl, pr), px), ((a, b), (c, d))) in powers.zip(lr.iter().zip(li).zip(rr.iter().zip(ri))) {
+            let (l, r, x) = (*pl + *alpha * (a * a + b * b - *pl), *pr + *alpha * (c * c + d * d - *pr), *px + *alpha * (a * c + b * d - *px));
+            let ok = (l + r + x).is_finite(); // overflowed: forget rather than poison forever
+            (*pl, *pr, *px) = if ok { (l, r, x) } else { (0.0, 0.0, 0.0) };
+        }
+        // lean: hard edge between unsteered and steered bins; taper over an octave if bass sounds split between front and centre
+        let cut = *cut;
+        (gf[..cut].fill(1.0), gc[..cut].fill(0.0), gs[..cut].fill(0.0));
+        let gains = gf[cut..].iter_mut().zip(&mut gc[cut..]).zip(&mut gs[cut..]);
+        for (((gf, gc), gs), ((&pl, &pr), &px)) in gains.zip(pll[cut..].iter().zip(&prr[cut..]).zip(&plr[cut..])) {
+            let norm = (pl * pr + EPS).sqrt();
+            let (phi, psi) = ((px.max(0.0) / norm).min(1.0), ((-px).max(0.0) / norm).min(1.0));
+            let p = (pr - pl) / (pl + pr + EPS);
             // A hard-panned source is primary, not ambient (PCA share; = φ when the channels are balanced).
             // Anti-phase content (ψ) is ambient even when panned: C's L + R would cancel it.
             let phi = (p * p * (1.0 - psi * psi) + (1.0 - p * p) * phi * phi).sqrt().min(1.0);
             let c = 1.0 - p.abs();
-            gf[k] = (1.0 - s * (phi * c + (1.0 - phi) * 0.5)).max(0.0).sqrt();
-            gc[k] = s * (phi * c).sqrt() * 0.7071;
-            gs[k] = s * ((1.0 - phi) * 0.5).sqrt();
+            *gf = (1.0 - s * (phi * c + (1.0 - phi) * 0.5)).max(0.0).sqrt();
+            *gc = s * (phi * c).sqrt() * 0.7071;
+            *gs = s * ((1.0 - phi) * 0.5).sqrt();
         }
         for x in inp.iter_mut() {
             x.copy_within(HOP.., 0);
