@@ -93,11 +93,18 @@ impl Upmix3d {
     /// Every output channel carries the same latency, including at strength 0.
     pub fn process(&mut self, stereo: &[f32], strength: f32, bed: &mut [f32]) {
         let s = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
-        for (x, out) in stereo.chunks_exact(2).zip(bed.chunks_exact_mut(BED)) {
-            self.inp[0][WINDOW - HOP + self.fill] = x[0];
-            self.inp[1][WINDOW - HOP + self.fill] = x[1];
-            out.copy_from_slice(&self.ready[self.fill * BED..][..BED]);
-            self.fill += 1;
+        let frames = (stereo.len() / 2).min(bed.len() / BED);
+        let mut at = 0;
+        while at < frames {
+            // Up to the end of the current hop at once.
+            let n = (HOP - self.fill).min(frames - at);
+            let i = WINDOW - HOP + self.fill;
+            let [l, r] = &mut self.inp;
+            for ((x, l), r) in stereo[2 * at..2 * (at + n)].chunks_exact(2).zip(&mut l[i..i + n]).zip(&mut r[i..i + n]) {
+                (*l, *r) = (x[0], x[1]);
+            }
+            bed[BED * at..BED * (at + n)].copy_from_slice(&self.ready[BED * self.fill..BED * (self.fill + n)]);
+            (self.fill, at) = (self.fill + n, at + n);
             if self.fill == HOP {
                 self.fill = 0;
                 self.hop(s);
