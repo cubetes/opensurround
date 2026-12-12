@@ -1354,8 +1354,9 @@ final class AppModel {
     nonisolated static func roleChannels(listenerX: Float, listenerY: Float, speakers: [MixInput]) -> [[Int]] {
         let geoms = speakers.map { EngineSpeakerGeom(x: $0.x, y: $0.y, width: $0.width, has_bass: $0.hasBass) }
         var m = [Float](repeating: 0, count: speakers.count * 12)
-        _ = engine_steer(listenerX, listenerY, geoms, speakers.count, &m, nil)
-        return speakers.indices.map { Problems.roles(matrix: Array(m[$0 * 12..<($0 + 1) * 12]), hasBass: speakers[$0].hasBass) }
+        let behind = engine_steer(listenerX, listenerY, geoms, speakers.count, &m, nil)
+        // With nobody behind, the surround level is 0: the surround channels carry nothing, so they are no speaker's role.
+        return speakers.indices.map { Problems.roles(matrix: Array(m[$0 * 12..<($0 + 1) * 12]), hasBass: speakers[$0].hasBass).filter { behind || $0 < 4 } }
     }
 
     /// Plain stereo into one speaker at `volume`.

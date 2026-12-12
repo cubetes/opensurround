@@ -237,7 +237,7 @@ struct LineUpPanel: View {
             }
             .frame(maxHeight: 320 * scale).fixedSize(horizontal: false, vertical: true)   // lean: scrolls past about 8 rows; fixed height if it collapses
             if let ms = model.totalDelayMs { Text(LineUp.soundIsLate(ms: ms)).monospacedDigit() }
-            syncBlock
+            SyncBlock(model: model)
         }
     }
 
@@ -269,32 +269,6 @@ struct LineUpPanel: View {
         }
     }
 
-    /// The sync check's own block: working, why it gave nothing, or its outcome (design §3.5.4).
-    @ViewBuilder private var syncBlock: some View {
-        if model.checkingSync {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Checking sync…").textStyle(.headline)
-                Text("Surround plays 8 clicks from each speaker.").textStyle(.callout).foregroundStyle(Style.helper)
-                ProgressView().progressViewStyle(.linear).accessibilityLabel("Checking sync")
-            }
-        } else if let failure = model.syncFailure {
-            let c = failure.copy
-            outcome(symbol: c.symbol, multicolor: true, lead: c.title, rest: " " + c.body)
-            if c.button == .openMicSettings { Button(c.button!.title) { model.openMicrophoneSettings() } }
-        } else if let check = model.syncCheck {
-            let r = InspectorText.syncResult(check, name: model.speakerName)
-            outcome(symbol: r.passed ? "checkmark" : "exclamationmark.triangle.fill", multicolor: !r.passed, lead: r.lead, rest: r.rest)
-        }
-    }
-
-    private func outcome(symbol: String, multicolor: Bool, lead: String, rest: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: symbol).symbolRenderingMode(multicolor ? .multicolor : .monochrome).frame(width: 20).accessibilityHidden(true)
-            (Text(lead).fontWeight(.semibold) + Text(rest)).fixedSize(horizontal: false, vertical: true)
-        }
-        .accessibilityElement(children: .combine)
-    }
-
     private func failed(_ failure: CalibrationFailure) -> some View {
         let c = failure.copy
         return VStack(alignment: .leading, spacing: 16) {
@@ -323,33 +297,64 @@ struct LineUpPanel: View {
             switch step {
             case .prepare:
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Start") { model.calibrate() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!canStart)
+                Button { dismiss() } label: { Text("Cancel").textStyle(.body) }.keyboardShortcut(.cancelAction)
+                Button { model.calibrate() } label: { Text("Start").textStyle(.body) }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!canStart)
                     .help(canStart ? "" : "Turn Surround on first.")
+                    .accessibilityHint(canStart ? "" : "Turn Surround on first.")
             case .running:
                 Spacer()
-                Button("Stop") { model.stopLineUp() }.keyboardShortcut(.cancelAction)
+                Button { model.stopLineUp() } label: { Text("Stop").textStyle(.body) }.keyboardShortcut(.cancelAction)
             case .results:
-                Button("Check Sync") { model.checkSync() }
-                    .disabled(model.checkingSync || !LineUp.canCheckSync(running: model.settings.running, playing: model.playing, settings: model.settings, notHeard: model.notHeard))
+                Button { model.checkSync() } label: { Text("Check Sync").textStyle(.body) }
+                    .disabled(!model.canCheckSync)
                     .accessibilityLabel("Check sync")
-                    .accessibilityHint("Plays clicks from every speaker and checks they arrive together.")
+                    .accessibilityHint(model.canCheckSync ? "Plays clicks from every speaker and checks they arrive together." : "Line up every speaker first.")
                 Spacer()
-                Button("Line Up Again") { model.calibrate() }.disabled(model.checkingSync || !canStart)
-                Button("Done") { dismiss() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                Button { model.calibrate() } label: { Text("Line Up Again").textStyle(.body) }.disabled(model.checkingSync || !canStart)
+                Button { dismiss() } label: { Text("Done").textStyle(.body) }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                     .disabled(!LineUp.canDismiss(calibrating: model.calibrating, checkingSync: model.checkingSync))
             case .stopped:
                 Spacer()
-                Button("Line Up Again") { model.calibrate() }.disabled(!canStart)
-                Button("Done") { dismiss() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                Button { model.calibrate() } label: { Text("Line Up Again").textStyle(.body) }.disabled(!canStart)
+                Button { dismiss() } label: { Text("Done").textStyle(.body) }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
             case .failed(let failure):
                 Spacer()
-                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button { dismiss() } label: { Text("Close").textStyle(.body) }.keyboardShortcut(.cancelAction)
                 if let button = failure.copy.button {
-                    Button(button.title) { act(button) }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    Button { act(button) } label: { Text(button.title).textStyle(.body) }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                         .disabled(button != .openMicSettings && !canStart)
                 }
             }
         }
+    }
+}
+
+/// The sync check's own block: working, why it gave nothing, or its outcome (design §3.5.4). In the line-up sheet and the Room inspector.
+struct SyncBlock: View {
+    @Bindable var model: AppModel
+
+    var body: some View {
+        if model.checkingSync {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Checking sync…").textStyle(.headline)
+                Text("Surround plays 8 clicks from each speaker.").textStyle(.callout).foregroundStyle(Style.helper)
+                ProgressView().progressViewStyle(.linear).accessibilityLabel("Checking sync")
+            }
+        } else if let failure = model.syncFailure {
+            let c = failure.copy
+            outcome(symbol: c.symbol, multicolor: true, lead: c.title, rest: " " + c.body)
+            if c.button == .openMicSettings { Button(c.button!.title) { model.openMicrophoneSettings() } }
+        } else if let check = model.syncCheck {
+            let r = InspectorText.syncResult(check, name: model.speakerName)
+            outcome(symbol: r.passed ? "checkmark" : "exclamationmark.triangle.fill", multicolor: !r.passed, lead: r.lead, rest: r.rest)
+        }
+    }
+
+    private func outcome(symbol: String, multicolor: Bool, lead: String, rest: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: symbol).symbolRenderingMode(multicolor ? .multicolor : .monochrome).frame(width: 20).accessibilityHidden(true)
+            (Text(lead).fontWeight(.semibold) + Text(rest)).fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
     }
 }

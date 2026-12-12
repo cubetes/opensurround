@@ -287,4 +287,33 @@ struct RoomWindowTests {
         #expect(hit == CGRect(x: 36, y: 0, width: 48, height: 72))
         #expect(hit.midX == 60)   // centred, so a puck 60 pt away is clear of it
     }
+
+    // MARK: marker labels
+
+    @Test func aLabelGoesBelowItsMarkerWhenThereIsRoom() {
+        let room = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let r = PlanLabels.place(sizes: [CGSize(width: 100, height: 28)], centres: [CGPoint(x: 200, y: 100)], room: room)
+        #expect(r[0].minY == 127 && r[0].midX == 200)
+    }
+
+    @Test func aLabelAtTheBackWallMovesAboveAndNeverLeavesTheRoom() {
+        let room = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let r = PlanLabels.place(sizes: [CGSize(width: 100, height: 28)], centres: [CGPoint(x: 20, y: 285)], room: room)
+        #expect(r[0].maxY <= 285 - 24 && room.contains(r[0]))   // above the ring, and pushed in from the left wall
+    }
+
+    @Test func labelsDoNotCoverEachOtherOrAMarker() {
+        let room = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let size = CGSize(width: 100, height: 28)
+        let centres = [CGPoint(x: 150, y: 100), CGPoint(x: 230, y: 110)]
+        let r = PlanLabels.place(sizes: [size, size], centres: centres, room: room)
+        #expect(!r[0].intersects(r[1]))
+        for label in r { for c in centres { #expect(!label.intersects(CGRect(x: c.x - 24, y: c.y - 24, width: 48, height: 48))) } }
+    }
+
+    @Test func theNameCapGrowsWithTheTextSize() {
+        let long = String(repeating: "W", count: 40)
+        #expect(PlanLabels.size(name: long, role: nil, scale: 1).width == 124)
+        #expect(PlanLabels.size(name: long, role: nil, scale: 1.4).width == 172)
+    }
 }

@@ -13,6 +13,9 @@ extension AppModel {
     /// Ticks or unticks a speaker (the sidebar and the set-up list).
     func setUsed(_ uid: String, _ on: Bool) { settings.speakers[uid, default: SpeakerSettings()].enabled = on }
 
+    /// Check Sync needs a line-up that is not running, every playing speaker measured and heard (design §3.5.4). One rule for the sheet and the inspector.
+    var canCheckSync: Bool { !calibrating && LineUp.canCheckSync(running: settings.running, playing: playing, settings: settings, notHeard: notHeard) }
+
     /// A speaker's state in words, for its row and puck (design §3.2.3).
     func speakerState(_ uid: String) -> Problems.SpeakerState {
         let s = settings
@@ -73,6 +76,18 @@ struct ScenePicker: View {
         .accessibilityLabel("Scene")
         .accessibilityValue(model.settings.scene.title)
         .accessibilityHint("Changes several sound settings at once.")
+    }
+}
+
+/// Hidden buttons for ⌘1 to ⌘4: an `LSUIElement` app has no menu bar, so every shortcut sits on a button. The popover and the Room window share them.
+struct SceneShortcuts: View {
+    var model: AppModel
+
+    var body: some View {
+        ForEach(Array([Scene.film, .music, .game, .night].enumerated()), id: \.offset) { i, scene in
+            Button("") { model.choose(scene) }.keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .command)
+        }
+        .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
     }
 }
 
@@ -150,7 +165,7 @@ struct RoomWindow: View {
             }
         }
         .navigationTitle("Room")
-        .navigationSubtitle(model.statusLine)
+        .navigationSubtitle(model.statusLine.replacingOccurrences(of: "Timing is the Mac’s guess", with: "Mac’s guess"))   // the long form is cut by the scene picker (design review m2)
         .toolbar { toolbar }
         .background {
             shortcuts
@@ -175,19 +190,22 @@ struct RoomWindow: View {
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         let lineUpReady = model.settings.running && !model.playing.isEmpty
         ToolbarItem(placement: .navigation) {
-            Toggle("Surround", isOn: $model.settings.running).toggleStyle(.switch)
-                .accessibilityLabel("Surround")
-                .accessibilityValue(model.settings.running ? "on" : "off")
-                .accessibilityHint("Plays your Mac’s sound on your chosen speakers.")
+            HStack(spacing: 8) {
+                Text("Surround").accessibilityHidden(true)
+                Toggle("Surround", isOn: $model.settings.running).toggleStyle(.switch).labelsHidden().controlSize(.regular)
+                    .accessibilityLabel("Surround")
+                    .accessibilityValue(model.settings.running ? "on" : "off")
+                    .accessibilityHint("Plays your Mac’s sound on your chosen speakers.")
+            }
         }
-        ToolbarItem(placement: .principal) { ScenePicker(model: model).frame(width: 260) }
+        ToolbarItem(placement: .principal) { ScenePicker(model: model).frame(width: 220) }
         ToolbarItem(placement: .primaryAction) {
             Button { showLineUp = true } label: { Label("Line Up Speakers…", systemImage: "waveform.badge.mic").labelStyle(.titleAndIcon) }
                 .keyboardShortcut("l")
                 .disabled(!lineUpReady)
                 .help(lineUpReady ? "Line Up Speakers…" : "Turn Surround on first.")
                 .accessibilityLabel("Line up speakers")
-                .accessibilityHint("Plays a short sound from each speaker and measures it with a microphone.")
+                .accessibilityHint(lineUpReady ? "Plays a short sound from each speaker and measures it with a microphone." : "Turn Surround on first.")
         }
         ToolbarItem(placement: .primaryAction) {
             Button { if model.openFile() { openWindow(id: "player") } } label: { Label("File", systemImage: "play.rectangle").labelStyle(.titleAndIcon) }
@@ -207,9 +225,7 @@ struct RoomWindow: View {
     /// Hidden buttons: an `LSUIElement` app has no menu bar, so every shortcut sits on a button.
     private var shortcuts: some View {
         Group {
-            ForEach(Array([Scene.film, .music, .game, .night].enumerated()), id: \.offset) { i, scene in
-                Button("") { model.choose(scene) }.keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .command)
-            }
+            SceneShortcuts(model: model)
             Button("") { dismissWindow(id: "room") }.keyboardShortcut("w")
             Button("") { undoManager?.undo() }.keyboardShortcut("z")
             Button("") { undoManager?.redo() }.keyboardShortcut("z", modifiers: [.command, .shift])
@@ -241,7 +257,6 @@ struct RoomWindow: View {
                 }
             }
             .padding(12)
-            .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
         }
     }
 
@@ -264,6 +279,12 @@ struct RoomWindow: View {
             focusRequest = selection
             return .handled
         }
+        .onKeyPress(.space) {   // Space ticks or unticks the selected row (design §5.5)
+            guard let selection else { return .ignored }
+            let on = model.settings.speakers[selection]?.enabled ?? false
+            if SidebarRows.canTick(isOn: on, ticked: ticked) { model.setUsed(selection, !on) }
+            return .handled
+        }
     }
 
     private func row(_ r: SidebarRows.Row, on: Bool, ticked: Int) -> some View {
@@ -272,26 +293,27 @@ struct RoomWindow: View {
         let delay = Int((sp.measuredLatencyMs.map(Double.init) ?? model.devices.first { $0.uid == r.uid }?.reportedLatencyMs ?? 0).rounded())
         let detail = SidebarRows.detail(state, delayMs: delay)
         let canTick = SidebarRows.canTick(isOn: on, ticked: ticked)
-        return HStack(spacing: 8) {
+        return HStack(spacing: 6) {
             Toggle("Use \(r.name)", isOn: Binding(get: { on }, set: { model.setUsed(r.uid, $0) }))
                 .toggleStyle(.checkbox).labelsHidden()
                 .disabled(!canTick)
                 .help(canTick ? "" : "Surround can play on up to 8 speakers. Untick one to add another.")
                 .accessibilityLabel("Use \(r.name)")
                 .accessibilityValue(on ? "on" : "off")
-            DeviceGlyph(transport: r.transport, connected: r.connected).frame(width: 20)
+            DeviceGlyph(transport: r.transport, connected: r.connected).frame(width: 18 * model.settings.textScale)
+                .opacity(r.connected ? 1 : 0.6)   // only the picture fades: its words must stay readable
             VStack(alignment: .leading, spacing: 0) {
                 Text(r.name).textStyle(.body).lineLimit(1).truncationMode(.tail).help(r.name)
                 if on {
-                    HStack(spacing: 4) {
-                        StatusLabel(state: state)
-                        Text(detail).textStyle(.callout).foregroundStyle(Style.helper).lineLimit(1).truncationMode(.tail)
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        if state != .disconnected { StatusLabel(state: state) }   // its glyph is the device glyph already
+                        Text(detail).textStyle(.callout).foregroundStyle(Style.helper).fixedSize(horizontal: false, vertical: true)   // wraps: status words are never cut
                     }
                 }
             }
+            .accessibilityHidden(true)   // the row below says it once
         }
         .frame(minHeight: on ? 44 : 28)
-        .opacity(r.connected ? 1 : 0.6)
         .contextMenu {
             Button("Show Details") { selection = r.uid; inspectorShown = true }
             if on { Button("Stop Using") { model.setUsed(r.uid, false) } }

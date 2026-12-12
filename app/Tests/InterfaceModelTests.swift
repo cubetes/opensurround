@@ -90,6 +90,14 @@ struct InterfaceModelTests {
         #expect(r[1].contains(5))
     }
 
+    @Test func nobodyBehindMeansNoSurroundRole() {
+        // both speakers in front: the surround level is 0, so no marker may say "surround"
+        let r = AppModel.roleChannels(listenerX: 0, listenerY: 0, speakers: [
+            .init(x: 1.4, y: 1.0, width: 0, hasBass: false, volume: 1, trimDb: nil),
+            .init(x: -1.6, y: 0.9, width: 0, hasBass: true, volume: 1, trimDb: nil)])
+        #expect(r.allSatisfy { $0.allSatisfy { $0 < 4 } })
+    }
+
     @Test func applyingStoresWhenAndHowFarTheSpeakerWas() {
         var s = Settings()
         s.listenerX = 1; s.listenerY = 1

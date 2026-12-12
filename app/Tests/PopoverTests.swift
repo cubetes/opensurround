@@ -180,11 +180,14 @@ struct PopoverTests {
         #expect(apps.first { $0.bundleID == "com.example.gone" }?.isRunning == false)
     }
 
-    @Test func theSpeakerListScrollsOnlyWhenThePopoverWouldPass640Points() {
-        #expect(MenuPopover.scrollCap(total: 500, listNatural: 224, listShown: 224) == nil)
-        #expect(MenuPopover.scrollCap(total: 640, listNatural: 224, listShown: 224) == nil)   // exactly the limit: no scroll
-        #expect(MenuPopover.scrollCap(total: 700, listNatural: 224, listShown: 224) == 164)
-        #expect(MenuPopover.scrollCap(total: 640, listNatural: 224, listShown: 164) == 164)   // stable once capped
-        #expect(MenuPopover.scrollCap(total: 900, listNatural: 224, listShown: 28) == 28)     // never shorter than a row
+    // Ruled spec change (2026-12-12): the cap is the screen's visible height minus 40 pt, not 640 pt; whole rows, at least 3.
+    @Test func theSpeakerListScrollsOnlyWhenThePopoverWouldPassTheScreen() {
+        let limit: CGFloat = 860   // a 900 pt screen
+        #expect(MenuPopover.scrollCap(total: 500, listNatural: 112, listShown: 112, rows: 4, limit: limit) == nil)
+        #expect(MenuPopover.scrollCap(total: 860, listNatural: 224, listShown: 224, rows: 8, limit: limit) == nil)   // exactly the limit: no scroll
+        #expect(MenuPopover.scrollCap(total: 900, listNatural: 224, listShown: 224, rows: 8, limit: limit) == 168)   // 6 whole rows fit
+        #expect(MenuPopover.scrollCap(total: 860, listNatural: 224, listShown: 168, rows: 8, limit: limit) == 168)   // stable once capped
+        #expect(MenuPopover.scrollCap(total: 900, listNatural: 224, listShown: 28, rows: 8, limit: limit) == 84)     // never fewer than 3 rows
+        #expect(MenuPopover.scrollCap(total: 900, listNatural: 56, listShown: 56, rows: 2, limit: limit) == 56)      // a short list is never cut
     }
 }

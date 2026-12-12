@@ -106,6 +106,12 @@ struct ProblemsTests {
         #expect(Problems.rolesText([0, 1], stereo: true) == "Left and right")
         #expect(Problems.rolesText([1], stereo: true) == "Right")
         #expect(Problems.roleNames([3], stereo: false) == ["deep bass"])
+        // deep bass is a box ticked, not a place: it comes last, and a marker's one role line is its place
+        #expect(Problems.roleNames([3, 4], stereo: false) == ["surround left", "deep bass"])
+        #expect(Problems.rolesText([3, 4, 5], stereo: false) == "Surround left, surround right, deep bass")
+        #expect(Problems.rolesText([0, 2, 4, 3], stereo: false) == "Front left, centre, deep bass")
+        #expect(Problems.mainRole([3, 4], stereo: false) == "Surround left")
+        #expect(Problems.mainRole([3], stereo: false) == "Deep bass")
     }
 
     @Test func speakerStateFirstMatchWins() {

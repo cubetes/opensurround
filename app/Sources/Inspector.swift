@@ -121,7 +121,7 @@ struct ToneBars: View {
                         Rectangle().fill(Style.outline).frame(height: 1)
                         Text("0").textStyle(.caption).foregroundStyle(Style.helper).frame(width: 28, alignment: .trailing).offset(y: -7)
                     }
-                    HStack(alignment: .top, spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {   // the words stay at full strength; only the bars dim
                         ForEach(g.indices, id: \.self) { i in
                             let cut = Double(-g[i])
                             UnevenRoundedRectangle(bottomLeadingRadius: 2, bottomTrailingRadius: 2)
@@ -131,6 +131,7 @@ struct ToneBars: View {
                         }
                     }
                     .padding(.top, 1)
+                    .opacity(dimmed ? 0.4 : 1)
                 }
             }
             .frame(height: 64)
@@ -140,7 +141,6 @@ struct ToneBars: View {
             .textStyle(.caption).foregroundStyle(Style.helper)
             .padding(.trailing, 28)
         }
-        .opacity(dimmed ? 0.4 : 1)
         .accessibilityElement(children: .ignore)
     }
 }
@@ -159,20 +159,26 @@ private struct SliderRow: View {
     var label: String
     var value: Binding<Float>
     var range: ClosedRange<Float> = 0...1
+    var step: Float?   // a stepped slider moves by whole steps from the keyboard and VoiceOver (a rounded binding would swallow smaller ones)
     var text: String
     var spoken: String
     var hint: String?
     var spokenLabel: String?   // when VoiceOver should say more than the visible label
+    var showsLabel = true      // false under a section header that says it already
     var textWidth: CGFloat = 44
+    @Environment(\.textScale) private var scale
 
     var body: some View {
         HStack(spacing: 8) {
-            Text(label).accessibilityHidden(true)
-            Slider(value: value, in: range)
-                .accessibilityLabel(spokenLabel ?? label)
-                .accessibilityValue(spoken)
-                .accessibilityHint(hint ?? "")
-            Text(text).monospacedDigit().foregroundStyle(Style.helper).frame(width: textWidth, alignment: .trailing).accessibilityHidden(true)
+            if showsLabel { Text(label).accessibilityHidden(true) }
+            Group {
+                if let step { Slider(value: value, in: range, step: step) } else { Slider(value: value, in: range) }
+            }
+            .accessibilityLabel(spokenLabel ?? label)
+            .accessibilityValue(spoken)
+            .accessibilityHint(hint ?? "")
+            Text(text).monospacedDigit().foregroundStyle(Style.helper).lineLimit(1)
+                .frame(width: textWidth * scale, alignment: .trailing).accessibilityHidden(true)
         }
     }
 }
@@ -217,7 +223,7 @@ struct RoomInspector: View {
         let present = Set(model.devices.map(\.uid))
         let inRoom = s.speakers.filter { $0.value.enabled }
         let measured = inRoom.filter { present.contains($0.key) && $0.value.measuredLatencyMs != nil }
-        let canCheck = s.running && !model.playing.isEmpty && !model.calibrating && model.playing.allSatisfy { s.speakers[$0]?.measuredLatencyMs != nil }
+        let lineUpReady = s.running && !model.playing.isEmpty && !model.calibrating
         Form {
             Section("Room") {
                 sizeRow("Width", \.roomWidth)
@@ -247,19 +253,18 @@ struct RoomInspector: View {
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     SliderRow(label: "Clearer voices", value: $model.settings.dialogue, text: InspectorText.percent(s.dialogue),
-                              spoken: InspectorText.percentSpoken(s.dialogue), hint: "Turns everything except voices down.")
+                              spoken: InspectorText.percentSpoken(s.dialogue))
                         .disabled(!model.dialogueWorks)
                     Helper(model.dialogueWorks ? "Turns everything except voices down a little." : "Works with 5.1 files and in 3D mode.")
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     SliderRow(label: "Night mode", value: $model.settings.night, text: InspectorText.night(s.night),
                               spoken: InspectorText.nightSpoken(s.night), hint: "Evens out loud and quiet moments.")
-                    Helper("Evens out loud moments and softens bass.")
+                    Helper("Evens out loud and quiet moments and cuts deep bass.")
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Toggle("Wired speakers only", isOn: $model.settings.wiredOnly)
                         .accessibilityValue(s.wiredOnly ? "on" : "off")
-                        .accessibilityHint("Pauses Bluetooth speakers so sound is less late.")
                     Helper("Pauses Bluetooth speakers so sound is less late. Good for games.")
                 }
                 VStack(alignment: .leading, spacing: 4) {
@@ -282,29 +287,15 @@ struct RoomInspector: View {
                     .textStyle(.callout).foregroundStyle(Style.helper).fixedSize(horizontal: false, vertical: true)
                 Button(action: lineUp) { Text("Line Up Speakers…").frame(maxWidth: .infinity).hitTarget() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!s.running || model.playing.isEmpty || model.calibrating)
+                    .disabled(!lineUpReady)
                     .accessibilityLabel("Line up speakers")
-                    .accessibilityHint("Plays a short sound from each speaker and measures it with a microphone.")
+                    .accessibilityHint(lineUpReady ? "Plays a short sound from each speaker and measures it with a microphone." : "Turn Surround on first.")
                 Button { model.checkSync() } label: { Text("Check Sync").frame(maxWidth: .infinity).hitTarget() }
                     .buttonStyle(.bordered)
-                    .disabled(!canCheck)
+                    .disabled(!model.canCheckSync)
                     .accessibilityLabel("Check sync")
-                    .accessibilityHint("Plays clicks from every speaker and checks they arrive together.")
-                if model.checkingSync {
-                    HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Checking sync…") }.textStyle(.callout)
-                } else if let failure = model.syncFailure {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor).accessibilityHidden(true)
-                        (Text(failure.copy.title).fontWeight(.semibold) + Text(" " + failure.copy.body)).textStyle(.callout).fixedSize(horizontal: false, vertical: true)
-                    }
-                } else if let check = model.syncCheck {
-                    let r = InspectorText.syncResult(check, name: model.speakerName)
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Image(systemName: r.passed ? "checkmark" : "exclamationmark.triangle.fill").symbolRenderingMode(r.passed ? .monochrome : .multicolor)
-                            .accessibilityHidden(true)
-                        (Text(r.lead).fontWeight(.semibold) + Text(r.rest)).textStyle(.callout).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+                    .accessibilityHint(model.canCheckSync ? "Plays clicks from every speaker and checks they arrive together." : "Line up every speaker first.")
+                SyncBlock(model: model)
             }
         }
         .formStyle(.grouped)
@@ -318,6 +309,7 @@ struct SpeakerInspector: View {
     @Bindable var model: AppModel
     var uid: String
     var onButton: (ProblemButton, Problem) -> Void
+    @Environment(\.textScale) private var scale
 
     private func field<T>(_ key: WritableKeyPath<SpeakerSettings, T>) -> Binding<T> {
         Binding(get: { (model.settings.speakers[uid] ?? SpeakerSettings())[keyPath: key] },
@@ -381,44 +373,48 @@ struct SpeakerInspector: View {
             Form {
                 Section("Volume") {
                     SliderRow(label: "Volume", value: field(\.volume), text: InspectorText.percent(sp.volume),
-                              spoken: InspectorText.percentSpoken(sp.volume), spokenLabel: "Volume for \(name)")
+                              spoken: InspectorText.percentSpoken(sp.volume), spokenLabel: "Volume for \(name)", showsLabel: false)
                 }
                 Section("Timing") {
-                    LabeledContent("Delay") {
-                        HStack(spacing: 8) {
-                            Text("\(delay) ms").monospacedDigit()
-                            Label(badge.words, systemImage: badge.symbol).labelStyle(.titleAndIcon).foregroundStyle(Style.helper)
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent("Delay") {
+                            HStack(spacing: 8) {
+                                Text("\(delay) ms").monospacedDigit()
+                                Label(badge.words, systemImage: badge.symbol).labelStyle(.titleAndIcon).foregroundStyle(Style.helper)
+                            }
                         }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Delay")
+                        .accessibilityValue(InspectorText.delaySpoken(ms: delay, measured: measured, moved: moved))
+                        Helper("How late this speaker plays. Surround holds the others back to match. ms = thousandths of a second.")
                     }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Delay")
-                    .accessibilityValue(InspectorText.delaySpoken(ms: delay, measured: measured, moved: moved))
-                    Helper("How late this speaker plays. Surround holds the others back to match. ms = thousandths of a second.")
-                    HStack(spacing: 4) {
-                        Text("Fine-tune").lineLimit(1).fixedSize().accessibilityHidden(true)
-                        Button { field(\.nudgeMs).wrappedValue = max(sp.nudgeMs - 1, -100) } label: {
-                            Image(systemName: "minus").frame(minWidth: 24, minHeight: 24).contentShape(Rectangle())
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 4) {
+                            Text("Fine-tune").lineLimit(1).fixedSize().accessibilityHidden(true)
+                            Button { field(\.nudgeMs).wrappedValue = max(sp.nudgeMs - 1, -100) } label: {
+                                Image(systemName: "minus").frame(minWidth: 24, minHeight: 24).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless).buttonRepeatBehavior(.enabled)
+                            .accessibilityLabel("Play earlier").accessibilityHint("By 1 millisecond.")
+                            Slider(value: rounded(\.nudgeMs, to: 1), in: -100...300)
+                                .accessibilityLabel("Fine-tune timing for \(name)")
+                                .accessibilityValue(InspectorText.nudgeSpoken(sp.nudgeMs))
+                                .accessibilityHint("Higher plays this speaker later.")
+                            Button { field(\.nudgeMs).wrappedValue = min(sp.nudgeMs + 1, 300) } label: {
+                                Image(systemName: "plus").frame(minWidth: 24, minHeight: 24).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless).buttonRepeatBehavior(.enabled)
+                            .accessibilityLabel("Play later").accessibilityHint("By 1 millisecond.")
+                            Text(InspectorText.nudge(sp.nudgeMs)).monospacedDigit().foregroundStyle(Style.helper).lineLimit(1)
+                                .frame(width: 56 * scale, alignment: .trailing).accessibilityHidden(true)
                         }
-                        .buttonStyle(.borderless).buttonRepeatBehavior(.enabled)
-                        .accessibilityLabel("Play earlier").accessibilityHint("By 1 millisecond.")
-                        Slider(value: rounded(\.nudgeMs, to: 1), in: -100...300)
-                            .accessibilityLabel("Fine-tune timing for \(name)")
-                            .accessibilityValue(InspectorText.nudgeSpoken(sp.nudgeMs))
-                            .accessibilityHint("Higher plays this speaker later.")
-                        Button { field(\.nudgeMs).wrappedValue = min(sp.nudgeMs + 1, 300) } label: {
-                            Image(systemName: "plus").frame(minWidth: 24, minHeight: 24).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.borderless).buttonRepeatBehavior(.enabled)
-                        .accessibilityLabel("Play later").accessibilityHint("By 1 millisecond.")
-                        Text(InspectorText.nudge(sp.nudgeMs)).monospacedDigit().foregroundStyle(Style.helper)
-                            .frame(width: 56, alignment: .trailing).accessibilityHidden(true)
-                    }
-                    HStack(alignment: .firstTextBaseline) {
-                        Helper("If it sounds early or late, move this. Right plays it later.")
-                        if sp.nudgeMs != 0 {
-                            Button { field(\.nudgeMs).wrappedValue = 0 } label: { Text("Reset").frame(minHeight: 24).contentShape(Rectangle()) }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel("Reset fine-tune")
+                        HStack(alignment: .firstTextBaseline) {
+                            Helper("If it sounds early or late, move this. Right plays it later.")
+                            if sp.nudgeMs != 0 {
+                                Button { field(\.nudgeMs).wrappedValue = 0 } label: { Text("Reset").frame(minHeight: 24).contentShape(Rectangle()) }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("Reset fine-tune")
+                            }
                         }
                     }
                 }
@@ -429,37 +425,41 @@ struct SpeakerInspector: View {
                     LabeledContent("Where") {
                         Text(Problems.whereText(dx: sp.x - s.listenerX, dy: sp.y - s.listenerY)).multilineTextAlignment(.trailing)
                     }
-                    SliderRow(label: "Width", value: rounded(\.width, to: 0.1), range: 0...3, text: InspectorText.metres(sp.width),
-                              spoken: InspectorText.metresSpoken(sp.width), hint: "The space between its left and right sides.",
-                              spokenLabel: "Width of \(name)", textWidth: 52)
-                    Helper("The space between its left and right sides. Use 0 for one small box.")
-                    Toggle("Plays deep bass", isOn: field(\.hasBass))
-                        .accessibilityLabel("\(name) plays deep bass")
-                        .accessibilityValue(sp.hasBass ? "on" : "off")
-                    Helper("Turn on for a sound bar or a speaker with a subwoofer.")
+                    VStack(alignment: .leading, spacing: 4) {
+                        SliderRow(label: "Width", value: field(\.width), range: 0...3, step: 0.1, text: InspectorText.metres(sp.width),
+                                  spoken: InspectorText.metresSpoken(sp.width), spokenLabel: "Width of \(name)", textWidth: 52)
+                        Helper("The space between its left and right sides. Use 0 for one small box.")
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Plays deep bass", isOn: field(\.hasBass)).toggleStyle(.checkbox)
+                            .accessibilityLabel("\(name) plays deep bass")
+                            .accessibilityValue(sp.hasBass ? "on" : "off")
+                        Helper("Turn on for a sound bar or a speaker with a subwoofer.")
+                    }
                 }
                 Section("Tone") {
-                    if toneKnown {
-                        ToneBars(gains: eq, dimmed: !s.matchTone)
-                            .accessibilityLabel("Tone match for \(name)")
-                            .accessibilityValue(s.matchTone ? ToneBars.spoken(eq) : "Tone matching is off.")
-                        if !s.matchTone { Helper("Tone matching is off.") }
-                        Helper("How much Surround turns each pitch down so this speaker sounds like the others. Longer bar = turned down more.")
-                    } else {
-                        Helper("Not measured yet. Line up your speakers to match their tone.")
-                            .accessibilityLabel("Tone match for \(name)").accessibilityValue("Not measured yet")
+                    VStack(alignment: .leading, spacing: 4) {
+                        if toneKnown {
+                            ToneBars(gains: eq, dimmed: !s.matchTone)
+                                .accessibilityLabel("Tone match for \(name)")
+                                .accessibilityValue(s.matchTone ? ToneBars.spoken(eq) : "Tone matching is off.")
+                            if !s.matchTone { Helper("Tone matching is off.") }
+                            Helper("How much Surround turns each pitch down so this speaker sounds like the others. Longer bar = turned down more.")
+                        } else {
+                            Helper("Not measured yet. Line up your speakers to match their tone.")
+                                .accessibilityLabel("Tone match for \(name)").accessibilityValue("Not measured yet")
+                        }
                     }
                 }
                 Section("Dropouts") {
-                    Text(dropouts)
-                        .accessibilityLabel("Dropouts").accessibilityValue(dropouts)
-                        .accessibilityHint("A dropout is a short gap in the sound.")
-                    Helper("A dropout is a short gap in the sound.")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(dropouts).accessibilityLabel("Dropouts").accessibilityValue(dropouts)
+                        Helper("A dropout is a short gap in the sound.")
+                    }
                 }
             }
             .formStyle(.grouped)
-            .disabled(!connected)
-            .opacity(connected ? 1 : 0.4)
+            .disabled(!connected)   // the controls grey; the words keep full strength (they are information)
         }
     }
 }

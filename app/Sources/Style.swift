@@ -104,10 +104,11 @@ struct DeviceGlyph: View {
     var transport: UInt32
     var connected = true
     var size = 16.0
+    @Environment(\.textScale) private var scale
 
     var body: some View {
         Image(systemName: Style.deviceSymbol(transport: transport, connected: connected))
-            .font(.system(size: size))
+            .font(.system(size: size * scale))
             .foregroundStyle(Style.helper)
             .accessibilityHidden(true)
     }
@@ -147,6 +148,7 @@ struct LevelMeter: View {
 struct StatusLabel: View {
     var state: Problems.SpeakerState
     var words = false
+    @Environment(\.textScale) private var scale
 
     var body: some View {
         HStack(spacing: 4) {
@@ -157,7 +159,7 @@ struct StatusLabel: View {
             }
             if words { Text(state.words).textStyle(.callout).foregroundStyle(Style.helper) }
         }
-        .font(.system(size: 14))
+        .font(.system(size: 14 * scale))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(state.words)
     }

@@ -352,23 +352,27 @@ enum Problems {
 
     private static let channelNames = ["front left", "front right", "centre", "deep bass", "surround left", "surround right"]
 
-    /// Names for bed channels (0 L, 1 R, 2 C, 3 LFE, 4 Ls, 5 Rs), in order. In Stereo only left and right exist.
+    /// Names for bed channels (0 L, 1 R, 2 C, 3 LFE, 4 Ls, 5 Rs), in order, deep bass last: it is a box ticked, not a place.
+    /// In Stereo only left and right exist.
     static func roleNames(_ channels: [Int], stereo: Bool) -> [String] {
-        guard stereo else { return channels.compactMap { channelNames.indices.contains($0) ? channelNames[$0] : nil } }
+        guard stereo else { return (channels.filter { $0 != 3 } + channels.filter { $0 == 3 }).compactMap { channelNames.indices.contains($0) ? channelNames[$0] : nil } }
         let l = channels.contains(0), r = channels.contains(1)
         return l && r ? ["left and right"] : l ? ["left"] : r ? ["right"] : []
     }
 
-    /// "Front left, centre": up to three names, the first capitalised. "—" for none.
+    private static func capitalised(_ s: String) -> String { s.prefix(1).uppercased() + s.dropFirst() }
+
+    /// "Front left, centre, deep bass": up to three names, the first capitalised, deep bass kept when it is played. "—" for none.
     static func rolesText(_ channels: [Int], stereo: Bool) -> String {
-        let names = roleNames(channels, stereo: stereo).prefix(3)
+        let all = roleNames(channels, stereo: stereo), bass = all.contains("deep bass")
+        let names = Array(all.filter { $0 != "deep bass" }.prefix(bass ? 2 : 3)) + (bass ? ["deep bass"] : [])
         guard let first = names.first else { return "—" }
-        return ([first.prefix(1).uppercased() + first.dropFirst()] + names.dropFirst()).joined(separator: ", ")
+        return ([capitalised(first)] + names.dropFirst()).joined(separator: ", ")
     }
 
-    /// A marker's one role line: the strongest role, first letter capitalised ("Front left"); nil when it has none.
+    /// A marker's one role line: its strongest place ("Front left"), never deep bass unless that is all it plays; nil when it has none.
     static func mainRole(_ channels: [Int], stereo: Bool) -> String? {
-        roleNames(channels, stereo: stereo).first.map { $0.prefix(1).uppercased() + $0.dropFirst() }
+        (roleNames(channels.filter { $0 != 3 }, stereo: stereo).first ?? roleNames(channels, stereo: stereo).first).map(capitalised)
     }
 
     // MARK: a speaker's state, in words

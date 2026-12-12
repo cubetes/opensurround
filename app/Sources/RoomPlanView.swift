@@ -45,6 +45,38 @@ enum PlanEdit {
     }
 }
 
+/// Where each marker's name and role line go (design §3.3.4): below its ring, else above, else beside it; always inside the room,
+/// never on another marker or label. Pure, so it can be tested.
+enum PlanLabels {
+    static let ring: CGFloat = 48, gap: CGFloat = 3
+
+    /// The label's size: the wider of the two lines (the name capped at 120 pt, scaled with the text) and one or two lines high.
+    static func size(name: String, role: String?, scale: Double) -> CGSize {
+        func width(_ s: String, _ weight: NSFont.Weight) -> CGFloat { (s as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11 * scale, weight: weight)]).width }
+        let wide = max(width(name, .medium), role.map { width($0, .regular) } ?? 0)
+        return CGSize(width: min(wide.rounded(.up), 120 * scale) + 4, height: (11 * scale * 1.25).rounded(.up) * (role == nil ? 1 : 2))
+    }
+
+    /// `sizes[i]` is label i's size and `centres[i]` its marker's ring centre. `blocked` are other things a label must not cover.
+    static func place(sizes: [CGSize], centres: [CGPoint], room: CGRect, blocked: [CGRect] = []) -> [CGRect] {
+        let inner = room.insetBy(dx: 4, dy: 4)
+        let rings = centres.map { CGRect(x: $0.x - ring / 2, y: $0.y - ring / 2, width: ring, height: ring) }
+        var placed: [CGRect] = []
+        for (i, size) in sizes.enumerated() {
+            let c = centres[i], reach = ring / 2 + gap
+            func across(_ y: CGFloat) -> CGRect {   // centred on the marker, pushed sideways to stay inside the room
+                CGRect(x: min(max(c.x - size.width / 2, inner.minX), max(inner.maxX - size.width, inner.minX)), y: y, width: size.width, height: size.height)
+            }
+            let tries = [across(c.y + reach), across(c.y - reach - size.height),
+                         CGRect(x: c.x + reach, y: c.y - size.height / 2, width: size.width, height: size.height),
+                         CGRect(x: c.x - reach - size.width, y: c.y - size.height / 2, width: size.width, height: size.height)]
+            let avoid = rings.indices.filter { $0 != i }.map { rings[$0] } + blocked + placed
+            placed.append(tries.first { t in inner.contains(t) && !avoid.contains { $0.intersects(t.insetBy(dx: -2, dy: -1)) } } ?? tries[0])
+        }
+        return placed
+    }
+}
+
 extension Settings {
     /// The plan id of the listener; speakers use their device UID.
     static let listenerID = "listener"
@@ -79,6 +111,7 @@ struct RoomPlanView: View {
     @State private var drag: Drag?
     @GestureState private var gestureActive = false   // false again however a gesture ends, even cancelled
     @FocusState private var focus: String?
+    @State private var ringed: String?   // the marker the user focused: the window's automatic first focus draws no ring and selects nothing
     @State private var hover: String?
     @Environment(\.undoManager) private var undoManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -169,7 +202,13 @@ struct RoomPlanView: View {
 
     private func select(_ id: String) {
         selection = id == Settings.listenerID ? nil : id
+        ringed = id
         focus = id
+    }
+
+    /// True when the user moved the focus (Tab, or VoiceOver), false for the window's automatic first focus, which lands on the first marker.
+    private var userFocus: Bool {
+        NSWorkspace.shared.isVoiceOverEnabled || NSApp.currentEvent.map { $0.type == .keyDown && !$0.modifierFlags.contains(.command) } == true
     }
 
     /// While a marker is dragged it follows the pointer 1 : 1 and the sound follows it; on release it settles on the grid.
@@ -202,8 +241,12 @@ struct RoomPlanView: View {
 
     var body: some View {
         GeometryReader { geo in plan(in: geo.size) }
-            .onChange(of: focus) { _, id in if let id, id != Settings.listenerID { selection = id } }   // focus follows selection; the window's automatic first focus on the listener must not clear it
-            .onChange(of: focusRequest) { _, id in if let id { focus = id; focusRequest = nil } }
+            .onChange(of: focus) { _, id in   // focus follows selection (§5.3), but only the user's focus: the automatic first one must not select
+                guard let id, userFocus else { return }
+                ringed = id
+                if id != Settings.listenerID { selection = id }
+            }
+            .onChange(of: focusRequest) { _, id in if let id { ringed = id; focus = id; focusRequest = nil } }
             .onChange(of: gestureActive) { _, active in if !active { dragEnded() } }   // a cancelled drag still lands and registers its undo
     }
 
@@ -214,7 +257,7 @@ struct RoomPlanView: View {
         let high = contrast == .increased
         let roomW = CGFloat(s.roomWidth) * k, roomH = CGFloat(s.roomDepth) * k
         let listener = screen(s.spot(of: Settings.listenerID), size)
-        let effectsOn = s.upmixMode != 0 && !model.noSurroundBehind
+        let effectsOn = s.upmixMode != 0 && !model.noSurroundBehind && !rows.isEmpty
         return ZStack {
             Color.clear.contentShape(Rectangle()).onTapGesture { selection = nil; focus = nil }   // empty floor selects the room
             RoundedRectangle(cornerRadius: 4).fill(Style.surface)
@@ -241,19 +284,19 @@ struct RoomPlanView: View {
                     }
                     return p
                 }
+                // arcs meet 3 : 1 against the floor (ruled 2026-12-12): front at full accent, surround at 80 %; dashed still means off
                 let round = StrokeStyle(lineWidth: 4, lineCap: .round)
-                ctx.stroke(arc(-30, 30), with: .color(Color.accentColor.opacity(high ? 0.6 : 0.45)), style: round)
+                ctx.stroke(arc(-30, 30), with: .color(Color.accentColor), style: StrokeStyle(lineWidth: 5, lineCap: .round))
                 for (a, b) in [(-150.0, -90.0), (90.0, 150.0)] {
                     if effectsOn {
-                        ctx.stroke(arc(a, b), with: .color(Color.accentColor.opacity(high ? 0.4 : 0.25)), style: round)
+                        ctx.stroke(arc(a, b), with: .color(Color.accentColor.opacity(high ? 1 : 0.8)), style: round)
                     } else {
-                        ctx.stroke(arc(a, b), with: .color(Style.outline.opacity(0.6)),
-                                   style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [4, 4]))
+                        ctx.stroke(arc(a, b), with: .color(Style.outline), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [4, 4]))
                     }
                 }
                 // width bars: the line between a speaker's left and right sides, across its direction from the listener
                 for row in rows where row.connected {
-                    guard let sp = s.speakers[row.uid], sp.width > 0 else { continue }
+                    guard let sp = s.speakers[row.uid], CGFloat(sp.width) * k >= PlanLabels.ring + 16 else { continue }   // only a bar that shows 8 pt each side of the ring
                     let p = screen(PlanSpot(x: sp.x, y: sp.y), size)
                     var dx = p.x - listener.x, dy = p.y - listener.y
                     let len = hypot(dx, dy)
@@ -276,11 +319,14 @@ struct RoomPlanView: View {
                 }
                 Text("1 m").textStyle(.callout).foregroundStyle(Style.helper)
             }
-            .fixedSize().position(x: centre.x - roomW / 2 + (k + 40) / 2, y: centre.y + roomH / 2 + 46).accessibilityHidden(true)
+            .fixedSize().accessibilityHidden(true).allowsHitTesting(false)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)   // left edge of the room, 8 pt below it
+            .padding(.leading, centre.x - roomW / 2).padding(.top, centre.y + roomH / 2 + 8)
             if rows.isEmpty { emptyState.position(x: centre.x, y: centre.y - roomH / 4) }
             listenerMarker(size: size, at: listener)
             ForEach(rows) { puck($0, size: size) }
-            if let d = drag, d.id != Settings.listenerID, d.moved { readout(for: d.id, size: size) }
+            labels(rows, size: size, room: CGRect(x: centre.x - roomW / 2, y: centre.y - roomH / 2, width: roomW, height: roomH), listener: listener)
+            if let d = drag, d.id != Settings.listenerID, d.moved { readout(for: d.id, size: size).zIndex(4) }
         }
         .coordinateSpace(name: "plan")
         .frame(width: size.width, height: size.height)
@@ -313,6 +359,35 @@ struct RoomPlanView: View {
             .fixedSize()
             .position(x: min(max(at.x, 110), max(size.width - 110, 110)), y: max(at.y - 24 - 8 - 14, 14))
             .allowsHitTesting(false).accessibilityHidden(true)
+    }
+
+    // MARK: labels (one layer above every marker, so a name is never covered)
+
+    private func roleLine(_ r: SidebarRows.Row) -> String? {
+        compact || !s.running ? nil
+            : !r.connected ? "Not connected" : model.pausedByScene.contains(r.uid) ? model.speakerState(r.uid).words
+            : Problems.mainRole(model.roles[r.uid] ?? [], stereo: s.upmixMode == 0)
+    }
+
+    private func labels(_ rows: [SidebarRows.Row], size: CGSize, room: CGRect, listener: CGPoint) -> some View {
+        let lines = rows.map { ($0.name, roleLine($0)) }
+        let r = max(scale(size), 44)
+        let rects = PlanLabels.place(sizes: lines.map { PlanLabels.size(name: $0.0, role: $0.1, scale: model.settings.textScale) },
+                                     centres: rows.map { screen(PlanSpot(x: s.speakers[$0.uid]?.x ?? 0, y: s.speakers[$0.uid]?.y ?? 0), size) },
+                                     room: room, blocked: [CGRect(x: listener.x - 24, y: listener.y - 24, width: 48, height: 48),   // the listener,
+                                                           CGRect(x: listener.x - r / 2, y: listener.y - r - 3, width: r, height: r * 0.134 + 6)])    // and the front arc (±30° of radius r)
+        return ZStack {
+            ForEach(rows.indices, id: \.self) { i in
+                VStack(spacing: 0) {
+                    Text(lines[i].0).textStyle(.captionMedium).lineLimit(1).truncationMode(.middle)
+                    if let role = lines[i].1 { Text(role).textStyle(.caption).foregroundStyle(Style.helper).lineLimit(1) }
+                }
+                .shadow(color: Style.surface, radius: 1.5).shadow(color: Style.surface, radius: 1.5).shadow(color: Style.surface, radius: 1.5)   // a halo, so lines under the text do not strike through it
+                .frame(width: rects[i].width, height: rects[i].height)
+                .position(x: rects[i].midX, y: rects[i].midY)
+            }
+        }
+        .allowsHitTesting(false).accessibilityHidden(true).zIndex(3)
     }
 
     // MARK: markers
@@ -360,7 +435,7 @@ struct RoomPlanView: View {
             Text("You").textStyle(.captionSemibold)
         }
         .frame(width: 48, height: 48)
-        .overlay { if focus == id { Circle().stroke(Color.accentColor, lineWidth: 2).frame(width: 56, height: 56) } }
+        .overlay { if focus == id && ringed == id { Circle().stroke(Color.accentColor, lineWidth: 2).frame(width: 56, height: 56) } }
         .contentShape(Rectangle())
         .gesture(gesture(id, size))
         .focusable().focused($focus, equals: id).focusEffectDisabled()
@@ -371,6 +446,8 @@ struct RoomPlanView: View {
         .accessibilityLabel("You")
         .accessibilityValue(Problems.listenerText(x: at.x, y: at.y))
         .accessibilityHint("Drag or use arrow keys to move where you sit.")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { select(id) }
         .modifier(moveActions(id))
         .position(p)   // last: a positioned view fills the plan, so hover, help and hits must be set on the marker's own box first
         .zIndex(drag?.id == id ? 2 : 0.5)   // above unselected pucks (0), below a selected one (1)
@@ -387,13 +464,10 @@ struct RoomPlanView: View {
         let isDragging = drag?.id == uid
         let selected = selection == uid
         let place = Problems.whereText(dx: sp.x - s.listenerX, dy: sp.y - s.listenerY)
-        let roleLine: String? = compact || !s.running ? nil
-            : !r.connected ? "Not connected" : paused ? state.words
-            : Problems.mainRole(roles, stereo: stereo)
         let levelWord = model.playing.contains(uid) ? (level > 0 ? "playing" : "silent") : nil
         let at = screen(PlanSpot(x: sp.x, y: sp.y), size)
-        return PuckView(name: r.name, role: roleLine, transport: r.transport, connected: r.connected, selected: selected,
-                        focused: focus == uid, hovering: hover == uid, dragging: isDragging, paused: paused,
+        return PuckView(transport: r.transport, connected: r.connected, selected: selected,
+                        focused: focus == uid && ringed == uid, hovering: hover == uid, dragging: isDragging, paused: paused,
                         level: !compact && s.running && r.connected && !paused ? level : nil, warning: state.isWarning)
             .zIndex(isDragging ? 2 : selected ? 1 : 0)
             .gesture(gesture(uid, size))
@@ -412,7 +486,8 @@ struct RoomPlanView: View {
             .accessibilityLabel(r.name)
             .accessibilityValue(PlanEdit.puckValue(where: place, roles: roles, stereo: stereo, level: levelWord))
             .accessibilityHint("Drag or use arrow keys to move it. Press Delete to stop using it.")
-            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+            .accessibilityAction { select(uid) }
             .modifier(moveActions(uid))
             .accessibilityAction(named: "Show details") { select(uid); showDetails() }
             .accessibilityAction(named: "Stop using") { stopUsing(uid) }
@@ -420,10 +495,8 @@ struct RoomPlanView: View {
     }
 }
 
-/// One speaker marker (design §3.3.4): a 40 pt puck inside a 48 pt meter ring, with its name and role below.
+/// One speaker marker (design §3.3.4): a 40 pt puck inside a 48 pt meter ring. Its name and role are drawn by `labels`.
 private struct PuckView: View {
-    var name: String
-    var role: String?
     var transport: UInt32
     var connected: Bool
     var selected: Bool
@@ -463,15 +536,7 @@ private struct PuckView: View {
                 if focused { Circle().stroke(Color.accentColor, lineWidth: 2).frame(width: 56, height: 56) }
             }
             .frame(width: 48, height: 48)
-            .opacity(paused ? 0.4 : 1)
-            VStack(spacing: 0) {
-                Text(name).textStyle(.captionMedium).lineLimit(1).truncationMode(.middle)
-                if let role { Text(role).textStyle(.caption).foregroundStyle(Style.helper).lineLimit(1) }
-            }
-            .padding(.horizontal, 3)
-            .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: .windowBackgroundColor).opacity(0.85)))   // keeps walls and arcs from striking through the text
-            .frame(maxWidth: 120)
-            .padding(.top, 52)
+            .opacity(paused ? 0.55 : 1)   // 0.4 left the glyph under 3 : 1
         }
         .frame(width: RoomPlanView.puckBox.width, height: RoomPlanView.puckBox.height, alignment: .top)   // ring (48) plus the name line; the role line may hang below
         .contentShape(Path(RoomPlanView.puckHit(RoomPlanView.puckBox)))   // a dashed (disconnected) puck is hollow: clicks in its middle must still land

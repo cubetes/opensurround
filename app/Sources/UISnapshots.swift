@@ -256,7 +256,7 @@ enum UISnapshots {
                                 edits: [Edit] = []) -> Shot {
         Shot(number: n, screen: "popover", state: state, appearance: appearance, textSize: textSize, size: CGSize(width: 340, height: 0),
              titled: false, sample: { var s = sample(); for e in edits { e(&s) }; return s },
-             view: { AnyView(MenuPopover(model: $0, sourcesOpen: sourcesOpen)) })
+             view: { AnyView(MenuPopover(model: $0, sourcesOpen: sourcesOpen, screenHeight: 900)) })   // a fixed screen: the same picture on every Mac
     }
 
     private static func icons(_ n: Int, _ appearance: String) -> Shot {

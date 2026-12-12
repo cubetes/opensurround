@@ -52,14 +52,20 @@ struct MenuPopover: View {
     @State private var listNatural: CGFloat = 0
     @State private var listShown: CGFloat = 0
 
-    /// Design §3.2: the popover grows to 640 pt. Taller than that, the speaker list scrolls at the height left over; nil means no scroll.
-    static func scrollCap(total: CGFloat, listNatural: CGFloat, listShown: CGFloat, limit: CGFloat = 640) -> CGFloat? {
+    /// The popover grows with its content up to the screen's visible height minus 40 pt (design §3.2, ruled 2026-12-12). Taller than
+    /// that, the speaker list scrolls at the height left over: whole rows only, never fewer than 3. nil means no scroll.
+    static func scrollCap(total: CGFloat, listNatural: CGFloat, listShown: CGFloat, rows: Int, limit: CGFloat) -> CGFloat? {
         let rest = total - listShown
-        return rest + listNatural > limit ? max(limit - rest, 28) : nil
+        guard rest + listNatural > limit, rows > 0 else { return nil }
+        let row = listNatural / CGFloat(rows)
+        return max(((limit - rest) / row).rounded(.down), min(3, CGFloat(rows))) * row
     }
 
-    init(model: AppModel, sourcesOpen: Bool = false) {
+    private let screenHeight: CGFloat?   // snapshots only: a fixed screen, so the pictures are the same on every Mac
+
+    init(model: AppModel, sourcesOpen: Bool = false, screenHeight: CGFloat? = nil) {
         self.model = model
+        self.screenHeight = screenHeight
         _sourcesOpen = State(initialValue: sourcesOpen)
     }
 
@@ -91,7 +97,8 @@ struct MenuPopover: View {
         .textStyle(.body)
         .environment(\.textScale, model.settings.textScale)
         .background {
-            sceneShortcuts
+            SceneShortcuts(model: model)
+            Button("") { NSApp.terminate(nil) }.keyboardShortcut("q").frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)   // ⌘Q with the More menu closed
             WindowVisibility { model.watchLevels($0) }   // meters poll only while the popover is open
         }
     }
@@ -139,44 +146,27 @@ struct MenuPopover: View {
 
     // MARK: C, D: scene and volume
 
-    private var sceneBinding: Binding<Scene?> {
-        Binding(get: { model.settings.scene == .custom ? nil : model.settings.scene }, set: { if let scene = $0 { model.choose(scene) } })
-    }
-
     private var scenes: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Picker("Scene", selection: sceneBinding) {
-                ForEach(Scene.allCases.filter { $0 != .custom }, id: \.self) { Text($0.title).tag(Optional($0)) }
-            }
-            .pickerStyle(.segmented).labelsHidden().frame(maxWidth: .infinity)   // lean: the system control keeps its own width, centred; a full-width one needs an NSSegmentedControl wrapper
-            .controlSize(model.settings.textScale >= 1.4 ? .large : .regular)
-            .accessibilityLabel("Scene")
-            .accessibilityValue(model.settings.scene.title)
-            .accessibilityHint("Changes several sound settings at once.")
+        let scale = model.settings.textScale
+        return VStack(alignment: .leading, spacing: 8) {
+            ScenePicker(model: model).frame(maxWidth: .infinity)   // lean: the system control keeps its own width, centred; a full-width one needs an NSSegmentedControl wrapper
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Image(systemName: model.settings.scene.symbol).font(.system(size: 12)).accessibilityHidden(true)
+                Image(systemName: model.settings.scene.symbol).font(.system(size: 12 * scale)).accessibilityHidden(true)
                 Text(model.settings.scene.helper)
             }
             .textStyle(.callout).foregroundStyle(Style.helper)
             .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
-                Image(systemName: "speaker.fill").font(.system(size: 12)).accessibilityHidden(true)
+                Image(systemName: "speaker.fill").font(.system(size: 12 * scale)).accessibilityHidden(true)
                 Slider(value: $model.settings.master, in: 0...1)
                     .accessibilityLabel("Volume for all speakers")
                     .accessibilityValue("\(Int((model.settings.master * 100).rounded())) percent")
-                Image(systemName: "speaker.wave.3.fill").font(.system(size: 12)).accessibilityHidden(true)
+                Image(systemName: "speaker.wave.3.fill").font(.system(size: 12 * scale)).accessibilityHidden(true)
             }
             .foregroundStyle(Style.helper)
             .padding(.top, 4)
             .disabled(!model.settings.running)
         }
-    }
-
-    private var sceneShortcuts: some View {
-        ForEach(Array([Scene.film, .music, .game, .night].enumerated()), id: \.offset) { i, scene in
-            Button("") { model.choose(scene) }.keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .command)
-        }
-        .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
     }
 
     // MARK: E: what plays where
@@ -195,15 +185,11 @@ struct MenuPopover: View {
 
     private var rows: [Row] {
         let s = model.settings
-        return s.speakers.filter(\.value.enabled).map { uid, _ in
-            let device = model.devices.first { $0.uid == uid }
-            let paused = model.pausedByScene.contains(uid)
-            let state = model.speakerState(uid)
-            return Row(uid: uid, name: model.speakerName(uid), transport: device?.transport ?? 0, connected: device != nil, state: state,
-                       level: model.levels[uid] ?? 0, playing: model.playing.contains(uid),
-                       showsMeter: s.running && device != nil && !paused)
+        return SidebarRows.split(speakers: s.speakers, devices: model.devices).inRoom.map { r in   // the sidebar's own list, in its order
+            Row(uid: r.uid, name: r.name, transport: r.transport, connected: r.connected, state: model.speakerState(r.uid),
+                level: model.levels[r.uid] ?? 0, playing: model.playing.contains(r.uid),
+                showsMeter: s.running && r.connected && !model.pausedByScene.contains(r.uid))
         }
-        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
     private var speakers: some View {
@@ -213,7 +199,8 @@ struct MenuPopover: View {
                 .padding(.bottom, 4)
                 .accessibilityAddTraits(.isHeader)
             let list = rowList(rows).onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { listNatural = $0 }
-            if let cap = Self.scrollCap(total: total, listNatural: listNatural, listShown: listShown) {
+            let limit = (screenHeight ?? NSScreen.main?.visibleFrame.height ?? 800) - 40
+            if let cap = Self.scrollCap(total: total, listNatural: listNatural, listShown: listShown, rows: max(rows.count, 1), limit: limit) {
                 ScrollView { list }.frame(height: cap).onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { listShown = $0 }
             } else {
                 list.onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { listShown = $0 }
@@ -262,7 +249,7 @@ struct MenuPopover: View {
                     Text("Sound from")
                     Spacer()
                     Text(Problems.sourceText(chosenNames)).foregroundStyle(Style.helper).lineLimit(1)
-                    Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(Style.helper)
+                    Image(systemName: "chevron.right").font(.system(size: 11 * model.settings.textScale, weight: .semibold)).foregroundStyle(Style.helper)
                         .rotationEffect(.degrees(sourcesOpen ? 90 : 0))
                 }
                 .frame(minHeight: 28)
@@ -271,7 +258,7 @@ struct MenuPopover: View {
             .buttonStyle(.plain)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Sound from")
-            .accessibilityValue(Problems.sourceText(chosenNames))
+            .accessibilityValue(Problems.sourceText(chosenNames) + (sourcesOpen ? ", expanded" : ", collapsed"))
             .accessibilityHint("Choose which apps play through your speakers.")
             if sourcesOpen { chooser.transition(.opacity) }
         }
@@ -290,8 +277,9 @@ struct MenuPopover: View {
         return VStack(alignment: .leading, spacing: 0) {
             Button { model.settings.captureApps = [] } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold))
-                        .opacity(model.settings.captureApps.isEmpty ? 1 : 0).frame(width: 16)
+                    Image(systemName: model.settings.captureApps.isEmpty ? "largecircle.fill.circle" : "circle")   // a radio: the way back to everything
+                        .frame(width: 16).accessibilityHidden(true)
+                    Image(systemName: "laptopcomputer").frame(width: 16, height: 16).accessibilityHidden(true)
                     Text("Everything on this Mac")
                     Spacer()
                 }
@@ -334,7 +322,7 @@ struct MenuPopover: View {
     private func nowPlaying(_ p: AppModel.PlayerState) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                Image(systemName: "play.fill").font(.system(size: 12)).foregroundStyle(Style.helper).accessibilityHidden(true)
+                Image(systemName: "play.fill").font(.system(size: 12 * model.settings.textScale)).foregroundStyle(Style.helper).accessibilityHidden(true)
                 Text(p.fileName).lineLimit(1).truncationMode(.middle).help(p.fileName)
                 ChannelBadge(channels: p.channels)
                 Spacer(minLength: 0)
@@ -375,11 +363,10 @@ struct MenuPopover: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        if copied { Image(systemName: "checkmark") }
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")   // a glyph, so it reads as a button
                         Text(copied ? "Copied" : "Copy")
                     }
                     .frame(minHeight: 24)
-                    .contentTransition(.symbolEffect(.replace))
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Copy delay")
@@ -394,11 +381,11 @@ struct MenuPopover: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            Button { if model.openFile() { openWindow(id: "player") } } label: { Text("Play File…").hitTarget() }
+            Button { if model.openFile() { openWindow(id: "player") } } label: { Text("Play File…").textStyle(.body).hitTarget() }
                 .keyboardShortcut("o")
-                .accessibilityLabel("Play a file")
+                .accessibilityLabel("Play a file").accessibilityInputLabels(["Play File", "Play a file"])
                 .accessibilityHint("Opens a film or music file in Surround’s player.")
-            Button { openRoom() } label: { Text("Open Room…").hitTarget() }
+            Button { openRoom() } label: { Text("Open Room…").textStyle(.body).hitTarget() }
                 .keyboardShortcut("r")
                 .accessibilityLabel("Open Room window")
             Spacer()
@@ -416,7 +403,7 @@ struct MenuPopover: View {
                     openRoom()
                 }
                 Divider()
-                Button("Quit Surround") { NSApp.terminate(nil) }.keyboardShortcut("q")
+                Button("Quit Surround") { NSApp.terminate(nil) }   // ⌘Q lives on the hidden button in the popover's background
             } label: {
                 Image(systemName: "ellipsis.circle").frame(minWidth: 24, minHeight: 24)
             }
