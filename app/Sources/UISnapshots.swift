@@ -111,7 +111,7 @@ enum UISnapshots {
     static let longNight = AppModel.PlayerState(fileName: "The Long Night.mp4", sourceChannels: 6, channels: 6, hasVideo: true,
                                                 isPlaying: true, position: 12 * 60 + 4, duration: 3600 + 48 * 60 + 30)
     static let nightDrive = AppModel.PlayerState(fileName: "Night Drive.m4a", sourceChannels: 2, channels: 2, hasVideo: false,
-                                                 isPlaying: true, position: 42, duration: 3 * 60 + 58)
+                                                 isPlaying: true, position: 42, duration: 3 * 60 + 58, title: "Night Drive", artist: "Coastal Lights")
 
     // MARK: state variants (each says only what differs from the base)
 
@@ -213,6 +213,25 @@ enum UISnapshots {
         { s in s.calibrationOrder = order; s.lineUpOutcome = .failed(failure); s.showsMicHint = failure == .micNotAllowed }
     }
 
+    // MARK: set-up and player states
+
+    /// Only Dell is ticked: the Mac's own output, as set-up offers it.
+    private static func onlyDell(_ s: inout AppModel.SampleState) {
+        for uid in s.settings.speakers.keys where uid != "dell" { s.settings.speakers[uid]?.enabled = false }
+        s.playing = ["dell"]; s.levels = s.levels.filter { $0.key == "dell" }; s.roles = s.roles.filter { $0.key == "dell" }
+        s.dropoutsLastMinute = [:]; s.underruns = [:]
+    }
+
+    /// Sound arrives, but Onyx stays silent.
+    private static func onyxSilent(_ s: inout AppModel.SampleState) { s.levels["onyx"] = 0 }
+
+    private static func paused(_ s: inout AppModel.SampleState) { s.player?.isPlaying = false }
+
+    private static func unreadable(_ s: inout AppModel.SampleState) {
+        s.player = nil
+        s.openError = AppModel.OpenError(fileName: "Holiday.mkv", kind: .unreadable)
+    }
+
     // MARK: the table
 
     /// One picture: its place in the list, what it shows, how it is drawn.
@@ -261,7 +280,24 @@ enum UISnapshots {
              view: { AnyView(LineUpPanel(model: $0)) })
     }
 
-    /// Design §7.3, rows 01 to 35 so far.
+    /// The set-up flow at `step`, 760 × 620. `silentFor` says how long speakers have been silent (the clock is not running in a picture).
+    private static func setUp(_ n: Int, _ state: String, _ appearance: String, _ textSize: String = "std", step: SetUp.Step,
+                              silentFor: [String: Double] = [:], edits: [Edit] = []) -> Shot {
+        Shot(number: n, screen: "setup", state: state, appearance: appearance, textSize: textSize, size: Onboarding.size,
+             sample: { var s = sample(); s.settings.onboarded = false; for e in edits { e(&s) }; return s },
+             view: { AnyView(Onboarding(model: $0, step: step, silentFor: silentFor)) })
+    }
+
+    /// The Player window: video 960 × 600, sound only 420 × 520, and the error page 420 × 300.
+    private static func player(_ n: Int, _ state: String, _ appearance: String, _ textSize: String = "std", size: CGSize,
+                               edits: [Edit]) -> Shot {
+        Shot(number: n, screen: "player", state: state, appearance: appearance, textSize: textSize, size: size,
+             sample: { var s = sample(); for e in edits { e(&s) }; return s }, view: { AnyView(PlayerView(model: $0)) })
+    }
+
+    private static let videoSize = CGSize(width: 960, height: 600), audioSize = CGSize(width: 420, height: 520)
+
+    /// Design §7.3, rows 01 to 48.
     static let table: [Shot] = [
         icons(1, "light"),
         icons(2, "dark"),
@@ -298,6 +334,19 @@ enum UISnapshots {
         lineUp(33, "micblocked", "light", edits: [healthy, failed(.micNotAllowed)]),
         lineUp(34, "micdropped", "light", edits: [healthy, failed(.droppedAudio)]),
         lineUp(35, "results", "light", "largest", edits: [healthy, finished, onyxNotHeard]),
+        setUp(36, "1-welcome", "light", step: .welcome, edits: [healthy]),
+        setUp(37, "2-speakers", "light", step: .speakers, edits: [healthy, onlyDell]),
+        setUp(38, "3-place", "light", step: .place, edits: [healthy]),
+        setUp(39, "4-listen", "light", step: .listen, silentFor: ["onyx": 6], edits: [healthy, onyxSilent]),
+        setUp(40, "4-capture", "light", step: .listen, edits: [healthy, captureBlocked]),
+        setUp(41, "5-micblocked", "dark", step: .lineUp, edits: [healthy, failed(.micNotAllowed)]),
+        setUp(42, "6-done", "light", step: .done, edits: [healthy]),
+        setUp(43, "2-speakers", "dark", "largest", step: .speakers, edits: [healthy, onlyDell]),
+        player(44, "video", "light", size: videoSize, edits: [healthy, { $0.player = longNight }]),
+        player(45, "video", "dark", size: videoSize, edits: [healthy, { $0.player = longNight }, paused]),
+        player(46, "audio", "light", size: audioSize, edits: [healthy, { $0.player = nightDrive }]),
+        player(47, "error", "light", size: CGSize(width: 420, height: 300), edits: [healthy, unreadable]),
+        player(48, "audio", "dark", "largest", size: audioSize, edits: [healthy, { $0.player = nightDrive }]),
     ]
 
     /// The shot a `--show-ui` argument names: its number ("04"), its `screen-state` ("popover-on", the first), or its file name.

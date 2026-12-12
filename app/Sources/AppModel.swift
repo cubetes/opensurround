@@ -52,6 +52,7 @@ final class AppModel {
     private(set) var notHeard: Set<String> = []   // device UIDs the last calibration could not hear
     private(set) var noSurroundBehind = false     // running, and no speaker is behind the listener
     private(set) var player: PlayerState?          // the open file; nil = none
+    private(set) var openError: OpenError?         // the last file that could not be opened, for the Player window; nil = none
     private(set) var picture: AVPlayer?            // the open file's muted picture; nil for sound-only files
     private(set) var audibleApps: [AudibleApp] = []   // apps with an audio process now, for the chooser
     private(set) var playing: Set<String> = []        // device UIDs with a running output
@@ -188,6 +189,7 @@ final class AppModel {
         var syncCheck: SyncCheck?
         var syncFailure: CalibrationFailure?
         var player: PlayerState?
+        var openError: OpenError?
         var audibleApps: [AudibleApp] = []
     }
 
@@ -201,7 +203,7 @@ final class AppModel {
         noSurroundBehind = s.noSurroundBehind; roles = s.roles; lostDuringPlay = s.lostDuringPlay
         hasHeardSound = s.hasHeardSound; calibrating = s.calibrating; calibrationStatus = s.calibrationStatus
         calibrationPhase = s.calibrationPhase; calibrationOrder = s.calibrationOrder; lineUpOutcome = s.lineUpOutcome
-        checkingSync = s.checkingSync; syncCheck = s.syncCheck; syncFailure = s.syncFailure; player = s.player; audibleApps = s.audibleApps
+        checkingSync = s.checkingSync; syncCheck = s.syncCheck; syncFailure = s.syncFailure; player = s.player; openError = s.openError; audibleApps = s.audibleApps
     }
 
     /// Whether capture and outputs are live.
@@ -339,6 +341,17 @@ final class AppModel {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture")!)
     }
 
+    /// Makes macOS ask for permission to hear the Mac's sound, by starting capture on a throwaway engine for half a second
+    /// (the Mac's sound is muted meanwhile). macOS gives no answer to read; the set-up's listen step finds out.
+    // lean: not run on hardware; if no dialog appears, the first real start asks instead.
+    func askForCapture() async {
+        guard !isUnitTestHost, engine == nil else { return }   // a running engine has asked already
+        guard let t = try? SystemTap(), let e = engine_new(t.sampleRate) else { return }
+        if (try? t.start(engine: e)) != nil { try? await Task.sleep(for: .milliseconds(500)) }
+        t.stop()
+        engine_free(e)
+    }
+
     func openMicrophoneSettings() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
     }
@@ -366,7 +379,9 @@ final class AppModel {
         lineUpOutcome = nil
         syncCheck = nil   // it described the old line-up
         syncFailure = nil
-        guard await MicInput.allowed() else {
+        let allowed = await MicInput.allowed()
+        guard !Task.isCancelled else { return }
+        guard allowed else {
             calibrationStatus = Self.micHint
             showsMicHint = true
             lineUpOutcome = .failed(.micNotAllowed)
@@ -479,6 +494,7 @@ final class AppModel {
     /// The sheet closed: the next one starts at its first page. The sync result stays; the Room inspector shows it too.
     func lineUpSheetClosed() {
         guard !calibrating else { return }
+        calibrationTask?.cancel()   // closed while the first microphone question was open: do not start once it is answered
         lineUpOutcome = nil
         syncFailure = nil
     }
@@ -491,7 +507,9 @@ final class AppModel {
         syncCheck = nil
         syncFailure = nil
         showsMicHint = false
-        guard await MicInput.allowed() else { calibrationStatus = Self.micHint; showsMicHint = true; syncFailure = .micNotAllowed; return }
+        let allowed = await MicInput.allowed()
+        guard !Task.isCancelled else { return }   // the sheet closed while the microphone question was open
+        guard allowed else { calibrationStatus = Self.micHint; showsMicHint = true; syncFailure = .micNotAllowed; return }
         guard let mic = microphone else { calibrationStatus = "No microphone found."; syncFailure = .noMicrophone; return }
         guard self.engine == engine, !outputs.isEmpty else { return }
         let unmeasured = Self.notLinedUp(outputs.keys, in: settings)   // every playing speaker needs a measured delay
@@ -602,11 +620,33 @@ final class AppModel {
         var isPlaying: Bool       // what the user asked for; a starting file counts as playing
         var position: Double      // seconds of the file heard so far
         var duration: Double
+        var isStarting = false    // opened, not yet playing
+        var title: String?        // from the file's metadata; the views fall back to `fileName`
+        var artist: String?
+        var artwork: NSImage?
+    }
+
+    /// Why the last file would not open (design §3.6, Error).
+    struct OpenError: Equatable {
+        enum Kind: Equatable { case unreadable, protected, noSound }
+        var fileName: String
+        var kind: Kind
+
+        init(fileName: String, kind: Kind) { self.fileName = fileName; self.kind = kind }
+
+        init(fileName: String, error: FilePlayerError) {
+            self.fileName = fileName
+            switch error {
+            case .noAudioTrack: kind = .noSound
+            case .protected: kind = .protected
+            case .unreadable: kind = .unreadable
+            }
+        }
     }
 
     nonisolated static let readFailedMessage = "Surround stopped the file: part of it could not be read."
 
-    /// Asks for a film or music file and plays it. Returns whether one is opening, so the caller can show the Player window.
+    /// Asks for a film or music file and plays it. Returns whether the Player window has something to show (a file opening, or why it would not open).
     @discardableResult func openFile() -> Bool {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.movie, .audio]
@@ -627,17 +667,31 @@ final class AppModel {
             return false
         }
         let file: FilePlayer
+        openError = nil
         do { file = try FilePlayer(url: url, engineRate: engineRate) } catch {
+            if let failure = error as? FilePlayerError, player == nil {   // the Player window says why (a file already playing keeps playing)
+                openError = OpenError(fileName: url.lastPathComponent, error: failure)
+                return true
+            }
             message = error.localizedDescription
             return false
         }
         dropFile()
         pendingFile = file
-        player = PlayerState(fileName: url.lastPathComponent, sourceChannels: file.sourceChannels, channels: file.channels,
-                             hasVideo: file.hasVideo, isPlaying: true, position: 0, duration: file.duration)
+        let name = url.lastPathComponent
+        player = PlayerState(fileName: name, sourceChannels: file.sourceChannels, channels: file.channels,
+                             hasVideo: file.hasVideo, isPlaying: true, position: 0, duration: file.duration, isStarting: true)
         queueSwitch { await $0.startFile(file, url: url) }
+        Task { [weak self] in
+            let meta = await PlayerMetadata.load(url)
+            guard let self, player?.fileName == name else { return }   // the file was closed or replaced meanwhile
+            player?.title = meta.title; player?.artist = meta.artist; player?.artwork = meta.artwork
+        }
         return true
     }
+
+    /// The Player window closed or a new file was chosen: forget why the last one failed.
+    func clearOpenError() { openError = nil }
 
     /// Pause holds the picture where the sound stops; play starts a new run from there.
     func playPause() {
@@ -740,6 +794,7 @@ final class AppModel {
             Task { @MainActor in self?.fileEnded(file) }
         }
         syncPicture()
+        player?.isStarting = false
         watchPlayer()
     }
 

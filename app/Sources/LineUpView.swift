@@ -180,8 +180,10 @@ struct LineUpPanel: View {
     private var prepare: some View {
         VStack(alignment: .leading, spacing: 16) {
             title("Line Up Speakers")
-            Text("Surround plays a short sound from each speaker, one at a time, and listens with a microphone. Then it sets each speaker’s delay, loudness and tone.")
-                .fixedSize(horizontal: false, vertical: true)
+            if !embedded {   // the set-up step's own text says this
+                Text("Surround plays a short sound from each speaker, one at a time, and listens with a microphone. Then it sets each speaker’s delay, loudness and tone.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             micPicker
             tip("iphone", "For the best result, put your iPhone where you sit and choose it here.")
             tip("ear", "Keep the room quiet. It takes about \(LineUp.seconds(speakers: model.playing.count)) seconds. Music pauses while it runs.")

@@ -109,11 +109,11 @@ struct RoomPlanView: View {
         max(1, min((size.width - 2 * margin) / CGFloat(room.w), (size.height - 2 * margin) / CGFloat(room.d)))
     }
 
-    /// Metres (x right, y ahead) to a point in the view; the view's centre is the room's centre and screen y points down.
     /// The part of a puck's 120 x 72 box that takes clicks: the 48 pt column of ring and label, so the empty sides never hide a neighbour.
     nonisolated static func puckHit(_ box: CGSize) -> CGRect { CGRect(x: (box.width - 48) / 2, y: 0, width: 48, height: box.height) }
     nonisolated static let puckBox = CGSize(width: 120, height: 72)
 
+    /// Metres (x right, y ahead) to a point in the view; the view's centre is the room's centre and screen y points down.
     nonisolated static func screen(_ x: Float, _ y: Float, _ size: CGSize, room: (w: Float, d: Float)) -> CGPoint {
         let k = scale(size, room: room)
         return CGPoint(x: size.width / 2 + CGFloat(x) * k, y: size.height / 2 - CGFloat(y) * k)

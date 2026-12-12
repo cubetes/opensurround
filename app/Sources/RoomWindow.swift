@@ -10,6 +10,9 @@ final class RoomRouter {
 }
 
 extension AppModel {
+    /// Ticks or unticks a speaker (the sidebar and the set-up list).
+    func setUsed(_ uid: String, _ on: Bool) { settings.speakers[uid, default: SpeakerSettings()].enabled = on }
+
     /// A speaker's state in words, for its row and puck (design §3.2.3).
     func speakerState(_ uid: String) -> Problems.SpeakerState {
         let s = settings
@@ -97,11 +100,15 @@ struct RoomWindow: View {
 
     var body: some View {
         let scale = model.settings.textScale
-        Group {
-            if model.settings.onboarded { room } else { Onboarding(model: model) }
+        ZStack {
+            if model.settings.onboarded {
+                room.frame(minWidth: 900 + (scale - 1) * 480, minHeight: 600 + (scale - 1) * 100)   // 1092 × 640 at Largest
+                    .transition(.opacity)
+            } else {
+                Onboarding(model: model).transition(.opacity)
+            }
         }
         .animation(.easeInOut(duration: reduceMotion ? 0.2 : 0.3), value: model.settings.onboarded)
-        .frame(minWidth: 900 + (scale - 1) * 480, minHeight: 600 + (scale - 1) * 100)   // 1092 × 640 at Largest
         .textStyle(.body)
         .environment(\.textScale, scale)
         .onChange(of: router?.request, initial: true) { _, request in
@@ -266,7 +273,7 @@ struct RoomWindow: View {
         let detail = SidebarRows.detail(state, delayMs: delay)
         let canTick = SidebarRows.canTick(isOn: on, ticked: ticked)
         return HStack(spacing: 8) {
-            Toggle("Use \(r.name)", isOn: Binding(get: { on }, set: { setUsed(r.uid, $0) }))
+            Toggle("Use \(r.name)", isOn: Binding(get: { on }, set: { model.setUsed(r.uid, $0) }))
                 .toggleStyle(.checkbox).labelsHidden()
                 .disabled(!canTick)
                 .help(canTick ? "" : "Surround can play on up to 8 speakers. Untick one to add another.")
@@ -287,15 +294,11 @@ struct RoomWindow: View {
         .opacity(r.connected ? 1 : 0.6)
         .contextMenu {
             Button("Show Details") { selection = r.uid; inspectorShown = true }
-            if on { Button("Stop Using") { setUsed(r.uid, false) } }
+            if on { Button("Stop Using") { model.setUsed(r.uid, false) } }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(r.name)
         .accessibilityValue(on ? detail.replacingOccurrences(of: " · \(delay) ms", with: ", delay \(delay) milliseconds") : "Not in use")
         .accessibilityHint("Select to see its details.")
-    }
-
-    private func setUsed(_ uid: String, _ on: Bool) {
-        model.settings.speakers[uid, default: SpeakerSettings()].enabled = on
     }
 }

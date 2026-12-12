@@ -179,29 +179,31 @@ private struct SliderRow: View {
 
 // MARK: Room
 
+extension AppModel {
+    /// A room size field: kept to 1...20 m; shrinking the room pulls every marker back inside it.
+    func roomBinding(_ key: WritableKeyPath<Settings, Float>) -> Binding<Float> {
+        Binding(get: { self.settings[keyPath: key] }, set: { v in
+            var copy = self.settings
+            copy[keyPath: key] = v.isFinite ? min(max(v, 1), 20) : copy[keyPath: key]
+            copy.fitToRoom()
+            self.settings = copy
+        })
+    }
+}
+
 /// What is shown when nothing, or the listener, is selected (design §3.3.6).
 struct RoomInspector: View {
     @Bindable var model: AppModel
     var lineUp: () -> Void
 
-    /// A room size field: kept to 1...20 m; shrinking the room pulls every marker back inside it.
-    private func roomBinding(_ key: WritableKeyPath<Settings, Float>) -> Binding<Float> {
-        Binding(get: { model.settings[keyPath: key] }, set: { v in
-            var copy = model.settings
-            copy[keyPath: key] = v.isFinite ? min(max(v, 1), 20) : copy[keyPath: key]
-            copy.fitToRoom()
-            model.settings = copy
-        })
-    }
-
     private func sizeRow(_ name: String, _ key: WritableKeyPath<Settings, Float>) -> some View {
         LabeledContent(name) {
             HStack(spacing: 4) {
-                TextField(name, value: roomBinding(key), format: .number.precision(.fractionLength(0...1)))
+                TextField(name, value: model.roomBinding(key), format: .number.precision(.fractionLength(0...1)))
                     .labelsHidden().multilineTextAlignment(.trailing).frame(width: 56)
                     .accessibilityLabel("Room \(name.lowercased())")
                     .accessibilityValue(InspectorText.metresSpoken(model.settings[keyPath: key]))
-                Stepper("", value: roomBinding(key), in: 1...20, step: 0.5).labelsHidden()
+                Stepper("", value: model.roomBinding(key), in: 1...20, step: 0.5).labelsHidden()
                     .accessibilityLabel("Room \(name.lowercased()) steps")
                 Text("m").foregroundStyle(Style.helper).accessibilityHidden(true)
             }

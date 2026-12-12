@@ -1,69 +1,224 @@
 import AVFoundation
 import SwiftUI
 
-/// The open file: its picture (or name and channel badge), play/pause, stop and time. Closing the window stops it.
-struct PlayerView: View {
-    let model: AppModel
+/// A file's title, artist and artwork from its common metadata (design §3.6). Empty where the file has none.
+enum PlayerMetadata {
+    struct Info { var title: String?; var artist: String?; var artwork: NSImage? }
+
+    @MainActor static func load(_ url: URL) async -> Info {
+        let asset = AVURLAsset(url: url)
+        guard let items = try? await asset.load(.commonMetadata) else { return Info() }
+        func text(_ id: AVMetadataIdentifier) async -> String? {
+            guard let item = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: id).first,
+                  let value = try? await item.load(.stringValue), !value.isEmpty else { return nil }
+            return value
+        }
+        var artwork: NSImage?
+        if let item = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtwork).first,
+           let data = try? await item.load(.dataValue) { artwork = NSImage(data: data) }
+        return Info(title: await text(.commonIdentifierTitle), artist: await text(.commonIdentifierArtist), artwork: artwork)
+    }
+}
+
+/// "5.1" or "Stereo" in a capsule (design §3.6). One component for the popover's now-playing row and the Player window.
+struct ChannelBadge: View {
+    var channels: Int
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private var surround: Bool { channels == 6 }
 
     var body: some View {
+        Text(PlayerView.badgeWords(channels: channels)).textStyle(.captionSemibold)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .overlay(Capsule().strokeBorder(contrast == .increased ? Color.primary : Style.outline, lineWidth: contrast == .increased ? 2 : 1))
+            .fixedSize()
+            .help(PlayerView.badgeHelp(channels: channels))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Sound")
+            .accessibilityValue(surround ? "5.1 surround" : "Stereo")
+    }
+}
+
+/// The Player window (design §3.6): the open file's picture or album view with its controls, or why it would not open.
+/// Closing the window stops the file.
+struct PlayerView: View {
+    let model: AppModel
+    @Environment(\.dismissWindow) private var dismissWindow
+
+    var body: some View {
+        let scale = model.settings.textScale
         Group {
             if let p = model.player {
-                VStack(spacing: 0) {
-                    if p.hasVideo, let picture = model.picture {
-                        // lean: no subtitles; an AVPlayerItemLegibleOutput on the picture would attach here.
-                        PictureView(player: picture).frame(minWidth: 480, minHeight: 270)
-                    } else {
-                        VStack(spacing: 8) {
-                            Text(p.fileName).font(.title3).multilineTextAlignment(.center)
-                            badge(p)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding()
-                    }
-                    controls(p).padding(12)
-                }
+                if p.hasVideo { video(p) } else { album(p) }
+            } else if let e = model.openError {
+                failure(e)
             } else {
                 VStack(spacing: 8) {
                     Text("No file is playing.")
-                    Button("Open file…") { model.openFile() }
-                        .accessibilityLabel("Open a film or music file")
+                    Button("Open file…") { model.openFile() }.accessibilityLabel("Open a film or music file")
                 }
-                .padding()
+                .padding(24).frame(minWidth: 360, minHeight: 200)
             }
         }
-        .frame(minWidth: 360, minHeight: 200)
-        .navigationTitle(model.player?.fileName ?? "Player")
-        .onDisappear { model.stopFile() }
+        .textStyle(.body)
+        .environment(\.textScale, scale)
+        .background { shortcuts }
+        .navigationTitle(model.player?.fileName ?? model.openError?.fileName ?? "Player")
+        .onDisappear { model.stopFile(); model.clearOpenError() }
     }
 
-    private func controls(_ p: AppModel.PlayerState) -> some View {
-        HStack {
-            Button { model.playPause() } label: { Image(systemName: p.isPlaying ? "pause.fill" : "play.fill") }
-                .accessibilityLabel(p.isPlaying ? "Pause" : "Play")
-            Button { model.stopFile() } label: { Image(systemName: "stop.fill") }
-                .accessibilityLabel("Stop")
-            Text(Self.time(p.position)).monospacedDigit()
-                .accessibilityLabel("Elapsed \(Self.time(p.position))")
-            ProgressView(value: min(p.position, p.duration), total: max(p.duration, 0.001))
-                .accessibilityLabel("Position")
-            Text(Self.time(p.duration)).monospacedDigit()
-                .accessibilityLabel("Total \(Self.time(p.duration))")
-            badge(p)
+    /// Space plays and pauses from anywhere in the window, ⌘. stops, ⌘W closes (an `LSUIElement` app has no menu bar).
+    private var shortcuts: some View {
+        Group {
+            Button("") { if model.player != nil { model.playPause() } }.keyboardShortcut(.space, modifiers: [])
+            Button("") { model.stopFile() }.keyboardShortcut(".")
+            Button("") { dismissWindow(id: "player") }.keyboardShortcut("w")
         }
+        .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
     }
 
-    private func badge(_ p: AppModel.PlayerState) -> some View {
-        Text(p.channels == 6 ? "5.1" : "Stereo")
-            .font(.caption).bold()
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .overlay(Capsule().stroke(.secondary))
-            .accessibilityLabel(p.channels == 6 ? "5.1 surround" : "Stereo")
+    // MARK: video
+
+    private func video(_ p: AppModel.PlayerState) -> some View {
+        VStack(spacing: 0) {
+            Group {
+                if let picture = model.picture {
+                    // lean: no subtitles; an AVPlayerItemLegibleOutput on the picture would attach here.
+                    PictureView(player: picture)
+                } else {
+                    Color(white: 0.12)   // before the picture is made (and in snapshots): a dark frame
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityHidden(true)
+            HStack(spacing: 8) {
+                playButton(p)
+                stopButton
+                Text(elapsed(p)).textStyle(.callout).monospacedDigit().accessibilityHidden(true)
+                position(p)
+                Text(Self.time(p.duration)).textStyle(.callout).monospacedDigit().accessibilityHidden(true)
+                ChannelBadge(channels: p.channels)
+            }
+            .padding(.horizontal, 16).frame(height: 60).frame(maxWidth: .infinity)
+            .background(.bar)
+        }
+        .frame(minWidth: 640, idealWidth: 960, minHeight: 420, idealHeight: 600)
     }
+
+    // MARK: sound only
+
+    private func album(_ p: AppModel.PlayerState) -> some View {
+        VStack(spacing: 16) {
+            Group {
+                if let art = p.artwork {
+                    Image(nsImage: art).resizable().scaledToFill()
+                } else {
+                    ZStack {
+                        Color(nsColor: .quaternaryLabelColor)
+                        Image(systemName: "music.note").font(.system(size: 64)).foregroundStyle(Style.helper)
+                    }
+                }
+            }
+            .frame(width: 280, height: 280).clipShape(RoundedRectangle(cornerRadius: 12))
+            .accessibilityHidden(true)
+            VStack(spacing: 4) {
+                Text(p.title ?? p.fileName).textStyle(.title3).lineLimit(2).multilineTextAlignment(.center)
+                if let artist = p.artist { Text(artist).textStyle(.body).foregroundStyle(Style.helper).lineLimit(1) }
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 8) {
+                Text(elapsed(p)).textStyle(.callout).monospacedDigit().accessibilityHidden(true)
+                position(p)
+                Text(Self.time(p.duration)).textStyle(.callout).monospacedDigit().accessibilityHidden(true)
+            }
+            HStack(spacing: 16) {
+                playButton(p)
+                stopButton
+                ChannelBadge(channels: p.channels)
+            }
+        }
+        .padding(24)
+        .frame(width: 420, height: 520)
+    }
+
+    // MARK: parts
+
+    private func elapsed(_ p: AppModel.PlayerState) -> String { p.isStarting ? "Starting…" : Self.time(p.position) }
+
+    private func playButton(_ p: AppModel.PlayerState) -> some View {
+        Button { model.playPause() } label: {
+            Group {
+                if p.isStarting { ProgressView().controlSize(.small) } else { Image(systemName: p.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 17)) }
+            }
+            .frame(width: 32, height: 32).contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .disabled(p.isStarting)
+        .accessibilityLabel(p.isPlaying ? "Pause" : "Play")
+    }
+
+    private var stopButton: some View {
+        Button { model.stopFile() } label: { Image(systemName: "stop.fill").frame(width: 28, height: 28).contentShape(Rectangle()) }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Stop")
+    }
+
+    /// A progress bar, not a slider: jumping to a point does not exist yet.
+    private func position(_ p: AppModel.PlayerState) -> some View {
+        ProgressView(value: min(max(p.position, 0), p.duration), total: max(p.duration, 0.001))
+            .help("Jumping to a point isn’t available yet.")
+            .accessibilityLabel("Position")
+            .accessibilityValue(Self.positionSpoken(position: p.position, duration: p.duration))
+    }
+
+    private func failure(_ e: AppModel.OpenError) -> some View {
+        let copy = Self.errorCopy(e)
+        return VStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor).font(.system(size: 32)).accessibilityHidden(true)
+            Text(copy.title).textStyle(.title2).multilineTextAlignment(.center)
+            Text(copy.body).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            Button("Choose Another File…") { model.openFile() }.buttonStyle(.borderedProminent)
+        }
+        .frame(width: 360)
+        .accessibilityElement(children: .contain)
+        .frame(width: 420, height: 300)
+    }
+
+    // MARK: words (pure)
 
     /// m:ss under an hour, else h:mm:ss.
     static func time(_ seconds: Double) -> String {
         let s = seconds.isFinite ? max(Int(seconds), 0) : 0
         return s < 3600 ? String(format: "%d:%02d", s / 60, s % 60) : String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
+    }
+
+    /// "12 minutes 4 seconds": the parts that are not zero. `dropSeconds` leaves the seconds out of a long time.
+    static func spoken(_ seconds: Double, dropSeconds: Bool = false) -> String {
+        let s = seconds.isFinite ? max(Int(seconds), 0) : 0
+        let parts = [(s / 3600, "hour"), (s / 60 % 60, "minute"), (dropSeconds && s >= 3600 ? 0 : s % 60, "second")]
+            .filter { $0.0 > 0 }.map { "\($0.0) \($0.1)\($0.0 == 1 ? "" : "s")" }
+        return parts.isEmpty ? "0 seconds" : parts.joined(separator: " ")
+    }
+
+    /// The progress bar's VoiceOver value (design §5.6): "12 minutes 4 seconds of 1 hour 48 minutes".
+    static func positionSpoken(position: Double, duration: Double) -> String {
+        "\(spoken(position)) of \(spoken(duration, dropSeconds: true))"
+    }
+
+    static func badgeWords(channels: Int) -> String { channels == 6 ? "5.1" : "Stereo" }
+
+    static func badgeHelp(channels: Int) -> String {
+        channels == 6 ? "5.1: real surround from the file. Each sound comes from where the film-maker put it."
+                      : "Stereo: Surround spreads it using your Surround setting (3D, Ambience or Stereo)."
+    }
+
+    /// Title and body of the error page (design §3.6).
+    static func errorCopy(_ e: AppModel.OpenError) -> (title: String, body: String) {
+        switch e.kind {
+        case .unreadable: ("Can’t play “\(e.fileName)”", "macOS can’t open this kind of file. MP4, MOV and M4A files work. MKV files don’t yet.")
+        case .protected: ("“\(e.fileName)” is copy-protected", "Surround can’t play protected films or music.")
+        case .noSound: ("“\(e.fileName)” has no sound", "Choose a file with sound.")
+        }
     }
 }
 

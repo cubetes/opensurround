@@ -433,6 +433,8 @@ struct SurroundApp: App {
 
     @SceneBuilder private var playerWindow: some SwiftUI.Scene {
         Window("Player", id: "player") { PlayerView(model: model) }
+            .defaultSize(width: 960, height: 600)
+            .windowResizability(.contentSize)   // a film resizes from 640 × 420; a sound file is fixed at 420 × 520
             .defaultLaunchBehavior(.suppressed)
     }
 

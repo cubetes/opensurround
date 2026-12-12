@@ -332,20 +332,11 @@ struct MenuPopover: View {
     // MARK: file playing (design §3.2.4)
 
     private func nowPlaying(_ p: AppModel.PlayerState) -> some View {
-        let surround = p.channels == 6
-        return VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Image(systemName: "play.fill").font(.system(size: 12)).foregroundStyle(Style.helper).accessibilityHidden(true)
                 Text(p.fileName).lineLimit(1).truncationMode(.middle).help(p.fileName)
-                Text(surround ? "5.1" : "Stereo").textStyle(.captionSemibold)
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .overlay(Capsule().stroke(Style.outline, lineWidth: 1))
-                    .fixedSize()
-                    .help(surround ? "5.1: real surround from the file. Each sound comes from where the film-maker put it."
-                                   : "Stereo: Surround spreads it using your Surround setting (3D, Ambience or Stereo).")
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Sound")
-                    .accessibilityValue(surround ? "5.1 surround" : "Stereo")
+                ChannelBadge(channels: p.channels)
                 Spacer(minLength: 0)
                 Button { model.playPause() } label: {
                     Image(systemName: p.isPlaying ? "pause.fill" : "play.fill").frame(width: 24, height: 24).contentShape(Rectangle())
