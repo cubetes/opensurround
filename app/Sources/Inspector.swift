@@ -350,7 +350,9 @@ struct SpeakerInspector: View {
         let badge = InspectorText.delayBadge(measured: measured, moved: moved)
         let stutter = model.stuttering[uid]
         let toneKnown = sp.hasTone
-        let eq = s.matchTone ? sp.eqDb : SpeakerSettings.flatEq
+        let eq = sp.eqDb
+        let dropouts = InspectorText.dropouts(total: s.running && connected ? model.underruns[uid] : nil,
+                                              lastMinute: model.dropoutsLastMinute[uid] ?? 0, stuttering: stutter != nil)
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 8) {
                 DeviceGlyph(transport: device?.transport ?? 0, connected: connected, size: 24).frame(width: 28)
@@ -369,7 +371,8 @@ struct SpeakerInspector: View {
             .padding([.horizontal, .top], 16).padding(.bottom, 8)
             let mine = problems(for: uid)
             if let p = mine.first {
-                ProblemBanner(severity: p.severity, copy: model.copy(of: p, popover: false), compact: true,
+                let status = { var c = model.copy(of: p, popover: false); if p.severity == .info { c.button = nil }; return c }()   // info: no button here (§3.3.7)
+                ProblemBanner(severity: p.severity, copy: status, compact: true,
                               onButton: { onButton($0, p) }, onClose: nil)
                     .padding(.horizontal, 16).padding(.bottom, 8)
             }
@@ -411,7 +414,8 @@ struct SpeakerInspector: View {
                     HStack(alignment: .firstTextBaseline) {
                         Helper("If it sounds early or late, move this. Right plays it later.")
                         if sp.nudgeMs != 0 {
-                            Button("Reset") { field(\.nudgeMs).wrappedValue = 0 }.buttonStyle(.borderless)
+                            Button { field(\.nudgeMs).wrappedValue = 0 } label: { Text("Reset").frame(minHeight: 24).contentShape(Rectangle()) }
+                                .buttonStyle(.borderless)
                                 .accessibilityLabel("Reset fine-tune")
                         }
                     }
@@ -436,7 +440,7 @@ struct SpeakerInspector: View {
                     if toneKnown {
                         ToneBars(gains: eq, dimmed: !s.matchTone)
                             .accessibilityLabel("Tone match for \(name)")
-                            .accessibilityValue(ToneBars.spoken(eq))
+                            .accessibilityValue(s.matchTone ? ToneBars.spoken(eq) : "Tone matching is off.")
                         if !s.matchTone { Helper("Tone matching is off.") }
                         Helper("How much Surround turns each pitch down so this speaker sounds like the others. Longer bar = turned down more.")
                     } else {
@@ -445,9 +449,8 @@ struct SpeakerInspector: View {
                     }
                 }
                 Section("Dropouts") {
-                    Text(InspectorText.dropouts(total: s.running && connected ? model.underruns[uid] : nil,
-                                                lastMinute: model.dropoutsLastMinute[uid] ?? 0, stuttering: stutter != nil))
-                        .accessibilityLabel("Dropouts")
+                    Text(dropouts)
+                        .accessibilityLabel("Dropouts").accessibilityValue(dropouts)
                         .accessibilityHint("A dropout is a short gap in the sound.")
                     Helper("A dropout is a short gap in the sound.")
                 }

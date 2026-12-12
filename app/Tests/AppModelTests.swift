@@ -789,4 +789,22 @@ struct SceneModelTests {
         #expect(AppModel.noSpeakerText(ticked: ["bt", "dell"], present: ["bt", "dell"], paused: ["bt"]) == AppModel.noSpeakerMessage)
         #expect(AppModel.noSpeakerText(ticked: ["bt"], present: [], paused: []) == AppModel.disconnectedMessage)
     }
+
+    @Test func announcesAnErrorOrWarningOncePerAppearanceAndSaysWhoIsBack() {
+        typealias P = (id: String, severity: Severity, title: String)
+        let a: P = ("lost:a", .warning, "Dell disconnected"), info: P = ("moved:a", .info, "Moved")
+        let first = AppModel.problemAnnouncements(known: [], current: [a, info])
+        #expect(first.texts == ["Dell disconnected"] && first.known == ["lost:a"])   // info is never spoken
+        #expect(AppModel.problemAnnouncements(known: first.known, current: [a, info]).texts.isEmpty)   // a redraw says nothing
+        let gone = AppModel.problemAnnouncements(known: first.known, current: [])
+        #expect(AppModel.problemAnnouncements(known: gone.known, current: [a]).texts == ["Dell disconnected"])   // back again: spoken again
+        #expect(AppModel.backAnnouncements(before: ["x"], present: ["x", "bt", "other"], enabled: ["x", "bt"], name: { $0.uppercased() }) == ["BT is back"])
+    }
+
+    @Test func levelsAreStoredOnlyWhenTheyChange() {
+        let peaks: [String: Float] = ["a": 0.01]
+        let next = AppModel.changedLevels(peaks: peaks, current: [:])
+        #expect(next != nil)
+        #expect(AppModel.changedLevels(peaks: peaks, current: next!) == nil)
+    }
 }

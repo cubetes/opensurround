@@ -86,6 +86,9 @@ enum LineUp {
     /// Start needs Surround on with a speaker playing, and no file in the way.
     static func canStart(running: Bool, playing: Set<String>, refusal: String?) -> Bool { running && !playing.isEmpty && refusal == nil }
 
+    /// The sheet may close (Done, Esc) only while no line-up or sync check is making sound.
+    static func canDismiss(calibrating: Bool, checkingSync: Bool) -> Bool { !calibrating && !checkingSync }
+
     /// Spoken when the line-up ends (design §5.6).
     static func finishAnnouncement(heard: Int, total: Int) -> String { "\(resultsTitle(heard: heard, total: total)), \(heard) of \(total) speakers" }
 
@@ -119,7 +122,7 @@ struct LineUpPanel: View {
         .textStyle(.body)
         .environment(\.textScale, scale)
         .controlSize(scale >= 1.4 ? .large : .regular)
-        .interactiveDismissDisabled(model.calibrating)
+        .interactiveDismissDisabled(!LineUp.canDismiss(calibrating: model.calibrating, checkingSync: model.checkingSync))
         .onChange(of: step) { _, now in
             titleFocused = true
             switch now {
@@ -332,6 +335,7 @@ struct LineUpPanel: View {
                 Spacer()
                 Button("Line Up Again") { model.calibrate() }.disabled(model.checkingSync || !canStart)
                 Button("Done") { dismiss() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .disabled(!LineUp.canDismiss(calibrating: model.calibrating, checkingSync: model.checkingSync))
             case .stopped:
                 Spacer()
                 Button("Line Up Again") { model.calibrate() }.disabled(!canStart)

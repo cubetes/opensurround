@@ -177,4 +177,10 @@ struct LineUpTests {
         #expect(step(model(34)) == .failed(.droppedAudio))
         #expect(UISnapshots.shot(named: "35")?.textSize == "largest" && step(model(35)) == .results)
     }
+
+    @Test func theSheetCannotCloseWhileSomethingMakesSound() {
+        #expect(LineUp.canDismiss(calibrating: false, checkingSync: false))
+        #expect(!LineUp.canDismiss(calibrating: true, checkingSync: false))
+        #expect(!LineUp.canDismiss(calibrating: false, checkingSync: true))
+    }
 }

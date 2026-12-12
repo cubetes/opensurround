@@ -3,6 +3,7 @@ import AVFoundation
 import CoreAudio
 import Foundation
 import Observation
+import SwiftUI
 
 @MainActor @Observable
 final class AppModel {
@@ -127,6 +128,7 @@ final class AppModel {
     @ObservationIgnored private var pendingFile: FilePlayer?   // opened, waiting for the source switch
     @ObservationIgnored private var fileSource = false         // capture is off for a file (playing, starting or ending)
     @ObservationIgnored private var levelPeaks: [String: Float] = [:]   // held peaks behind `levels`
+    @ObservationIgnored private var announcedProblems: Set<String> = []   // error/warning ids already spoken while they stay
     @ObservationIgnored private var startFailure: String?   // the last speaker start error; shown as a problem while `message` still equals it
     @ObservationIgnored private var masterHeld = false         // a source switch holds master at 0
     @ObservationIgnored private var sourceSwitch: Task<Void, Never>?   // the last queued switch; they run one at a time
@@ -154,6 +156,7 @@ final class AppModel {
             }
         }
         apply()
+        trackProblems()
     }
 
     /// What a snapshot shows: every value the views read, set directly. See `UISnapshots`.
@@ -269,6 +272,43 @@ final class AppModel {
         apply()
     }
 
+    /// Design §5.6: an error or warning is announced once when it appears, and again only if it went away and came back.
+    nonisolated static func problemAnnouncements(known: Set<String>, current: [(id: String, severity: Severity, title: String)])
+        -> (texts: [String], known: Set<String>) {
+        let loud = current.filter { $0.severity != .info }
+        return (loud.filter { !known.contains($0.id) }.map(\.title), Set(loud.map(\.id)))
+    }
+
+    /// "<name> is back" for each ticked speaker that was not there and now is.
+    nonisolated static func backAnnouncements(before: Set<String>, present: Set<String>, enabled: Set<String>, name: (String) -> String) -> [String] {
+        present.subtracting(before).intersection(enabled).map(name).sorted().map { "\($0) is back" }
+    }
+
+    nonisolated static func announce(_ text: String) {
+        guard !isUnitTestHost else { return }
+        AccessibilityNotification.Announcement(text).post()
+    }
+
+    /// The meter positions to store, or nil when they match the stored ones (an unchanged write still redraws every view reading it).
+    nonisolated static func changedLevels(peaks: [String: Float], current: [String: Float]) -> [String: Float]? {
+        let next = peaks.mapValues(Problems.meterFraction)
+        return next == current ? nil : next
+    }
+
+    /// Watches `problems` for the lifetime of the model (not in tests or snapshots).
+    private func trackProblems() {
+        guard !isUnitTestHost else { return }
+        withObservationTracking { _ = problems } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                let r = Self.problemAnnouncements(known: self.announcedProblems, current: self.problems.map { ($0.id, $0.severity, self.copy(of: $0, popover: true).title) })
+                self.announcedProblems = r.known
+                for text in r.texts { Self.announce(text) }
+                self.trackProblems()
+            }
+        }
+    }
+
     /// The user closed an info banner, or a "disconnected" banner.
     func dismiss(_ problem: Problem) {
         if case .lost(let uid) = problem { dismissLost(uid) } else if problem.severity == .info { dismissedInfos.insert(problem.id) }
@@ -289,7 +329,7 @@ final class AppModel {
                 self.levelPeaks = self.outputs.mapValues {
                     Problems.held(peak: $0.context.lastBlockPeak, previous: self.levelPeaks[$0.device.uid] ?? 0)
                 }
-                self.levels = self.levelPeaks.mapValues(Problems.meterFraction)
+                if let next = Self.changedLevels(peaks: self.levelPeaks, current: self.levels) { self.levels = next }
             }
         }
     }
@@ -816,6 +856,7 @@ final class AppModel {
         let before = Set(devices.map(\.uid))
         devices = audio.outputs()
         let present = Set(devices.map(\.uid))
+        for text in Self.backAnnouncements(before: before, present: present, enabled: enabledUIDs(settings), name: speakerName) { Self.announce(text) }
         lostDuringPlay = Self.lost(previous: lostDuringPlay, running: Set(outputs.keys).intersection(before), present: present,
                                    enabled: enabledUIDs(settings))
         inputs = audio.inputs()

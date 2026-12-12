@@ -358,7 +358,6 @@ struct RoomPlanView: View {
         .frame(width: 48, height: 48)
         .overlay { if focus == id { Circle().stroke(Color.accentColor, lineWidth: 2).frame(width: 56, height: 56) } }
         .contentShape(Rectangle())
-        .position(p)
         .gesture(gesture(id, size))
         .focusable().focused($focus, equals: id).focusEffectDisabled()
         .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: [.down, .repeat], action: arrowKeys(id))
@@ -369,6 +368,7 @@ struct RoomPlanView: View {
         .accessibilityValue(Problems.listenerText(x: at.x, y: at.y))
         .accessibilityHint("Drag or use arrow keys to move where you sit.")
         .modifier(moveActions(id))
+        .position(p)   // last: a positioned view fills the plan, so hover, help and hits must be set on the marker's own box first
     }
 
     private func puck(_ r: SidebarRows.Row, size: CGSize) -> some View {
@@ -386,10 +386,10 @@ struct RoomPlanView: View {
             : !r.connected ? "Not connected" : paused ? state.words
             : Problems.mainRole(roles, stereo: stereo)
         let levelWord = model.playing.contains(uid) ? (level > 0 ? "playing" : "silent") : nil
+        let at = screen(PlanSpot(x: sp.x, y: sp.y), size)
         return PuckView(name: r.name, role: roleLine, transport: r.transport, connected: r.connected, selected: selected,
                         focused: focus == uid, hovering: hover == uid, dragging: isDragging, paused: paused,
                         level: !compact && s.running && r.connected && !paused ? level : nil, warning: state.isWarning)
-            .position(screen(PlanSpot(x: sp.x, y: sp.y), size))
             .zIndex(isDragging ? 2 : selected ? 1 : 0)
             .gesture(gesture(uid, size))
             .simultaneousGesture(TapGesture(count: 2).onEnded { select(uid); showDetails() })
@@ -411,6 +411,7 @@ struct RoomPlanView: View {
             .modifier(moveActions(uid))
             .accessibilityAction(named: "Show details") { select(uid); showDetails() }
             .accessibilityAction(named: "Stop using") { stopUsing(uid) }
+            .position(x: at.x, y: at.y + 12)   // last (see listenerMarker); +12 keeps the ring on the spot, the box is 24 taller than the ring
     }
 }
 
@@ -467,6 +468,7 @@ private struct PuckView: View {
             .frame(maxWidth: 120)
             .padding(.top, 52)
         }
-        .frame(width: 120, height: 48, alignment: .top)   // the labels hang below this frame
+        .frame(width: 120, height: 72, alignment: .top)   // ring (48) plus the name line; the role line may hang below
+        .contentShape(Rectangle())   // a dashed (disconnected) puck is hollow: clicks in its middle must still land
     }
 }

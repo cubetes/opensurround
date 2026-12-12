@@ -179,4 +179,12 @@ struct PopoverTests {
         #expect(apps.map(\.bundleID) == ["com.example.gone", "com.apple.Music", "com.apple.Safari", "com.spotify.client"])   // a name it cannot find is its id
         #expect(apps.first { $0.bundleID == "com.example.gone" }?.isRunning == false)
     }
+
+    @Test func theSpeakerListScrollsOnlyWhenThePopoverWouldPass640Points() {
+        #expect(MenuPopover.scrollCap(total: 500, listNatural: 224, listShown: 224) == nil)
+        #expect(MenuPopover.scrollCap(total: 640, listNatural: 224, listShown: 224) == nil)   // exactly the limit: no scroll
+        #expect(MenuPopover.scrollCap(total: 700, listNatural: 224, listShown: 224) == 164)
+        #expect(MenuPopover.scrollCap(total: 640, listNatural: 224, listShown: 164) == 164)   // stable once capped
+        #expect(MenuPopover.scrollCap(total: 900, listNatural: 224, listShown: 28) == 28)     // never shorter than a row
+    }
 }

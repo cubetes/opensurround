@@ -47,6 +47,16 @@ struct MenuPopover: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var sourcesOpen: Bool
     @State private var copied = false
+    // measured heights, for `scrollCap`
+    @State private var total: CGFloat = 0
+    @State private var listNatural: CGFloat = 0
+    @State private var listShown: CGFloat = 0
+
+    /// Design §3.2: the popover grows to 640 pt. Taller than that, the speaker list scrolls at the height left over; nil means no scroll.
+    static func scrollCap(total: CGFloat, listNatural: CGFloat, listShown: CGFloat, limit: CGFloat = 640) -> CGFloat? {
+        let rest = total - listShown
+        return rest + listNatural > limit ? max(limit - rest, 28) : nil
+    }
 
     init(model: AppModel, sourcesOpen: Bool = false) {
         self.model = model
@@ -77,6 +87,7 @@ struct MenuPopover: View {
         .animation(.easeOut(duration: reduceMotion ? 0.2 : 0.25), value: problem?.id)
         .padding(16)
         .frame(width: 340)
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { total = $0 }
         .textStyle(.body)
         .environment(\.textScale, model.settings.textScale)
         .background {
@@ -201,6 +212,17 @@ struct MenuPopover: View {
             Text(model.settings.running && !rows.isEmpty ? "Playing on" : "Speakers").textStyle(.sectionHeader).foregroundStyle(Style.helper)
                 .padding(.bottom, 4)
                 .accessibilityAddTraits(.isHeader)
+            let list = rowList(rows).onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { listNatural = $0 }
+            if let cap = Self.scrollCap(total: total, listNatural: listNatural, listShown: listShown) {
+                ScrollView { list }.frame(height: cap).onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { listShown = $0 }
+            } else {
+                list.onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { listShown = $0 }
+            }
+        }
+    }
+
+    private func rowList(_ rows: [Row]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
             if rows.isEmpty {
                 Text("No speakers chosen yet.").textStyle(.callout).foregroundStyle(Style.helper).frame(minHeight: 28, alignment: .leading)
             }
