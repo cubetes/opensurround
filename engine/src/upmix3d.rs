@@ -470,7 +470,8 @@ pub(crate) mod tests {
         let mut bed = vec![0.0; st.len() / 2 * BED];
         let before = ALLOCS.with(Cell::get);
         let mut at = 0;
-        for block in [1, 64, 480, 512, 4096, 7000] {
+        for (k, block) in [1, 64, 480, 512, 4096, 7000].into_iter().enumerate() {
+            u.set_synthesis(k != 3); // off for one block, then back on: the rebuild must not allocate either
             u.process(&st[2 * at..2 * (at + block)], 0.6, &mut bed[BED * at..BED * (at + block)]);
             at += block;
         }
