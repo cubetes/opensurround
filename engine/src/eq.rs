@@ -16,12 +16,12 @@ pub struct Eq {
     rate: f64,
     n: usize,                // active bands, packed first in `c`
     c: [[f64; 5]; EQ_BANDS], // b0 b1 b2 a1 a2, divided by a0
-    z: [[f64; 4]; EQ_BANDS], // per band: left z1 z2, right z1 z2
+    z: [[[f64; 2]; 2]; EQ_BANDS], // per band: z1 [left, right], z2 [left, right]
 }
 
 impl Eq {
     pub fn new(rate: f64) -> Eq {
-        Eq { rate, n: 0, c: [[0.0; 5]; EQ_BANDS], z: [[0.0; 4]; EQ_BANDS] }
+        Eq { rate, n: 0, c: [[0.0; 5]; EQ_BANDS], z: [[[0.0; 2]; 2]; EQ_BANDS] }
     }
 
     /// Each gain clamped −12…0 (NaN → 0). Bands at 0 dB or above 0.45·rate are left out, so a flat
@@ -42,25 +42,22 @@ impl Eq {
         if self.n == 0 {
             return;
         }
-        for v in stereo.iter_mut() {
-            *v = if v.abs() <= 1e6 { *v } else { 0.0 };
-        }
-        for (k, (c, z)) in self.c.iter().zip(self.z.iter_mut()).take(self.n).enumerate() {
-            let [b0, b1, b2, a1, a2] = *c;
-            let [mut l1, mut l2, mut r1, mut r2] = *z;
-            // A DC far below hearing enters the first band and passes them all (a peaking filter's gain
-            // at DC is 1), so decaying filter state never reaches the denormal range.
-            let dc = if k == 0 { 1e-20 } else { 0.0 };
-            for f in stereo.chunks_exact_mut(2) {
-                let (x, y) = (f[0] as f64 + dc, f[1] as f64 + dc);
-                let (ol, or) = (b0 * x + l1, b0 * y + r1);
-                l1 = b1 * x - a1 * ol + l2;
-                l2 = b2 * x - a2 * ol;
-                r1 = b1 * y - a1 * or + r2;
-                r2 = b2 * y - a2 * or;
-                (f[0], f[1]) = (ol as f32, or as f32);
+        let (c, z) = (&self.c[..self.n], &mut self.z[..self.n]);
+        // Frame by frame through every band: each band's recursion is a serial chain, and interleaving
+        // the bands lets them run side by side instead of one after another.
+        for f in stereo.chunks_exact_mut(2) {
+            let mut v = [f[0], f[1]].map(|v| if v.abs() <= 1e6 { v } else { 0.0 });
+            for (k, (&[b0, b1, b2, a1, a2], z)) in c.iter().zip(z.iter_mut()).enumerate() {
+                // A DC far below hearing enters the first band and passes them all (a peaking filter's
+                // gain at DC is 1), so decaying filter state never reaches the denormal range.
+                let dc = if k == 0 { 1e-20 } else { 0.0 };
+                let x = v.map(|v| v as f64 + dc);
+                let o: [f64; 2] = std::array::from_fn(|i| b0 * x[i] + z[0][i]);
+                z[0] = std::array::from_fn(|i| b1 * x[i] - a1 * o[i] + z[1][i]);
+                z[1] = std::array::from_fn(|i| b2 * x[i] - a2 * o[i]);
+                v = o.map(|o| o as f32);
             }
-            *z = [l1, l2, r1, r2];
+            (f[0], f[1]) = (v[0], v[1]);
         }
     }
 

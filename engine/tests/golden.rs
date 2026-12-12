@@ -4,7 +4,8 @@
 //! slow one), turns EQ, night and dialogue on and off, switches mode and back (once mid-fade),
 //! changes a delay and a matrix, and has a 150 ms starvation gap.
 //!
-//! `GOLDEN_BLESS=1` writes a missing reference; it never overwrites one.
+//! `GOLDEN_BLESS=1` writes a missing reference; it never overwrites one. `GOLDEN_DUMP=<dir>` also writes
+//! this build's output there, to compare two commits byte for byte.
 use engine::engine::{Engine, UpmixMode};
 use engine::eq::EQ_BANDS;
 use std::f64::consts::TAU;
@@ -161,6 +162,9 @@ fn decode(bytes: &[u8]) -> (Vec<f32>, Vec<f32>) {
 fn check(name: &str, mode: UpmixMode, other: UpmixMode) {
     let (a, b) = render(mode, other);
     let p = path(name);
+    if let Some(dir) = std::env::var_os("GOLDEN_DUMP") {
+        std::fs::write(PathBuf::from(dir).join(format!("{name}.f32")), encode(&a, &b)).unwrap(); // to compare two commits
+    }
     if std::env::var_os("GOLDEN_BLESS").is_some() && !p.exists() {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, encode(&a, &b)).unwrap();
