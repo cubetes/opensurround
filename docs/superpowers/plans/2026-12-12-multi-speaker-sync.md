@@ -441,7 +441,7 @@ void engine_set_upmix_mode(Engine*, uint32_t mode);   // 0 off, 1 ambience, 2 sp
 - `L' = L · sqrt(1 − s·(φ·c + (1−φ)·0.5))`, `R'` likewise (what stays in front: the panned primary plus half the ambience)
 - `Ls = s · sqrt((1−φ) · 0.5) · L`, `Rs = s · sqrt((1−φ) · 0.5) · R` (ambience from each side; naturally different from each other, so no added delay or polarity trick is needed)
 - LFE stays empty. Bins below 120 Hz are not steered: they stay in L and R unchanged (steering bass smears it).
-Negative real part of `Plr` (out-of-phase content) counts as ambient: use `φ = max(0, Re(Plr)) / sqrt(…)`.
+Negative real part of `Plr` (out-of-phase content) counts as ambient: use `φ = max(0, Re(Plr)) / sqrt(…)`. Then correct φ for panning, since a source present in one channel only is primary, not ambient: `φ ← min(1, sqrt(p² + (1 − p²)·φ²))` (amended 2026-12-12 after the first build measured a hard-left source half in the rears).
 
 - [ ] **Step 1: Failing tests** (48 kHz, results measured after 0.5 s of settling, energies summed over 1 s):
   - `fft_round_trip`; `fft_finds_a_sine_bin`.
