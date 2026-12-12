@@ -10,6 +10,7 @@ enum Launcher {
         }
         prepareHostClock()
         let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--play-file") { exit(playFile(args, at: i)) }
         if let i = args.firstIndex(of: "--run-seconds") {
             guard i + 1 < args.count, let seconds = Double(args[i + 1]), seconds > 0 else {
                 FileHandle.standardError.write(Data("usage: Surround --run-seconds N [--speaker <uid>]... [--nudge <uid>=<ms>]... [--volume <uid>=<0..1>]...\n".utf8))
@@ -138,6 +139,81 @@ enum Launcher {
         } catch {
             return fail(error.localizedDescription)
         }
+    }
+
+    /// Agent check: `--play-file <path> [--seconds N] [--plan] --speaker <uid>... [--volume <uid>=<0..1>]...` plays the
+    /// file's sound (no window, no picture) for N seconds or to its end and prints one JSON line with per-speaker
+    /// peaks for each second of the file. With `--plan` the speakers sit on the room plan's default circle (first at
+    /// front-left, then clockwise) and play its steered 5.1 mix. Exit 0, or 1 with a line on stderr.
+    private static func playFile(_ args: [String], at index: Int) -> Int32 {
+        func fail(_ text: String) -> Int32 {
+            FileHandle.standardError.write(Data("Surround: \(text)\n".utf8))
+            return 1
+        }
+        let uids = args.indices.dropLast().filter { args[$0] == "--speaker" }.map { args[$0 + 1] }
+        let seconds = args.firstIndex(of: "--seconds").map { $0 + 1 < args.count ? Double(args[$0 + 1]) ?? -1 : -1 }
+        guard index + 1 < args.count, !uids.isEmpty, seconds.map({ $0 > 0 && $0.isFinite }) ?? true, let volumes = pairs("--volume", in: args) else {
+            return fail("usage: Surround --play-file <path> [--seconds N] [--plan] --speaker <uid>... [--volume <uid>=<0..1>]...")
+        }
+        let devices = AudioDevices().outputs()
+        let rate = devices.first { $0.id == defaultOutputDevice() }?.sampleRate ?? 48000   // the rate the tap would deliver
+        let file: FilePlayer
+        do { file = try FilePlayer(url: URL(fileURLWithPath: args[index + 1]), engineRate: rate) } catch {
+            return fail(error.localizedDescription)
+        }
+        guard let engine = engine_new(rate) else { return fail("the engine rejected the rate \(rate) Hz.") }
+        engine_set_upmix_mode(engine, UInt32(Settings().upmixMode))
+        var outputs: [SpeakerOutput] = []
+        defer {   // feeder, then outputs, then the engine they use
+            file.stop()
+            for o in outputs { o.stop() }
+            engine_free(engine)
+        }
+        do {
+            for uid in uids {
+                guard let d = devices.first(where: { $0.uid == uid }) else { throw AudioError.deviceGone(uid) }
+                outputs.append(try startOutput(engine: engine, device: d))
+            }
+        } catch { return fail(error.localizedDescription) }
+        let volume = { (i: Int) in Float(volumes[outputs[i].device.uid] ?? 1) }
+        let matrices = args.contains("--plan") ? AppModel.steered(listenerX: 0, listenerY: 0, speakers: outputs.indices.map {
+            let p = AppModel.circlePosition(index: $0, count: outputs.count)
+            return AppModel.MixInput(x: p.x, y: p.y, width: 0.3, hasBass: false, volume: volume($0), trimDb: nil)
+        }).matrices : outputs.indices.map { AppModel.passThrough(volume: volume($0)) }
+        let mix = applyMixing(engine: engine, speakers: outputs.indices.map {
+            (slot: outputs[$0].slot, latencyMs: outputs[$0].device.reportedLatencyMs, nudgeMs: 0, matrix: matrices[$0])
+        })
+        let start = hostNanos(mach_absolute_time()) + FilePlayer.startLeadNs
+        let upmixMs = FilePlayer.pictureDelayMs(mixTotalMs: 0, channels: file.channels, upmixMode: Settings().upmixMode, rate: rate)
+        for (o, added) in zip(outputs, mix.addedMs) {   // each speaker plays second 0 at stamp + base + its added delay (+ 3D upmix)
+            o.context.peakOriginNs.store(start + UInt64(((engine_base_ms() + added + upmixMs) * 1e6).rounded()), ordering: .relaxed)
+        }
+        let done = DispatchSemaphore(value: 0)
+        let sources = onStopSignals { done.signal() }
+        file.play(engine: engine, startHostNs: start) { done.signal() }
+        let limit = seconds ?? .infinity
+        withExtendedLifetime(sources) {
+            while done.wait(timeout: .now() + 0.005) == .timedOut, file.positionSeconds < limit {
+                _ = CFRunLoopRunInMode(.defaultMode, 0, true)   // lets the signal handlers run
+            }
+        }
+        file.stop()   // N seconds pushed (to within a block or two); they play out now
+        Thread.sleep(forTimeInterval: (mix.totalMs + upmixMs + Double(FilePlayer.startLeadNs) / 1e6) / 1000)
+        let underruns = outputs.map { engine_underruns(engine, $0.slot) }   // before teardown adds its own
+        for o in outputs { o.stop() }
+        let played = min(Int(min(file.positionSeconds, limit).rounded(.up)), outputs.first?.context.peakSeconds ?? 0)
+        func r(_ v: Float) -> NSDecimalNumber { NSDecimalNumber(string: String(format: "%.4f", v)) }   // prints as 0.0125, not 0.012500000000000001
+        let report: [String: Any] = [
+            "sourceChannels": file.sourceChannels, "channels": file.channels, "duration": (file.duration * 1000).rounded() / 1000,
+            "stalls": file.stalls,
+            "speakers": zip(outputs, underruns).map { o, u in
+                ["uid": o.device.uid, "peakOut": r(o.context.stats.pointee.peak), "underruns": u,
+                 "peakPerSecond": (0..<played).map { r(o.context.secondPeaks[$0]) }] as [String: Any]
+            },
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) else { return fail("no report.") }
+        print(String(decoding: data, as: UTF8.self))
+        return file.failed ? fail(AppModel.readFailedMessage) : 0
     }
 
     /// Every `flag <uid>=<number>` pair; nil if one is malformed.
@@ -297,6 +373,10 @@ struct SurroundApp: App {
                     openWindow(id: "room")
                 }
                 .accessibilityLabel("Open room window")
+                Button("Open file…") {
+                    if model.openFile() { openWindow(id: "player") }
+                }
+                .accessibilityLabel("Play a film or music file")
                 Button("Quit") { NSApp.terminate(nil) }
                     .accessibilityLabel("Quit Surround")
             }
@@ -305,6 +385,12 @@ struct SurroundApp: App {
         }
         .menuBarExtraStyle(.window)
         roomWindow
+        playerWindow
+    }
+
+    @SceneBuilder private var playerWindow: some Scene {
+        Window("Player", id: "player") { PlayerView(model: model) }
+            .defaultLaunchBehavior(.suppressed)
     }
 
     // Unique window, never opened at launch; "Open room…" is the only way in.

@@ -1,5 +1,6 @@
 import CoreAudio
 import Foundation
+import Synchronization
 
 /// Plain fields written only by the output callback; read them after `stop()`.
 struct OutputStats {
@@ -12,20 +13,29 @@ final class OutputContext {
     let slot: UInt32
     let scratch = UnsafeMutablePointer<Float>.allocate(capacity: maxCallbackFrames * 2)
     let stats = UnsafeMutablePointer<OutputStats>.allocate(capacity: 1)
+    // lean: 64 one-second peaks for the headless file check; grow it if a check ever needs more than a minute.
+    let peakSeconds = 64
+    let secondPeaks: UnsafeMutablePointer<Float>   // written only by the callback; read after `stop()`
+    let peakOriginNs = Atomic<UInt64>(0)            // output host time of second 0; 0 = not tracking
+    let nsPerFrame: Double
 
-    init(engine: OpaquePointer, slot: UInt32) {
+    init(engine: OpaquePointer, slot: UInt32, rate: Double) {
         self.engine = engine
         self.slot = slot
+        nsPerFrame = rate > 0 ? 1e9 / rate : 0
         stats.initialize(to: OutputStats())
+        secondPeaks = .allocate(capacity: peakSeconds)
+        secondPeaks.initialize(repeating: 0, count: peakSeconds)
     }
 
     deinit {
         scratch.deallocate()
         stats.deallocate()
+        secondPeaks.deallocate()
     }
 }
 
-/// Output IOProc. Realtime: pointer work, one engine call, plain-field stores only.
+/// Output IOProc. Realtime: pointer work, one engine call, plain-field stores and one atomic load only.
 private func outputProc(_: AudioObjectID, _: UnsafePointer<AudioTimeStamp>, _: UnsafePointer<AudioBufferList>,
                         _: UnsafePointer<AudioTimeStamp>, outData: UnsafeMutablePointer<AudioBufferList>,
                         outTime: UnsafePointer<AudioTimeStamp>, client: UnsafeMutableRawPointer?) -> OSStatus {
@@ -42,15 +52,28 @@ private func outputProc(_: AudioObjectID, _: UnsafePointer<AudioTimeStamp>, _: U
     // Unretained: the owner holds a retain until the IOProc is stopped and destroyed.
     let ctx = Unmanaged<OutputContext>.fromOpaque(client).takeUnretainedValue()
     let s = ctx.scratch
-    engine_render(ctx.engine, ctx.slot, s, frames, hostNanos(outTime.pointee.mHostTime))
+    let outNs = hostNanos(outTime.pointee.mHostTime)
+    engine_render(ctx.engine, ctx.slot, s, frames, outNs)
 
-    var peak = ctx.stats.pointee.peak
+    var peak: Float = 0
     for i in 0..<(frames * 2) {
         let v = abs(s[i])
         if v > peak { peak = v }
     }
-    ctx.stats.pointee.peak = peak
+    if peak > ctx.stats.pointee.peak { ctx.stats.pointee.peak = peak }
     ctx.stats.pointee.callbacks += 1
+    let origin = ctx.peakOriginNs.load(ordering: .relaxed)
+    if origin != 0 {   // each frame into the second it plays in, so a block across a boundary does not blur two seconds
+        let from = Double(Int64(bitPattern: outNs &- origin))
+        for f in 0..<frames {
+            let t = from + Double(f) * ctx.nsPerFrame
+            guard t >= 0 else { continue }
+            let second = Int(t / 1e9)
+            guard second < ctx.peakSeconds else { break }
+            let v = max(abs(s[2 * f]), abs(s[2 * f + 1]))
+            if v > ctx.secondPeaks[second] { ctx.secondPeaks[second] = v }
+        }
+    }
 
     // Device channels in buffer order: 1 channel gets the average, else L, R, then zeros.
     var first = 0
@@ -92,7 +115,7 @@ final class SpeakerOutput: @unchecked Sendable {
         slot = UInt32(id)
         self.device = device
         self.engine = engine
-        context = OutputContext(engine: engine, slot: slot)
+        context = OutputContext(engine: engine, slot: slot, rate: device.sampleRate)
     }
 
     deinit { stop() }

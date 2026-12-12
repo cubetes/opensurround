@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import CoreAudio
 import Foundation
 import Observation
@@ -29,6 +30,8 @@ final class AppModel {
     private(set) var showsMicHint = false         // `calibrationStatus` is the microphone-permission hint
     private(set) var notHeard: Set<String> = []   // device UIDs the last calibration could not hear
     private(set) var noSurroundBehind = false     // running, and no speaker is behind the listener
+    private(set) var player: PlayerState?          // the open file; nil = none
+    private(set) var picture: AVPlayer?            // the open file's muted picture; nil for sound-only files
 
     static let noSpeakerMessage = "Tick at least one speaker in the room window."
     static let captureHint = "No sound is reaching Surround yet. Play something. If it stays silent, allow audio capture in System Settings."
@@ -47,6 +50,14 @@ final class AppModel {
     @ObservationIgnored private var failedStart: StartAttempt?   // inputs of the last failed start; nil = none
     @ObservationIgnored private var calibrationTask: Task<Void, Never>?
     @ObservationIgnored private var appliedUpmix: Int?   // last mode sent to this engine; nil = none yet
+    @ObservationIgnored private var filePlayer: FilePlayer?    // the file feeding the engine
+    @ObservationIgnored private var pendingFile: FilePlayer?   // opened, waiting for the source switch
+    @ObservationIgnored private var fileSource = false         // capture is off for a file (playing, starting or ending)
+    @ObservationIgnored private var masterHeld = false         // a source switch holds master at 0
+    @ObservationIgnored private var sourceSwitch: Task<Void, Never>?   // the last queued switch; they run one at a time
+    @ObservationIgnored private var playerWatch: Task<Void, Never>?
+    @ObservationIgnored private var mixTotalMs = 0.0           // base + the latest speaker, without upmix latency
+    @ObservationIgnored private var syncedPicture: (runStartNs: UInt64, delayMs: Double)?
 
     init() {
         devices = audio.outputs()
@@ -129,15 +140,21 @@ final class AppModel {
 
     /// Every exit path: capture back on, master up, then the normal mixing (delays, matrices) and any changes made meanwhile.
     private func finishCalibration(engine: OpaquePointer) {
-        if settings.running, let t = try? SystemTap() {
+        resumeCapture(engine: engine)
+        calibrating = false
+        devicesChanged()   // a missing or mismatched tap restarts everything here
+    }
+
+    /// Capture back on, only while running with at least one output (the tap mutes the Mac), then master up.
+    private func resumeCapture(engine: OpaquePointer) {
+        if settings.running, !outputs.isEmpty, let t = try? SystemTap() {
             if t.sampleRate == engineRate, (try? t.start(engine: engine)) != nil {
                 tap = t
                 watchSilence()
             } else { t.stop() }
         }
+        masterHeld = false
         engine_set_master(engine, Self.clampedVolume(settings.master))
-        calibrating = false
-        devicesChanged()   // a missing or mismatched tap restarts everything here
     }
 
     /// Heard speakers get their latency and trim; the others keep their old values.
@@ -147,6 +164,207 @@ final class AppModel {
             guard let ms = r.latencyMs else { notHeard.insert(r.uid); continue }
             settings.speakers[r.uid, default: SpeakerSettings()].measuredLatencyMs = ms
             if let t = trims[r.uid] { settings.speakers[r.uid, default: SpeakerSettings()].trimDb = t }
+        }
+    }
+
+    // MARK: file player
+
+    /// What the Player window shows of the open file.
+    struct PlayerState: Equatable {
+        var fileName: String
+        var sourceChannels: Int   // what the file has
+        var channels: Int         // 6 (5.1) or 2, as played
+        var hasVideo: Bool
+        var isPlaying: Bool       // what the user asked for; a starting file counts as playing
+        var position: Double      // seconds of the file heard so far
+        var duration: Double
+    }
+
+    nonisolated static let readFailedMessage = "Surround stopped the file: part of it could not be read."
+
+    /// Asks for a film or music file and plays it. Returns whether one is opening, so the caller can show the Player window.
+    @discardableResult func openFile() -> Bool {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.movie, .audio]
+        NSApp.activate()
+        guard panel.runModal() == .OK, let url = panel.url else { return false }
+        return open(url)
+    }
+
+    /// Plays `url` instead of the Mac's sound. Surround turns on first if it is off, as with its switch.
+    @discardableResult func open(_ url: URL) -> Bool {
+        guard !calibrating else { return false }
+        if !settings.running { settings.running = true }   // starts the ticked speakers, or sets the message
+        guard engine != nil, !outputs.isEmpty else {
+            if message == nil { message = Self.noSpeakerMessage }
+            return false
+        }
+        let file: FilePlayer
+        do { file = try FilePlayer(url: url, engineRate: engineRate) } catch {
+            message = error.localizedDescription
+            return false
+        }
+        dropFile()
+        pendingFile = file
+        player = PlayerState(fileName: url.lastPathComponent, sourceChannels: file.sourceChannels, channels: file.channels,
+                             hasVideo: file.hasVideo, isPlaying: true, position: 0, duration: file.duration)
+        queueSwitch { await $0.startFile(file, url: url) }
+        return true
+    }
+
+    /// Pause holds the picture where the sound stops; play starts a new run from there.
+    func playPause() {
+        guard let file = filePlayer, var p = player else { return }
+        p.isPlaying.toggle()
+        if p.isPlaying {
+            queueSwitch { await $0.resumeFile(file) }
+        } else {
+            file.pause()
+            p.position = min(file.positionSeconds, p.duration)
+            picture?.pause()
+            picture?.seek(to: CMTime(seconds: file.positionSeconds, preferredTimescale: 1_000_000_000), toleranceBefore: .zero,
+                          toleranceAfter: .zero)
+        }
+        player = p
+    }
+
+    /// Back to the Mac's sound.
+    func stopFile() {
+        guard player != nil || fileSource else { return }
+        dropFile()
+        queueSwitch { await $0.endFile() }
+    }
+
+    /// Source switches wait for each other, so a quick open–stop–open plays out in order.
+    private func queueSwitch(_ work: @escaping @MainActor (AppModel) async -> Void) {
+        let previous = sourceSwitch
+        sourceSwitch = Task { [weak self] in
+            await previous?.value
+            if let self { await work(self) }
+        }
+    }
+
+    /// The file's feeder and picture off at once; capture comes back in `endFile`.
+    private func dropFile() {
+        filePlayer?.stop()
+        filePlayer = nil
+        pendingFile = nil
+        picture?.pause()
+        picture = nil
+        player = nil
+        syncedPicture = nil
+        playerWatch?.cancel()
+        playerWatch = nil
+    }
+
+    /// Long enough for every block already pushed (up to the start lead ahead) to be heard and fade out, so the next
+    /// source's first block never cuts into sound still playing.
+    private var playOutMs: Double { (totalDelayMs ?? engine_base_ms()) + Double(FilePlayer.startLeadNs) / 1e6 }
+
+    private var pictureDelayMs: Double {
+        FilePlayer.pictureDelayMs(mixTotalMs: mixTotalMs, channels: filePlayer?.channels ?? 2, upmixMode: settings.upmixMode,
+                                  rate: engineRate)
+    }
+
+    private func startFile(_ file: FilePlayer, url: URL) async {
+        guard pendingFile === file, let engine, !outputs.isEmpty else { return }
+        if !fileSource {   // the Mac's sound: fade it down and stop capture
+            fileSource = true
+            masterHeld = true
+            engine_set_master(engine, 0)
+            silenceWatch?.cancel()
+            silenceWatch = nil
+            if showsCaptureHint { message = nil; showsCaptureHint = false }
+            try? await Task.sleep(for: .milliseconds(50))   // a few capture blocks carry the fade before capture stops
+            tap?.stop()
+            tap = nil
+        }
+        try? await Task.sleep(for: .milliseconds(Int(playOutMs.rounded())))
+        guard pendingFile === file else { return }   // stopped or replaced meanwhile
+        if file.hasVideo {
+            let p = AVPlayer(url: url)
+            p.isMuted = true
+            p.automaticallyWaitsToMinimizeStalling = false
+            picture = p
+            await preroll(p)
+        }
+        guard pendingFile === file, self.engine == engine, fileSource else { return }
+        pendingFile = nil
+        filePlayer = file   // from here play/pause works
+        masterHeld = false
+        engine_set_master(engine, Self.clampedVolume(settings.master))
+        file.play(engine: engine, startHostNs: hostNanos(mach_absolute_time()) + FilePlayer.startLeadNs) { [weak self] in
+            Task { @MainActor in self?.fileEnded(file) }
+        }
+        syncPicture()
+        watchPlayer()
+    }
+
+    private func resumeFile(_ file: FilePlayer) async {
+        if let picture { await preroll(picture) }
+        guard filePlayer === file, player?.isPlaying == true else { return }
+        file.resume(startHostNs: hostNanos(mach_absolute_time()) + FilePlayer.startLeadNs)
+        syncPicture()
+    }
+
+    /// End of file, or the reader failed: like stop, with a message for the failure.
+    private func fileEnded(_ file: FilePlayer) {
+        guard file === filePlayer else { return }
+        // lean: no playlist; the next file would be opened here.
+        dropFile()
+        queueSwitch { await $0.endFile(message: file.failed ? Self.readFailedMessage : nil) }
+    }
+
+    /// The file's last pushed sound plays out, then capture comes back with master faded down and up.
+    private func endFile(message text: String? = nil) async {
+        guard fileSource, let engine else { return }
+        try? await Task.sleep(for: .milliseconds(Int(playOutMs.rounded())))
+        guard fileSource, self.engine == engine, filePlayer == nil, pendingFile == nil else { return }
+        fileSource = false
+        masterHeld = true
+        engine_set_master(engine, 0)
+        resumeCapture(engine: engine)
+        if let text { message = text }
+        devicesChanged()   // a missing or mismatched tap restarts everything here
+    }
+
+    /// Waits (up to 2 s) for the picture to load, then pre-rolls it so the timed start is exact.
+    private func preroll(_ p: AVPlayer) async {
+        for _ in 0..<100 where p.currentItem?.status == .unknown {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        guard p.currentItem?.status == .readyToPlay else { return }
+        _ = await p.preroll(atRate: 1)
+    }
+
+    /// Starts, or re-times, the picture so each frame shows when its sound is heard.
+    private func syncPicture() {
+        guard let file = filePlayer, file.isPlaying else { return }
+        let run = file.run, delay = pictureDelayMs
+        syncedPicture = (run.startHostNs, delay)
+        guard let picture else { return }
+        let start = FilePlayer.pictureStart(nowNs: hostNanos(mach_absolute_time()) + Calibrator.second / 20,
+                                            runStartNs: run.startHostNs, runPosition: run.positionSeconds, delayMs: delay)
+        picture.setRate(1, time: CMTime(seconds: start.seconds, preferredTimescale: 1_000_000_000),
+                        atHostTime: FilePlayer.hostTime(ns: start.hostNs))
+    }
+
+    /// 4 Hz: the position heard, and a picture re-sync after a stall (new run) or a delay change (speaker added, nudge).
+    private func watchPlayer() {
+        playerWatch?.cancel()
+        playerWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let self, !Task.isCancelled, let file = self.filePlayer, var p = self.player else { return }
+                let run = file.run, delay = self.pictureDelayMs
+                if file.isPlaying, self.syncedPicture.map({ $0.runStartNs != run.startHostNs || $0.delayMs != delay }) ?? true {
+                    self.syncPicture()
+                }
+                let heard = FilePlayer.pictureStart(nowNs: hostNanos(mach_absolute_time()), runStartNs: run.startHostNs,
+                                                    runPosition: run.positionSeconds, delayMs: delay).seconds
+                p.position = min(file.isPlaying ? min(heard, file.positionSeconds) : file.positionSeconds, p.duration)
+                self.player = p
+            }
         }
     }
 
@@ -183,7 +401,8 @@ final class AppModel {
         inputs = audio.inputs()
         placeNewSpeakers()   // a speaker that appears later (replug) gets its spot too
         guard !calibrating else { return }   // the run checks its own devices; its end calls this again
-        if engine != nil, tap?.sampleRate != engineRate || defaultOutputDevice() != defaultOutput { stopAll() }
+        // While a file plays capture is off on purpose; its end calls this again.
+        if engine != nil, !fileSource, tap?.sampleRate != engineRate || defaultOutputDevice() != defaultOutput { stopAll() }
         apply()
     }
 
@@ -270,6 +489,9 @@ final class AppModel {
         totalDelayMs = nil
         noSurroundBehind = false
         appliedUpmix = nil
+        dropFile()   // before the engine goes: after stop() the feeder never pushes again
+        fileSource = false
+        masterHeld = false
         tap?.stop()
         tap = nil
         for output in outputs.values { output.stop() }
@@ -339,11 +561,12 @@ final class AppModel {
             engine_set_upmix_mode(engine, UInt32(settings.upmixMode))
             appliedUpmix = settings.upmixMode
         }
-        engine_set_master(engine, Self.clampedVolume(settings.master))
+        engine_set_master(engine, masterHeld ? 0 : Self.clampedVolume(settings.master))
         // Surround (or 3D strength) is off when nothing is behind the listener.
         engine_set_surround_level(engine, mix.behind ? Self.clampedVolume(settings.surroundLevel) : 0)
         noSurroundBehind = !mix.behind
         totalDelayMs = result.totalMs + Self.upmixLatencyMs(mode: settings.upmixMode, rate: engineRate)
+        mixTotalMs = result.totalMs   // the picture follows a change within a poll (watchPlayer)
     }
 
     /// Gives each ticked, present speaker that was never placed its spot on the default circle, and a bass default by name.
