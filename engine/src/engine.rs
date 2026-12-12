@@ -1161,6 +1161,26 @@ mod tests {
     }
 
     #[test]
+    fn rapid_eq_changes_do_not_click() {
+        let mut s = sim(&[(48e3, 48e3, 0.0)]);
+        let mut src = stereo(sine(1000.0, 0.5));
+        s.run(1000.0, &mut src);
+        let curve = |k: usize| -> [f32; EQ_BANDS] { std::array::from_fn(|b| -(((k * 3 + b * 5) % 13) as f32)) };
+        for k in 0..20 {
+            s.e.set_eq(0, &curve(k)); // 1 ms apart: most land inside one render block or one cross-fade
+            s.run(1001.0 + k as f64, &mut src);
+        }
+        s.run(2000.0, &mut src);
+        let d = &s.devs[0];
+        let want = 0.5 * 10f64.powf(crate::eq::response_db(&curve(19))[5] as f64 / 20.0);
+        let tail = peak(d.left().skip(d.rec.len() / 2 - 14_400)) as f64;
+        let step = max_step(d.left());
+        eprintln!("rapid eq: tail {tail}, last curve wants {want}; step {step} vs bound {}", 1.5 * sine_step(1000.0, 0.5));
+        assert!((tail / want - 1.0).abs() < 0.02, "ended at {tail}, the last curve gives {want}");
+        assert!(step <= 1.5 * sine_step(1000.0, 0.5), "step {step}");
+    }
+
+    #[test]
     fn eq_keeps_alignment() {
         let mut s = sim(&[(48e3, 48e3, 0.0), (48e3, 48e3, 3.3)]);
         s.e.set_delay_ms(1, 100.0);

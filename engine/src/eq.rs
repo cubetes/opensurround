@@ -84,6 +84,7 @@ impl Eq {
 
 /// The level in dB of the whole cascade at each band centre for these gains, at 48 kHz: what the
 /// overlapping bands really do. Control thread.
+// lean: gain model evaluated at 48 kHz; pass the device rate if 44.1 kHz devices show > 1 dB error at 16 kHz
 pub(crate) fn response_db(gains: &[f32; EQ_BANDS]) -> [f32; EQ_BANDS] {
     let mut eq = Eq::new(48000.0);
     eq.set_gains_db(gains);

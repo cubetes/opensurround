@@ -241,6 +241,7 @@ pub unsafe extern "C" fn engine_match_gains(
     valid: *const u8,
     speakers: u32,
     out_gains: *mut f32,
+    out_level_db: *mut f32,
     out_loss_db: *mut f32,
 ) {
     if speakers as usize > MAX_SPEAKERS {
@@ -253,12 +254,15 @@ pub unsafe extern "C" fn engine_match_gains(
             .zip(v.chunks_exact(EQ_BANDS))
             .map(|(d, v)| std::array::from_fn(|b| (v[b] != 0).then_some(d[b])))
             .collect();
-        let (gains, loss) = calib::match_gains(&resp);
-        for (o, g) in o.chunks_exact_mut(EQ_BANDS).zip(gains) {
-            o.copy_from_slice(&g);
+        let m = calib::match_gains(&resp);
+        for (o, t) in o.chunks_exact_mut(EQ_BANDS).zip(&m) {
+            o.copy_from_slice(&t.gains_db);
+        }
+        if let Some(l) = output(out_level_db, speakers as usize) {
+            l.iter_mut().zip(&m).for_each(|(l, t)| *l = t.level_db);
         }
         if let Some(l) = output(out_loss_db, speakers as usize) {
-            l.copy_from_slice(&loss);
+            l.iter_mut().zip(&m).for_each(|(l, t)| *l = t.loss_db);
         }
     }
 }
@@ -534,6 +538,8 @@ mod tests {
         let mut rec = vec![0f32; 4800];
         rec.extend(sw.iter().map(|v| v * 0.5));
         rec.extend(vec![0f32; 4800]);
+        // A faint room: band_response needs some noise before the sweep.
+        rec.iter_mut().enumerate().for_each(|(i, v)| *v += 1e-4 * ((i * 7919 % 1000) as f32 / 500.0 - 1.0));
         let (mut db, mut ok) = ([7f32; EQ_BANDS], [7u8; EQ_BANDS]);
         let n = engine_band_response(rec.as_ptr(), rec.len() as u32, 48000.0, 4800.0, db.as_mut_ptr(), ok.as_mut_ptr());
         let want = crate::calib::band_response(&rec, 48000.0, 4800.0);
@@ -555,23 +561,26 @@ mod tests {
 
         let levels = [[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0], [-1.0, 0.0, 1.0, -2.0, 3.0, -4.0, 5.0, 0.0, 0.0, 0.0]];
         let valid = [[1u8; EQ_BANDS], [0, 0, 1, 1, 1, 1, 1, 1, 1, 0]];
-        let (mut out, mut loss) = ([[7f32; EQ_BANDS]; 2], [7f32; 2]);
+        let (mut out, mut level, mut loss) = ([[7f32; EQ_BANDS]; 2], [7f32; 2], [7f32; 2]);
         let (lp, vp) = (levels.as_flattened().as_ptr(), valid.as_flattened().as_ptr());
-        engine_match_gains(lp, vp, 2, out.as_flattened_mut().as_mut_ptr(), loss.as_mut_ptr());
+        engine_match_gains(lp, vp, 2, out.as_flattened_mut().as_mut_ptr(), level.as_mut_ptr(), loss.as_mut_ptr());
         let resp: Vec<[Option<f32>; EQ_BANDS]> =
             (0..2).map(|s| std::array::from_fn(|b| (valid[s][b] != 0).then_some(levels[s][b]))).collect();
-        assert_eq!((out.to_vec(), loss.to_vec()), crate::calib::match_gains(&resp));
+        let want = crate::calib::match_gains(&resp);
+        for s in 0..2 {
+            assert_eq!((out[s], level[s], loss[s]), (want[s].gains_db, want[s].level_db, want[s].loss_db), "speaker {s}");
+        }
         let mut again = [[7f32; EQ_BANDS]; 2];
-        engine_match_gains(lp, vp, 2, again.as_flattened_mut().as_mut_ptr(), null_mut()); // loss not wanted
+        engine_match_gains(lp, vp, 2, again.as_flattened_mut().as_mut_ptr(), null_mut(), null_mut()); // neither wanted
         assert_eq!(again, out);
         let (mut out, mut lo) = ([7f32; 9 * EQ_BANDS], [7f32; 9]);
         let (d, v) = ([0f32; 9 * EQ_BANDS], [1u8; 9 * EQ_BANDS]);
-        engine_match_gains(d.as_ptr(), v.as_ptr(), 9, out.as_mut_ptr(), lo.as_mut_ptr()); // more than 8 speakers
-        engine_match_gains(d.as_ptr(), v.as_ptr(), 0, out.as_mut_ptr(), lo.as_mut_ptr());
-        engine_match_gains(null(), v.as_ptr(), 2, out.as_mut_ptr(), lo.as_mut_ptr());
-        engine_match_gains(d.as_ptr(), null(), 2, out.as_mut_ptr(), lo.as_mut_ptr());
-        engine_match_gains(d.as_ptr(), v.as_ptr(), 2, null_mut(), lo.as_mut_ptr());
-        engine_match_gains(d.as_ptr(), v.as_ptr(), u32::MAX, out.as_mut_ptr(), lo.as_mut_ptr());
+        engine_match_gains(d.as_ptr(), v.as_ptr(), 9, out.as_mut_ptr(), lo.as_mut_ptr(), lo.as_mut_ptr()); // more than 8 speakers
+        engine_match_gains(d.as_ptr(), v.as_ptr(), 0, out.as_mut_ptr(), lo.as_mut_ptr(), lo.as_mut_ptr());
+        engine_match_gains(null(), v.as_ptr(), 2, out.as_mut_ptr(), lo.as_mut_ptr(), lo.as_mut_ptr());
+        engine_match_gains(d.as_ptr(), null(), 2, out.as_mut_ptr(), lo.as_mut_ptr(), lo.as_mut_ptr());
+        engine_match_gains(d.as_ptr(), v.as_ptr(), 2, null_mut(), lo.as_mut_ptr(), lo.as_mut_ptr());
+        engine_match_gains(d.as_ptr(), v.as_ptr(), u32::MAX, out.as_mut_ptr(), lo.as_mut_ptr(), lo.as_mut_ptr());
         assert!(out.iter().chain(&lo).all(|v| *v == 7.0), "nothing written");
         }
     }

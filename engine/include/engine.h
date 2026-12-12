@@ -70,16 +70,21 @@ void     engine_trims_db(const float* level_db, size_t count, float* out_trim_db
 // control. Per band (the 10 of engine_set_eq), the level in dB of the recorded sweep relative to the
 // reference sweep at `rate`, the sweep starting `delay_samples` into `rec` (from engine_measure).
 // valid10[b] = 0 where the band was not measured: outside the sweep (63 Hz..16 kHz at 48 kHz; never 31.5 Hz),
-// above 0.45 x rate, or less than 10 dB above the noise before the sweep. Returns the number of
+// above 0.45 x rate, or less than 10 dB above the noise before the sweep. All are 0 when `rec` holds
+// under 60 ms before the sweep, or only digital silence there (no noise floor to check). Returns the number of
 // valid bands; 0 and nothing written for a NULL pointer or n = 0.
 uint32_t engine_band_response(const float* rec, uint32_t n, double rate, double delay_samples,
                               float* out_db10, uint8_t* valid10);
 // control. db and valid: speakers x 10, as engine_band_response gives them. Writes speakers x 10 cut-only
-// gains (-12..0 dB) for engine_set_eq, corrected for how the bands overlap. out_loss_db (speakers floats,
-// may be NULL) gets each speaker's mean real cut over its measured bands (<= 0): add it to that speaker's
-// level before engine_trims_db. Nothing written for a NULL db/valid/out_gains, 0 or more than 8 speakers.
+// gains (-12..0 dB) for engine_set_eq, corrected for how the bands overlap. A band more than 6 dB below the
+// speaker's own 250 Hz..4 kHz level counts as one it cannot play (gain 0, not in the common target).
+// out_level_db: per speaker, its mean level over the bands it plays among 250 Hz..4 kHz (NaN if fewer than 2).
+// out_loss_db: per speaker, the mean real cut of its gains over those same bands (<= 0).
+// Level for engine_trims_db: level_db + loss_db with tone matching on, level_db with it off; where level_db
+// is NaN, use engine_measure's level instead. Either of the last two pointers may be NULL. Nothing is
+// written for a NULL db, valid or out_gains, 0 speakers, or more than 8.
 void     engine_match_gains(const float* db, const uint8_t* valid, uint32_t speakers, float* out_gains,
-                            float* out_loss_db);
+                            float* out_level_db, float* out_loss_db);
 
 #ifdef __cplusplus
 }
