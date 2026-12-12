@@ -10,6 +10,7 @@ pub(crate) const EQ_WORDS: usize = 1 + EQ_BANDS * 5;
 
 /// Cascade of EQ_BANDS biquads × 2 channels, transposed direct form II.
 /// f64 inside: in f32 a 31.5 Hz band at 48 kHz errs by -78 dBFS; f64 costs the same on Apple silicon.
+// lean: minimum-phase EQ shifts phase up to ±37° at −12 dB near a band; linear-phase FIR if phantom images smear
 #[derive(Clone, Copy)]
 pub struct Eq {
     rate: f64,
@@ -41,14 +42,14 @@ impl Eq {
         if self.n == 0 {
             return;
         }
-        // A DC far below hearing enters the first band and passes them all (a peaking filter's gain
-        // at DC is 1), so decaying filter state never reaches the denormal range.
         for v in stereo.iter_mut() {
             *v = if v.abs() <= 1e6 { *v } else { 0.0 };
         }
         for (k, (c, z)) in self.c.iter().zip(self.z.iter_mut()).take(self.n).enumerate() {
             let [b0, b1, b2, a1, a2] = *c;
             let [mut l1, mut l2, mut r1, mut r2] = *z;
+            // A DC far below hearing enters the first band and passes them all (a peaking filter's gain
+            // at DC is 1), so decaying filter state never reaches the denormal range.
             let dc = if k == 0 { 1e-20 } else { 0.0 };
             for f in stereo.chunks_exact_mut(2) {
                 let (x, y) = (f[0] as f64 + dc, f[1] as f64 + dc);
@@ -79,6 +80,26 @@ impl Eq {
         }
         e
     }
+}
+
+/// The level in dB of the whole cascade at each band centre for these gains, at 48 kHz: what the
+/// overlapping bands really do. Control thread.
+pub(crate) fn response_db(gains: &[f32; EQ_BANDS]) -> [f32; EQ_BANDS] {
+    let mut eq = Eq::new(48000.0);
+    eq.set_gains_db(gains);
+    EQ_FREQS.map(|f| {
+        let w = TAU * f as f64 / 48000.0;
+        let (s1, c1, s2, c2) = (w.sin(), w.cos(), (2.0 * w).sin(), (2.0 * w).cos());
+        // |b0 + b1·z⁻¹ + b2·z⁻²|² over |1 + a1·z⁻¹ + a2·z⁻²|², z = e^{iw}
+        let p: f64 = eq.c[..eq.n]
+            .iter()
+            .map(|[b0, b1, b2, a1, a2]| {
+                ((b0 + b1 * c1 + b2 * c2).powi(2) + (b1 * s1 + b2 * s2).powi(2))
+                    / ((1.0 + a1 * c1 + a2 * c2).powi(2) + (a1 * s1 + a2 * s2).powi(2))
+            })
+            .product();
+        (10.0 * p.log10()) as f32
+    })
 }
 
 /// RBJ peaking biquad at `f` cycles per sample, `db` gain, Q = EQ_Q: b0 b1 b2 a1 a2 divided by a0.
@@ -211,7 +232,10 @@ mod tests {
         eprintln!("10 s of stereo silence at 48 kHz: 10 bands {took:?}, bypass {:?}", t.elapsed());
         assert!(silence.iter().all(|v| v.is_finite()));
         assert!(silence[2 * 48_000..].iter().all(|v| v.abs() < 1e-6), "the tails die out");
-        assert!(took < Duration::from_millis(50), "took {took:?}");
+        // The bound is about optimised code; an unoptimised debug build is several times slower.
+        if !cfg!(debug_assertions) {
+            assert!(took < Duration::from_millis(50), "took {took:?}");
+        }
     }
 
     #[test]
@@ -245,6 +269,17 @@ mod tests {
             assert!((d + 6.0).abs() <= 0.5, "rate {rate}: 31.5 Hz {d}");
             assert!(err < 1e-4, "rate {rate}: error {err}");
         }
+    }
+
+    #[test]
+    fn response_db_matches_the_filters() {
+        let g = [0.0, -3.0, -12.0, -6.0, 0.0, -6.0, -6.0, -9.0, -1.0, -12.0];
+        let r = response_db(&g);
+        for (b, &f) in EQ_FREQS.iter().enumerate() {
+            let d = change_db(&g, 48e3, f as f64);
+            assert!((d - r[b] as f64).abs() < 0.05, "band {b}: sines {d}, response_db {}", r[b]);
+        }
+        assert_eq!(response_db(&[0.0; EQ_BANDS]), [0.0; EQ_BANDS]);
     }
 
     #[test]

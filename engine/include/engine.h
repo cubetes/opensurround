@@ -57,7 +57,8 @@ typedef struct { float x, y, width; bool has_bass; } EngineSpeakerGeom;
 // Returns whether any driver point is behind the listener.
 bool     engine_steer(float listener_x, float listener_y, const EngineSpeakerGeom* speakers, size_t count,
                       float* out_matrices, float* out_distance_gains);
-// control. Returns the length needed, or 0 for an unusable rate (outside 8000..384000 Hz); writes only if capacity is at least that.
+// control. The calibration sweep: 0.8 s, log 40 Hz..16 kHz (at most 0.45 x rate), peak 0.5.
+// Returns the length needed, or 0 for an unusable rate (outside 8000..384000 Hz); writes only if capacity is at least that.
 size_t   engine_sweep(float sample_rate, float* out, size_t capacity);
 // control. false = rejected. Either out pointer may be null.
 bool     engine_measure(const float* recording, size_t n, const float* sweep, size_t m,
@@ -68,14 +69,17 @@ void     engine_alignment(const float* latency_ms, const float* nudge_ms, size_t
 void     engine_trims_db(const float* level_db, size_t count, float* out_trim_db);
 // control. Per band (the 10 of engine_set_eq), the level in dB of the recorded sweep relative to the
 // reference sweep at `rate`, the sweep starting `delay_samples` into `rec` (from engine_measure).
-// valid10[b] = 0 where the band was not measured: outside the sweep (only 250 Hz..8 kHz are swept),
+// valid10[b] = 0 where the band was not measured: outside the sweep (63 Hz..16 kHz at 48 kHz; never 31.5 Hz),
 // above 0.45 x rate, or less than 10 dB above the noise before the sweep. Returns the number of
 // valid bands; 0 and nothing written for a NULL pointer or n = 0.
 uint32_t engine_band_response(const float* rec, uint32_t n, double rate, double delay_samples,
                               float* out_db10, uint8_t* valid10);
 // control. db and valid: speakers x 10, as engine_band_response gives them. Writes speakers x 10 cut-only
-// gains (-12..0 dB) for engine_set_eq. Nothing written for a NULL pointer, 0 or more than 8 speakers.
-void     engine_match_gains(const float* db, const uint8_t* valid, uint32_t speakers, float* out_gains);
+// gains (-12..0 dB) for engine_set_eq, corrected for how the bands overlap. out_loss_db (speakers floats,
+// may be NULL) gets each speaker's mean real cut over its measured bands (<= 0): add it to that speaker's
+// level before engine_trims_db. Nothing written for a NULL db/valid/out_gains, 0 or more than 8 speakers.
+void     engine_match_gains(const float* db, const uint8_t* valid, uint32_t speakers, float* out_gains,
+                            float* out_loss_db);
 
 #ifdef __cplusplus
 }
