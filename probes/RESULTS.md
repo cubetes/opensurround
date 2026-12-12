@@ -39,3 +39,98 @@ Default output at the time: HK Onyx Studio (Bluetooth, 44100 Hz). Volume and def
 - One short run per case (4 to 10 s), one sound type, one output device (Bluetooth).
 - Probe prints the peak of the first buffer only, which is the only buffer (the tap has 1 buffer).
 - The compiler warns about `getProp<T>` using `CFString`; harmless for this probe.
+
+## 5.1 capture experiment (2026-12-12)
+
+PARTIAL: stopped early because the owner had to restart the Mac. Probe: `probes/tap51.swift`, built with
+`swiftc -O probes/tap51.swift -o <scratch>/tap51`, run from the scratch dir. Test file: `channel-id.caf`
+(6 ch, 48 kHz, layout 5.1 L R C LFE Ls Rs; second k = 440 Hz at 0.25 only in channel k). Every playback was
+`afplay -v 0.05` (so a full tone reads 0.0125 in the tap), every tap `.mutedWhenTapped`.
+
+Original defaults (recorded before anything else): default output = **HK Onyx Studio**, system output = **HK Onyx Studio**.
+Outputs present: HK Onyx Studio (Bluetooth, 2 ch, 44100), DELL U2724DE (DisplayPort, 2 ch, 48000),
+MacBook Air Speakers (built-in, 2 ch, 48000). No aggregate devices existed before the run.
+
+Tables below: peak per channel over the middle of each second (s+0.25 to s+0.75) unless noted.
+
+### Step A: baseline, default output untouched (DONE)
+
+`tap51 --baseline`. `CATapDescription(excludingProcesses: [self], deviceUID: <HK UID>, stream: 0)` creates
+(status 0; mixdown=false, exclusive=true). Tap format **44100 Hz, 2 ch** float32 interleaved: the device-stream
+tap takes the stream's own rate and channel count (the stereo mixdown tap is always 48000). afplay
+downmixes the 6-ch file itself to the 2-ch device: L to ch1, R to ch2, C to both at -3 dB (0.0088).
+This run used whole-second buckets (before the mid-second fix), so seconds 3 to 6 are smeared and LFE / Ls / Rs
+placement in stereo is not cleanly read. Not re-run.
+
+### Step B: software 4-channel device (DONE with 4 channels, not 6)
+
+`tap51 --aggregate-test`. Only two outputs share a sample rate (48000); including the 44100 Bluetooth speaker
+would have changed its rate, which is not allowed. So "Surround 5.1 Test" = MacBook Air Speakers (clock) +
+DELL, a public aggregate without the `stacked` key: **2 output streams of 2 ch = 4 ch**, no volume or mute
+control. Preferred layout: set by tag (`Quadraphonic`) fails `!siz` (561211770); set by 4 channel
+descriptions succeeds and reads back `[L R Ls Rs]`. Default output switched only for the ~6.5 s of each
+playback, then restored (system output stayed HK the whole time).
+
+- A device-stream tap covers **one stream only**: tap on stream 0 gives 2 ch (L and R; C at -3 dB in both).
+- **One tap per stream, several taps in one private reader aggregate works**: 2 taps, reader shows 2 input streams, 4 discrete channels.
+
+2 taps (streams 0 and 1), t=0 = signal onset:
+
+| file second (source ch) | ch1 | ch2 | ch3 | ch4 |
+|---|---|---|---|---|
+| 0 (L)   | 0.0125 | 0      | 0      | 0      |
+| 1 (R)   | 0      | 0.0125 | 0      | 0      |
+| 2 (C)   | 0.0088 | 0.0088 | 0      | 0      |
+| 3 (LFE) | 0      | 0      | 0      | 0      |
+| 4 (Ls)  | 0      | 0      | 0.0125 | 0      |
+| 5 (Rs)  | 0      | 0      | 0      | 0.0125 |
+
+So afplay renders to the device's preferred layout (C folded into L/R, LFE dropped because quad has none),
+and the tap delivers each device channel separately with no mixdown. Sub-device layouts and rates unchanged
+afterwards (48000, 48000).
+
+### Step C: per-process taps of afplay, default output untouched (DONE)
+
+| variant | result |
+|---|---|
+| C1 `stereoMixdownOfProcesses:[afplay]` | 48000 Hz, 2 ch |
+| C2 `processes:[afplay], deviceUID: HK, stream: 0` (mixdown=false) | 44100 Hz, 2 ch (the device stream's format) |
+| C3 stereo-mixdown description with `isMixdown = false`, no device | create returns status 0 but tap object id 0: no tap, no data |
+
+With a stereo default output, afplay itself has already folded the 6 channels to 2 before any tap sees them.
+There is no tap form that gets the pre-downmix channels: the channel count is decided by the output device.
+
+### Step D: recipe and behaviour on default switch (PARTLY DONE)
+
+`tap51 --aggregate-test --late-switch`: afplay started while HK was default (an extra muted tap on HK
+read it), default switched to the test device 1.5 s later. The **running afplay moved to the new device
+mid-playback**: the HK tap went silent and the aggregate taps carried the rest, again with Ls/Rs in
+ch3/ch4 (t=0 = launch, so seconds are about 1 s late from afplay start-up). Volume keys: the aggregate has
+**no volume or mute control** (properties absent), so system volume keys cannot change its level (not
+pressed, not observed on screen). NOT DONE: other apps (AVFoundation players, browsers) following the switch.
+
+### Step E: HDMI / receiver with 6+ channels (DONE: none connected)
+
+No output with 6 or more channels is listed.
+
+### NOT DONE
+
+- A true 6-channel software device (needs a third 48000 Hz output, or the owner's OK to run the Bluetooth speaker at 48000). So C and LFE discrete capture is not shown.
+- Clean mid-second re-run of the Step A table.
+- Behaviour of other apps on default switch; owner listening checks.
+
+### Provisional conclusion (4 channels proven, 6 not yet)
+
+1. Works with conditions: a device-stream tap delivers discrete channels, one tap per output stream, several taps read in one private aggregate.
+2. Does not work with a stereo default output: the source app downmixes before the tap; no tap form avoids that.
+3. Condition: the default output must itself be a multichannel device whose preferred layout includes the wanted channels (5.1 needs 6 ch incl. C and LFE).
+
+Recommended recipe (provisional): when "5.1 source" is on, create a public aggregate of real outputs at one
+sample rate (or a virtual 6-ch device), set its preferred layout by channel descriptions (L R C LFE Ls Rs;
+the tag form failed), record and make it default, tap each output stream with
+`CATapDescription(excludingProcesses:deviceUID:stream:)` muted-when-tapped into one private reader aggregate,
+and on off/quit/crash restore the default first, then destroy the device.
+
+Open risks: needs 3 stereo outputs at the same rate (only 2 here); a public device left behind after a
+hard crash (needs a restore-on-launch step); no volume keys while active; running apps jump devices
+when the default changes; LFE/C handling by real players (not afplay) unknown; mutedWhenTapped not checked by ear.
