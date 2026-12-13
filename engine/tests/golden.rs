@@ -1,6 +1,7 @@
 //! Golden guard for the performance pass: one fixed 10 s scenario per upmix mode, rendered from
 //! deterministic input and compared sample for sample with references generated at 84bb55b, the
-//! commit before the pass. Each scenario has two slots (48 kHz with a fast clock, 44.1 kHz with a
+//! commit before the pass. `spatial` was regenerated with the per-speaker limiter (final review I-1, a
+//! ruled change): only slot 0 changed, every changed frame within 47 ms after a frame the old build put above 0.9. Each scenario has two slots (48 kHz with a fast clock, 44.1 kHz with a
 //! slow one), turns EQ, night and dialogue on and off, switches mode and back (once mid-fade),
 //! changes a delay and a matrix, and has a 150 ms starvation gap.
 //!

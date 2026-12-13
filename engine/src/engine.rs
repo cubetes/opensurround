@@ -82,6 +82,7 @@ struct RenderState {
     eq_old: Eq,           // the curve it cross-fades from
     eq_fade: usize,       // frames left of that cross-fade
     eq_words: [u64; EQ_WORDS], // `eq` as set_eq handed it over
+    lim: Limiter,
 }
 
 impl RenderState {
@@ -103,6 +104,7 @@ impl RenderState {
             eq_old: Eq::from_words(&[0; EQ_WORDS]),
             eq_fade: 0,
             eq_words: [0; EQ_WORDS],
+            lim: Limiter::IDLE,
         }
     }
 }
@@ -191,6 +193,47 @@ fn clean(x: f32, lo: f32, hi: f32) -> f32 {
 fn soft_clip(x: f32) -> f32 {
     let a = x.abs();
     if a <= 0.9 { x } else { (0.9 + 0.1 * ((a - 0.9) / 0.1).tanh()).copysign(x) }
+}
+
+const LIMIT: f32 = 0.9; // the soft clip's knee: below it the limiter and the clip both pass samples untouched
+const LIM_ATTACK_S: f64 = 0.001;
+const LIM_HOLD_S: f64 = 0.020; // over half a 25 Hz cycle: a steady tone keeps one gain, so no ripple
+const LIM_RELEASE_S: f64 = 0.2;
+
+/// Per-speaker peak limiter before the soft clip: cut only (gain ≤ 1), no look-ahead, no added delay,
+/// one gain for both drivers. The envelope jumps to each new peak, holds 20 ms, then falls back to
+/// LIMIT; the gain follows LIMIT / envelope, down with a 1 ms time constant (the soft clip catches
+/// the overshoot of an onset), up at once. Exactly 1 whenever the envelope is at LIMIT.
+#[derive(Clone, Copy)]
+pub(crate) struct Limiter {
+    env: f32, // ≥ LIMIT
+    hold: u32, // frames left before the envelope falls
+    gain: f32,
+}
+
+impl Limiter {
+    pub(crate) const IDLE: Limiter = Limiter { env: LIMIT, hold: 0, gain: 1.0 };
+
+    /// Callers skip it while the block's peak and `env` are at or below LIMIT: it would multiply by exactly 1.
+    pub(crate) fn process(&mut self, out: &mut [f32], rate: f64) {
+        let att = (1.0 - (-1.0 / (LIM_ATTACK_S * rate)).exp()) as f32;
+        let rel = (-1.0 / (LIM_RELEASE_S * rate)).exp() as f32;
+        let hold = (LIM_HOLD_S * rate) as u32;
+        for f in out.chunks_exact_mut(2) {
+            let p = f[0].abs().max(f[1].abs());
+            if p >= self.env && p.is_finite() {
+                (self.env, self.hold) = (p, hold);
+            } else if self.hold > 0 {
+                self.hold -= 1;
+            } else {
+                self.env = (self.env * rel).max(LIMIT);
+            }
+            let want = LIMIT / self.env;
+            self.gain = if want < self.gain { self.gain + (want - self.gain) * att } else { want };
+            f[0] *= self.gain;
+            f[1] *= self.gain;
+        }
+    }
 }
 
 /// Copy with non-finite samples zeroed.
@@ -346,7 +389,7 @@ impl Engine {
         self.mode.store(mode as u32, Relaxed);
     }
 
-    /// Applied by render after the mix and gain ramps, before the soft clip; a change cross-fades over 20 ms.
+    /// Applied by render after the mix and gain ramps, before the limiter and the soft clip; a change cross-fades over 20 ms.
     pub fn set_eq(&self, slot: usize, gains_db: &[f32; EQ_BANDS]) {
         if let Some(s) = self.slots.get(slot) {
             let mut eq = Eq::new(f64::from_bits(s.rate.load(Relaxed)));
@@ -640,8 +683,12 @@ impl Engine {
             }
         }
         apply_eq(st, s.eq.read(), out, (FADE_S * dr) as usize);
-        if out.iter().fold(0f32, |m, v| m.max(v.abs())) > 0.9 {
-            out.iter_mut().for_each(|v| *v = soft_clip(*v));
+        let peak = out.iter().fold(0f32, |m, v| m.max(v.abs()));
+        if peak > LIMIT || st.lim.env > LIMIT {
+            st.lim.process(out, dr);
+            if out.iter().fold(0f32, |m, v| m.max(v.abs())) > 0.9 {
+                out.iter_mut().for_each(|v| *v = soft_clip(*v)); // the onset the limiter's attack lets through
+            }
         }
         if bad {
             out.fill(0.0);
@@ -994,6 +1041,105 @@ mod tests {
         let p = peak(s.devs[0].rec.iter().copied());
         assert!(p > 0.95 && p <= 1.0, "peak {p}");
         assert_eq!((soft_clip(0.9), soft_clip(-0.5), soft_clip(-50.0)), (0.9, -0.5, -1.0));
+    }
+
+    /// Longest run of consecutive samples at the ceiling (|v| ≥ 0.99: the soft clip's input was above 1.05).
+    fn ceiling_run(x: &[f32]) -> usize {
+        x.split(|v| v.abs() < 0.99).map(<[f32]>::len).max().unwrap_or(0)
+    }
+
+    /// Everything but a sine at `f` cycles per sample, relative to that sine, in dB (least-squares fit of
+    /// sin, cos over a whole number of cycles).
+    fn distortion_db(x: &[f32], f: f64) -> f64 {
+        let ph = |i: usize| TAU * f * i as f64;
+        let n = x.len() as f64;
+        let a = 2.0 / n * x.iter().enumerate().map(|(i, v)| *v as f64 * ph(i).sin()).sum::<f64>();
+        let b = 2.0 / n * x.iter().enumerate().map(|(i, v)| *v as f64 * ph(i).cos()).sum::<f64>();
+        let res = x.iter().enumerate().map(|(i, v)| (*v as f64 - a * ph(i).sin() - b * ph(i).cos()).powi(2)).sum::<f64>();
+        10.0 * (res / (n * (a * a + b * b) / 2.0)).log10()
+    }
+
+    #[test]
+    fn loud_centred_tone_is_limited_not_flat_topped() {
+        // Final review I-1: a full-scale centred tone in 3D mode at Music (0.5) and Film (0.8) strength, master 1,
+        // on a driver row measured for a bar in front plus one speaker behind (gains sum to 3.5).
+        let mut bad = Vec::new();
+        for strength in [0.5, 0.8] {
+            let mut s = sim(&[(48e3, 48e3, 0.0)]);
+            s.e.set_upmix_mode(UpmixMode::Spatial);
+            s.e.set_surround_level(strength);
+            s.e.set_matrix(0, &[[0.97, 0.0, 1.0, 1.0, 0.57, 0.0], [0.0, 0.97, 1.0, 1.0, 0.0, 0.57]]);
+            s.run(1500.0, &mut stereo(sine(1000.0, 1.0)));
+            let l: Vec<f32> = s.devs[0].left().collect();
+            let steady = &l[l.len() - 24_000..]; // the last 0.5 s, 500 whole cycles
+            let (run, dist) = (ceiling_run(&l), distortion_db(steady, 1000.0 / 48_000.0));
+            eprintln!("strength {strength}: peak {}, longest run at the ceiling {run} samples, distortion {dist:.1} dB", peak(steady.iter().copied()));
+            // Sampled peaks wobble by up to 0.2 %; each rise passes through the 1 ms attack, so a little lands in the knee, where the clip is still linear.
+            bad.extend((peak(steady.iter().copied()) > 0.91).then(|| format!("strength {strength}: the steady tone still reaches the soft clip")));
+            bad.extend((run > 4).then(|| format!("strength {strength}: {run} samples in a row at the ceiling")));
+            bad.extend((dist > -60.0).then(|| format!("strength {strength}: distortion {dist:.1} dB")));
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// Stereo, L a 1 kHz sine at `a`, R a 230 Hz sine at a/2.
+    fn two_tones(a: f32, frames: usize) -> Vec<f32> {
+        (0..frames).flat_map(|i| [a * (TAU * 1000.0 * i as f64 / 48e3).sin() as f32, 0.5 * a * (TAU * 230.0 * i as f64 / 48e3).sin() as f32]).collect()
+    }
+
+    #[test]
+    fn limiter_below_threshold_is_bit_identical() {
+        let x = two_tones(LIMIT, 48_000); // peaks at exactly the threshold
+        let mut y = x.clone();
+        let mut lim = Limiter::IDLE;
+        lim.process(&mut y, 48e3);
+        assert!(x.iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert_eq!((lim.env, lim.gain), (LIMIT, 1.0));
+    }
+
+    #[test]
+    fn limiter_only_cuts_and_keeps_the_drivers_linked() {
+        let mut rng = 7u64;
+        let x: Vec<f32> = (0..96_000).map(|i| xorshift(&mut rng) * if i / 9600 % 2 == 0 { 8.0 } else { 0.3 }).collect();
+        let mut y = x.clone();
+        let mut lim = Limiter::IDLE;
+        for (k, b) in y.chunks_mut(1024).enumerate() {
+            lim.process(b, if k % 2 == 0 { 48e3 } else { 44_100.0 });
+            assert!(lim.gain <= 1.0 && lim.gain > 0.0, "gain {}", lim.gain);
+        }
+        for (a, b) in x.chunks(2).zip(y.chunks(2)) {
+            assert!(b[0].abs() <= a[0].abs() && b[1].abs() <= a[1].abs(), "{a:?} → {b:?}");
+            assert!((b[0] * a[1] - b[1] * a[0]).abs() <= 1e-6 * a[0].abs().max(a[1].abs()).powi(2), "one gain for both drivers: {a:?} → {b:?}");
+        }
+    }
+
+    #[test]
+    fn limiter_recovers_after_a_burst_without_pumping() {
+        // 0.5 s of a tone 4× (12 dB) over the threshold, then 2 s of quiet speech-like noise peaking near 0.3.
+        let burst = two_tones(4.0 * LIMIT, 24_000);
+        let mut rng = 99u64;
+        let mut lo = 0f32;
+        let quiet: Vec<f32> = (0..2 * 96_000).map(|_| {
+            lo += 0.3 * (xorshift(&mut rng) * 0.4 - lo);
+            lo
+        }).collect();
+        let x: Vec<f32> = burst.iter().chain(&quiet).copied().collect();
+        let mut y = x.clone();
+        let mut lim = Limiter::IDLE;
+        let mut gains = Vec::new();
+        for b in y.chunks_mut(2 * 512) {
+            lim.process(b, 48e3);
+            gains.push(lim.gain);
+        }
+        // Steady through the burst once the attack is over: one gain, not one per cycle.
+        let ratios: Vec<f32> = x[4800..48_000].chunks(2).zip(y[4800..48_000].chunks(2)).filter(|(a, _)| a[0].abs() > 1.0).map(|(a, b)| b[0] / a[0]).collect();
+        let (lo_r, hi_r) = ratios.iter().fold((f32::MAX, 0f32), |(l, h), r| (l.min(*r), h.max(*r)));
+        let back = x.chunks(2).zip(y.chunks(2)).rposition(|(a, b)| a[0].to_bits() != b[0].to_bits() || a[1].to_bits() != b[1].to_bits()).unwrap() + 1;
+        let recovery_s = (back as f64 - 24_000.0) / 48e3;
+        eprintln!("burst gain {lo_r:.5}..{hi_r:.5}; untouched again {recovery_s:.3} s after the burst");
+        assert!(hi_r / lo_r < 1.005, "gain ripple {lo_r}..{hi_r}");
+        assert!(recovery_s <= 0.35, "recovery {recovery_s} s");
+        assert_eq!((lim.env, lim.gain), (LIMIT, 1.0));
     }
 
     #[test]

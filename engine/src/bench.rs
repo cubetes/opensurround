@@ -1,7 +1,7 @@
 //! Benchmarks: `cargo test --release -- --ignored bench --nocapture --test-threads 1`. Each runs its
 //! workload 5 times and prints the best (and worst) as ns per frame and % of one core at 48 kHz.
 use crate::dynamics::NightMode;
-use crate::engine::{Engine, UpmixMode};
+use crate::engine::{Engine, Limiter, UpmixMode};
 use crate::eq::{Eq, EQ_BANDS};
 use crate::fft::{Fft, RealFft};
 use crate::resample::Resampler;
@@ -148,6 +148,22 @@ fn bench_eq() {
         let t = Instant::now();
         for b in x.chunks_mut(1024) {
             eq.process(b);
+        }
+        black_box(&x);
+        t.elapsed()
+    });
+}
+
+#[test]
+#[ignore]
+fn bench_limiter() {
+    // Loud enough to limit all the way through (the cost when it works; below the threshold render skips it).
+    let st: Vec<f32> = stereo(SECS * 48_000).iter().map(|v| v * 4.0).collect();
+    report("Limiter::process, limiting", SECS * 48_000, || {
+        let (mut lim, mut x) = (Limiter::IDLE, st.clone());
+        let t = Instant::now();
+        for b in x.chunks_mut(1024) {
+            lim.process(b, FS);
         }
         black_box(&x);
         t.elapsed()
