@@ -4,7 +4,7 @@
 through several mixed speakers at once — wired, HDMI, Bluetooth — lined up by microphone so they do not echo, and
 mixed as surround from a plan of your room.
 
-[![engine](https://github.com/cubetes/surround-mac/actions/workflows/engine.yml/badge.svg)](https://github.com/cubetes/surround-mac/actions/workflows/engine.yml)
+[![engine](https://github.com/cubetes/opensurround/actions/workflows/engine.yml/badge.svg)](https://github.com/cubetes/opensurround/actions/workflows/engine.yml)
 ![license](https://img.shields.io/badge/license-AGPL--3.0-blue)
 ![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 
