@@ -306,7 +306,7 @@ struct FileReadingTests {
         }
         #expect({ if case .unreadable? = missing { true } else { false } }())
         #expect(FilePlayerError.noAudioTrack.localizedDescription == "This file has no sound.")
-        #expect(FilePlayerError.unreadable("x").localizedDescription == "Surround could not open this file.")
+        #expect(FilePlayerError.unreadable("x").localizedDescription == "OpenSurround could not open this file.")
         #expect(FilePlayerError.protected.localizedDescription == "This file is copy-protected and cannot be played here.")
     }
 

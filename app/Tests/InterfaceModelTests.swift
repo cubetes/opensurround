@@ -171,7 +171,7 @@ struct InterfaceModelTests {
         #expect(f(CalibrationError.lateFeed).copy.title == "Your Mac was too busy")
         #expect(f(AudioError.deviceGone("u")) == .deviceGone("Dell"))
         #expect(f(AudioError.deviceGone("u")).copy.title == "Dell disconnected while lining up")
-        #expect(f(AudioError.tooManySpeakers) == .other("Surround can play on up to 8 speakers. Untick one to add another."))
+        #expect(f(AudioError.tooManySpeakers) == .other("OpenSurround can play on up to 8 speakers. Untick one to add another."))
         #expect(CalibrationFailure.noMicrophone.copy.button == nil && CalibrationFailure.micNotAllowed.copy.button == .openMicSettings)
         #expect(CalibrationFailure.droppedAudio.copy.button == .tryAgain && CalibrationFailure.other("x").copy.body == "x")
     }
@@ -196,7 +196,7 @@ struct InterfaceModelTests {
         let own = AudioError.osStatus(-1, AudioError.speakerStart(name))
         let text = AppModel.startFailureText(name: name, error: own)
         #expect(text == "Dell U2724DE couldn’t start. Try switching it off and on.")
-        #expect(AppModel.startFailureText(name: name, error: AudioError.tooManySpeakers).hasPrefix("\(name): Surround can play"))
+        #expect(AppModel.startFailureText(name: name, error: AudioError.tooManySpeakers).hasPrefix("\(name): OpenSurround can play"))
         #expect(AppModel.startFailureText(name: name, error: AudioError.deviceGone(name)) == "Dell U2724DE isn’t connected.")
     }
 

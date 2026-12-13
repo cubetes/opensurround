@@ -23,7 +23,7 @@ struct SetUpPlayerTests {
     @Test func eachStepHasTheDesignsWords() {
         #expect(SetUp.Step.allCases.map(\.title) == ["Play your Mac on all your speakers", "Which speakers should play?", "Where are they?",
                                                      "Play something", "Line up your speakers", "You’re all set"])
-        #expect(SetUp.Step.welcome.body.hasPrefix("Surround sends your Mac’s sound to several speakers at once"))
+        #expect(SetUp.Step.welcome.body.hasPrefix("OpenSurround sends your Mac’s sound to several speakers at once"))
         #expect(SetUp.Step.place.body.hasSuffix("facing the front of the room — usually your screen."))
         #expect(SetUp.Step.allCases.map(\.symbol) == ["hifispeaker.2.fill", "hifispeaker.fill", "square.grid.3x3", "speaker.wave.3.fill", "waveform.badge.mic", "checkmark.circle"])
         #expect(SetUp.Step.allCases.map(\.secondary) == ["Skip Set-Up", nil, nil, nil, "Skip for Now", nil])
@@ -119,9 +119,9 @@ struct SetUpPlayerTests {
     }
 
     @Test func theCaptureCardNamesTheSettingAndBothButtonsExist() {
-        #expect(SetUp.capture.title == "Surround can’t hear your Mac")
+        #expect(SetUp.capture.title == "OpenSurround can’t hear your Mac")
         #expect(SetUp.capture.body.contains("System Settings › Privacy & Security › Screen & System Audio Recording"))
-        #expect(SetUp.capture.body.hasSuffix("quit and reopen Surround."))
+        #expect(SetUp.capture.body.hasSuffix("quit and reopen OpenSurround."))
     }
 
     // MARK: the Player
@@ -153,7 +153,7 @@ struct SetUpPlayerTests {
     @Test func theBadgeSaysFiveOneOrStereoAndExplainsIt() {
         #expect(PlayerView.badgeWords(channels: 6) == "5.1" && PlayerView.badgeWords(channels: 2) == "Stereo")
         #expect(PlayerView.badgeHelp(channels: 6) == "5.1: real surround from the file. Each sound comes from where the film-maker put it.")
-        #expect(PlayerView.badgeHelp(channels: 2) == "Stereo: Surround spreads it using your Surround setting (3D, Ambience or Stereo).")
+        #expect(PlayerView.badgeHelp(channels: 2) == "Stereo: OpenSurround spreads it using your Surround setting (3D, Ambience or Stereo).")
     }
 
     @Test func eachWayAFileFailsHasItsOwnWords() {
@@ -163,7 +163,7 @@ struct SetUpPlayerTests {
         let bad = PlayerView.errorCopy(E(fileName: "Holiday.mkv", kind: .unreadable))
         #expect(bad.title == "Can’t play “Holiday.mkv”" && bad.body == "macOS can’t open this kind of file. MP4, MOV and M4A files work. MKV files don’t yet.")
         let locked = PlayerView.errorCopy(E(fileName: "Film.m4v", kind: .protected))
-        #expect(locked.title == "“Film.m4v” is copy-protected" && locked.body == "Surround can’t play protected films or music.")
+        #expect(locked.title == "“Film.m4v” is copy-protected" && locked.body == "OpenSurround can’t play protected films or music.")
         let mute = PlayerView.errorCopy(E(fileName: "Clip.mov", kind: .noSound))
         #expect(mute.title == "“Clip.mov” has no sound" && mute.body == "Choose a file with sound.")
     }

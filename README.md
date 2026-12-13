@@ -80,9 +80,9 @@ Needs an Apple silicon Mac, macOS 15 or later, Xcode, [XcodeGen](https://github.
 cd app && xcodegen && xcodebuild -scheme Surround -configuration Release build
 ```
 
-The Xcode build compiles the engine itself. Before building, set `DEVELOPMENT_TEAM` in
-[`app/project.yml`](app/project.yml) to your own Apple team, so macOS remembers the microphone and audio-capture
-permissions between builds.
+The Xcode build compiles the engine itself. Before building, create `app/Local.xcconfig` with one line,
+`DEVELOPMENT_TEAM = <your Apple team id>`, so macOS remembers the microphone and audio-capture permissions between
+builds. That file is git-ignored.
 
 Tests:
 
@@ -107,7 +107,7 @@ Pictures of every screen from sample data, with no sound: `Surround --render-ui 
 | Paused | Capturing real 5.1 from other apps. Findings so far are in [`probes/RESULTS.md`](probes/RESULTS.md). |
 | Not planned yet | 7.1, Atmos, AirPlay speakers, a signed download. |
 
-The app itself is still called "Surround" on screen and in the build.
+The build product and its command line are still named `Surround`; on screen the app is OpenSurround.
 
 ## How it was built
 

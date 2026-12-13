@@ -3,11 +3,13 @@ options:
   bundleIdPrefix: local
   deploymentTarget:
     macOS: "15.0"
+configFiles:
+  Debug: Signing.xcconfig
+  Release: Signing.xcconfig
 settings:
   base:
     SWIFT_VERSION: "6.0"
     ARCHS: arm64  # the engine library is built for this Mac only; Release would otherwise also want x86_64
-    DEVELOPMENT_TEAM: F529M7U37T  # the certificate OU; 5MLR8GXVDZ in the cert name is a personal id
     CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: "Apple Development"
     ENABLE_HARDENED_RUNTIME: YES
@@ -28,9 +30,10 @@ targets:
     info:
       path: Info.plist
       properties:
+        CFBundleDisplayName: OpenSurround
         LSUIElement: true
-        NSAudioCaptureUsageDescription: "Surround reads the Mac's sound to send it to your speakers."
-        NSMicrophoneUsageDescription: "Surround listens to test sounds to line up your speakers."
+        NSAudioCaptureUsageDescription: "OpenSurround reads the Mac's sound to send it to your speakers."
+        NSMicrophoneUsageDescription: "OpenSurround listens to test sounds to line up your speakers."
     preBuildScripts:
       - name: Build engine
         basedOnDependencyAnalysis: false

@@ -4,6 +4,8 @@
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>OpenSurround</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -21,8 +23,8 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>Surround reads the Mac's sound to send it to your speakers.</string>
+	<string>OpenSurround reads the Mac's sound to send it to your speakers.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Surround listens to test sounds to line up your speakers.</string>
+	<string>OpenSurround listens to test sounds to line up your speakers.</string>
 </dict>
 </plist>

@@ -82,7 +82,7 @@ enum Problem: Equatable {
     func copy(popover: Bool, name: (String) -> String, wireless: (String) -> Bool) -> Copy {
         switch self {
         case .startFailed(let text):
-            return Copy(title: "Surround couldn’t start", body: text, button: .tryAgain)
+            return Copy(title: "OpenSurround couldn’t start", body: text, button: .tryAgain)
         case .noSpeaker(.nothingTicked):
             return Copy(title: "No speakers chosen",
                         body: popover ? "Tick at least one speaker in the Room window." : "Tick at least one speaker in the list.",
@@ -94,7 +94,7 @@ enum Problem: Equatable {
         case .noSpeaker(.wiredOnly):
             return Copy(title: "No speakers playing", body: AppModel.wiredOnlyMessage, button: nil)
         case .captureSilent:
-            return Copy(title: "No sound is reaching Surround",
+            return Copy(title: "No sound is reaching OpenSurround",
                         body: AppModel.captureHint,
                         button: .openCaptureSettings)
         case .lost(let uid):
@@ -115,7 +115,7 @@ enum Problem: Equatable {
                        body: "\(Problems.list(uids.map(name))). Turn them up, or move the microphone closer, then line up again. They keep their old timing.",
                        button: .lineUpAgain)
         case .micBlocked:
-            return Copy(title: "Surround can’t use the microphone",
+            return Copy(title: "OpenSurround can’t use the microphone",
                         body: AppModel.micHint,
                         button: .openMicSettings)
         case .moved(let uids):
@@ -159,7 +159,7 @@ enum CalibrationFailure: Equatable {
     var copy: Copy {
         switch self {
         case .micNotAllowed:
-            Copy(symbol: "mic.slash.fill", title: "Surround can’t use the microphone", body: AppModel.micHint, button: .openMicSettings)
+            Copy(symbol: "mic.slash.fill", title: "OpenSurround can’t use the microphone", body: AppModel.micHint, button: .openMicSettings)
         case .silentMicrophone:
             Copy(symbol: "mic.slash.fill", title: "The microphone heard only silence", body: CalibrationError.silentMicrophone.localizedDescription, button: .openMicSettings)
         case .droppedAudio:
@@ -306,9 +306,9 @@ enum Problems {
 
     /// The menu bar icon's VoiceOver label (design §3.1). `attention` is the title of the problem that marks the icon.
     static func menuBarLabel(running: Bool, playing: Int, attention: String?) -> String {
-        if !running { return "Surround, off" }
-        if let attention { return "Surround, needs attention: \(attention)" }
-        return playing == 0 ? "Surround, on" : "Surround, on, playing on \(playing) speaker\(playing == 1 ? "" : "s")"
+        if !running { return "OpenSurround, off" }
+        if let attention { return "OpenSurround, needs attention: \(attention)" }
+        return playing == 0 ? "OpenSurround, on" : "OpenSurround, on, playing on \(playing) speaker\(playing == 1 ? "" : "s")"
     }
 
     /// The "Sound from" row's value (design §3.7): nothing chosen is everything.

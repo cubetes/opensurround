@@ -3,3 +3,4 @@ app/*.xcodeproj
 DerivedData/
 .DS_Store
 .superpowers/
+app/Local.xcconfig

@@ -34,11 +34,11 @@ enum SetUp {
         /// The sentence under the title. The last step's is built from state: `doneBody`.
         var body: String {
             switch self {
-            case .welcome: "Surround sends your Mac’s sound to several speakers at once, lines them up in time, and spreads the sound around you."
+            case .welcome: "OpenSurround sends your Mac’s sound to several speakers at once, lines them up in time, and spreads the sound around you."
             case .speakers: "Switch on the speakers you want to use. Bluetooth speakers must be connected to the Mac first."
             case .place: "Drag each speaker to where it stands. You are the arrow, facing the front of the room — usually your screen."
             case .listen: "Play a song or a video on your Mac now. You should hear it from every speaker."
-            case .lineUp: "Surround plays a short sound from each speaker and listens with a microphone. Then every speaker plays at exactly the same moment."
+            case .lineUp: "OpenSurround plays a short sound from each speaker and listens with a microphone. Then every speaker plays at exactly the same moment."
             case .done: ""
             }
         }
@@ -141,8 +141,8 @@ enum SetUp {
 
     static func silentText(_ name: String) -> String { "No sound from \(name) yet. Check it’s switched on and turned up." }
 
-    static let capture = (title: "Surround can’t hear your Mac",
-                          body: "If something is playing and the meters stay still, allow Surround in System Settings › Privacy & Security › Screen & System Audio Recording. Then click Try Again. If it still stays silent, quit and reopen Surround.")
+    static let capture = (title: "OpenSurround can’t hear your Mac",
+                          body: "If something is playing and the meters stay still, allow OpenSurround in System Settings › Privacy & Security › Screen & System Audio Recording. Then click Try Again. If it still stays silent, quit and reopen OpenSurround.")
 }
 
 /// Hands the window a view sits in to `onWindow`.
@@ -220,7 +220,7 @@ struct Onboarding: View {
         .textStyle(.body)
         .environment(\.textScale, scale)
         .controlSize(scale >= 1.4 ? .large : .regular)
-        .navigationTitle("Set Up Surround")
+        .navigationTitle("Set Up OpenSurround")
         .background(WindowAccess { window = $0 })
         .background {   // ⌘Z undoes a marker move, which only step 3 has
             if step == .place {
@@ -282,7 +282,7 @@ struct Onboarding: View {
         case .lineUp: lineUp
         case .done:
             VStack(alignment: .leading, spacing: 12) {
-                Tip("hifispeaker.2", "Open Surround any time from the menu bar.")
+                Tip("hifispeaker.2", "Open OpenSurround any time from the menu bar.")
                 Tip("film", "Pick Film, Music, Game or Night for one-click settings.")
             }
         }
@@ -292,7 +292,7 @@ struct Onboarding: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 Image(systemName: "waveform").font(.system(size: 20 * scale)).accessibilityHidden(true)
-                Text("First, Surround needs permission to hear what your Mac plays. macOS will ask you. The sound never leaves this Mac.")
+                Text("First, OpenSurround needs permission to hear what your Mac plays. macOS will ask you. The sound never leaves this Mac.")
                     .fixedSize(horizontal: false, vertical: true)
             }
             .modifier(Card())
@@ -399,7 +399,7 @@ private struct SpeakersStep: View {
                 HStack(spacing: 8 * model.settings.textScale) {
                     Toggle("Use \(d.name)", isOn: Binding(get: { on }, set: { model.setUsed(d.uid, $0) }))
                         .toggleStyle(.checkbox).labelsHidden().disabled(!canTick)
-                        .help(canTick ? "" : "Surround can play on up to 8 speakers. Untick one to add another.")
+                        .help(canTick ? "" : "OpenSurround can play on up to 8 speakers. Untick one to add another.")
                         .accessibilityLabel("Use \(d.name)")
                         .accessibilityValue(on ? "on" : "off")
                     DeviceGlyph(transport: d.transport, column: 24)

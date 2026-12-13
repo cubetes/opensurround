@@ -60,10 +60,10 @@ enum InspectorText {
         return "Lined up \(when) · \(dates.count) of \(total) speakers"
     }
 
-    /// "0 since Surround started", with the last minute added while the speaker stutters. "—" while off.
+    /// "0 since OpenSurround started", with the last minute added while the speaker stutters. "—" while off.
     static func dropouts(total: UInt64?, lastMinute: Int, stuttering: Bool) -> String {
         guard let total else { return "—" }
-        return "\(total) since Surround started" + (stuttering ? " · \(lastMinute) in the last minute" : "")
+        return "\(total) since OpenSurround started" + (stuttering ? " · \(lastMinute) in the last minute" : "")
     }
 
     /// The sync check's result line (design §3.5.4): a bold lead and the rest.
@@ -357,7 +357,7 @@ struct RoomInspector: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Toggle("Match speaker tone", isOn: $model.settings.matchTone)
                         .accessibilityValue(s.matchTone ? "on" : "off")
-                    Helper("Makes your speakers sound alike. Surround measures each one when you line them up.")
+                    Helper("Makes your speakers sound alike. OpenSurround measures each one when you line them up.")
                 }
             }
         }
@@ -421,7 +421,7 @@ struct SpeakerInspector: View {
                 Spacer(minLength: 0)
                 Toggle("Use this speaker", isOn: field(\.enabled)).toggleStyle(.switch).labelsHidden()
                     .disabled(!sp.enabled && ticked >= 8)
-                    .help(!sp.enabled && ticked >= 8 ? "Surround can play on up to 8 speakers. Untick one to add another." : "Use this speaker")
+                    .help(!sp.enabled && ticked >= 8 ? "OpenSurround can play on up to 8 speakers. Untick one to add another." : "Use this speaker")
                     .accessibilityLabel("Use \(name)")
                     .accessibilityValue(sp.enabled ? "on" : "off")
             }
@@ -449,7 +449,7 @@ struct SpeakerInspector: View {
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel("Delay")
                         .accessibilityValue(InspectorText.delaySpoken(ms: delay, measured: measured, moved: moved))
-                        Helper("How late this speaker plays. Surround holds the others back to match. ms = thousandths of a second.")
+                        Helper("How late this speaker plays. OpenSurround holds the others back to match. ms = thousandths of a second.")
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 4) {
@@ -508,7 +508,7 @@ struct SpeakerInspector: View {
                                 .accessibilityLabel("Tone match for \(name)")
                                 .accessibilityValue(s.matchTone ? ToneBars.spoken(eq) : "Tone matching is off.")
                             if !s.matchTone { Helper("Tone matching is off.") }
-                            Helper("How much Surround turns each pitch down so this speaker sounds like the others. Longer bar = turned down more.")
+                            Helper("How much OpenSurround turns each pitch down so this speaker sounds like the others. Longer bar = turned down more.")
                         } else {
                             Helper("Not measured yet. Line up your speakers to match their tone.")
                                 .accessibilityLabel("Tone match for \(name)").accessibilityValue("Not measured yet")

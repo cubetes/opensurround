@@ -220,8 +220,8 @@ struct RoomWindowTests {
     }
 
     @Test func dropoutsReadAsTotalsAndAddTheLastMinuteWhileStuttering() {
-        #expect(InspectorText.dropouts(total: 0, lastMinute: 0, stuttering: false) == "0 since Surround started")
-        #expect(InspectorText.dropouts(total: 7, lastMinute: 6, stuttering: true) == "7 since Surround started · 6 in the last minute")
+        #expect(InspectorText.dropouts(total: 0, lastMinute: 0, stuttering: false) == "0 since OpenSurround started")
+        #expect(InspectorText.dropouts(total: 7, lastMinute: 6, stuttering: true) == "7 since OpenSurround started · 6 in the last minute")
         #expect(InspectorText.dropouts(total: nil, lastMinute: 0, stuttering: false) == "—")
     }
 

@@ -1,4 +1,4 @@
-# Surround — interface design
+# OpenSurround — interface design
 
 Date: 2026-12-12. Status: binding spec for plan Task 17. Written by the design agent.
 
@@ -33,7 +33,7 @@ Checked on the owner's Mac (macOS 27, Darwin 27.2) with a throwaway script, not 
 
 Five rules. Each has a check a reviewer can tick from the snapshots.
 
-1. **The room is the hero.** Setting up Surround means placing speakers in a room, so the room
+1. **The room is the hero.** Setting up OpenSurround means placing speakers in a room, so the room
    plan is the biggest thing on screen and the place you start from.
    *Check:* in `room-*` snapshots the plan area is at least 55 % of the window's area; no slider
    or text field sits inside the plan.
@@ -88,7 +88,7 @@ Five rules. Each has a check a reviewer can tick from the snapshots.
   launch after set-up stays suppressed, which is what the macOS 15 decision protected.
   Builder check: launch with no saved settings → the window opens; launch again after Finish →
   it does not. If the conditional is not honoured, fall back to `.suppressed` and show the
-  popover's "Set Up Surround" card (§3.2.5) — and report it.
+  popover's "Set Up OpenSurround" card (§3.2.5) — and report it.
 - **No settings window.** The only app-wide preference, text size, sits in the popover's More menu.
 
 ### 2.3 Map
@@ -100,7 +100,7 @@ Menu bar icon ──click──▶ Popover
                           │                                ├─ Speaker list │ Room plan │ Inspector
                           │                                └─ Line Up Speakers… (⌘L) ─▶ sheet
                           ├─ Play File…  (⌘O) ─▶ open panel ─▶ Player window
-                          └─ More ⋯ ─▶ Text Size ▸, Set Up Again…, Quit Surround (⌘Q)
+                          └─ More ⋯ ─▶ Text Size ▸, Set Up Again…, Quit OpenSurround (⌘Q)
 ```
 
 ---
@@ -111,9 +111,9 @@ Menu bar icon ──click──▶ Popover
 
 | State | When | SF Symbol | VoiceOver label |
 |---|---|---|---|
-| Off | `settings.running == false` | `hifispeaker.2` | `Surround, off` |
-| On | running, no error or warning in the menu-bar set (below) | `hifispeaker.2.fill` | `Surround, on, playing on 4 speakers` |
-| Problem | running is on and `model.problems` contains `.noSpeaker`, `.startFailed`, `.captureSilent`, `.lost` or `.stuttering` | `speaker.badge.exclamationmark.fill` | `Surround, needs attention: HK Onyx Studio is stuttering` |
+| Off | `settings.running == false` | `hifispeaker.2` | `OpenSurround, off` |
+| On | running, no error or warning in the menu-bar set (below) | `hifispeaker.2.fill` | `OpenSurround, on, playing on 4 speakers` |
+| Problem | running is on and `model.problems` contains `.noSpeaker`, `.startFailed`, `.captureSilent`, `.lost` or `.stuttering` | `speaker.badge.exclamationmark.fill` | `OpenSurround, needs attention: HK Onyx Studio is stuttering` |
 
 - Template rendering (monochrome); the system tints it. No animation, no colour.
 - `MenuBarExtra { MenuPopover(model:) } label: { Image(systemName: model.menuBarSymbol) }`,
@@ -166,7 +166,7 @@ Scale of the sketch: 1 character ≈ 8 pt.
 | E list | Header "Playing on" in `Style.sectionHeader`. One 28 pt row per enabled speaker, in sidebar order: device glyph 16 pt (§4.6) in `Style.helper`, name (`Style.body`, 1 line, tail truncation, `.help(fullName)`), `LevelMeter(.bar)` 44 × 6 pt, status glyph 14 pt (§3.2.3). Rows are buttons: click opens the Room window with that speaker selected. Off state: header reads "Speakers" and meters are hidden. |
 | F source | Row button: "Sound from" left, value right ("Everything", "Spotify", or "Spotify and 2 more") with `chevron.right` that rotates to `chevron.down` when open. Opening reveals the source chooser inline (§3.7). |
 | G delay | Only while running. "Sound is \(n) ms late" (`Style.body`, number `.monospacedDigit()`), `[Copy]` (`.buttonStyle(.borderless)`). Copy puts the bare number ("309") on the pasteboard; the button reads "Copied" with `checkmark` for 1.5 s. Helper (2 lines max) below. |
-| H footer | `[Play File…]` and `[Open Room…]` as `.bordered` buttons, small control size; trailing `Menu` with `ellipsis.circle` (no label text; VoiceOver label `More`). Menu items: "Text Size" ▸ "Standard" / "Large" / "Largest" (checkmark on current); "Set Up Again…"; divider; "Quit Surround" ⌘Q. |
+| H footer | `[Play File…]` and `[Open Room…]` as `.bordered` buttons, small control size; trailing `Menu` with `ellipsis.circle` (no label text; VoiceOver label `More`). Menu items: "Text Size" ▸ "Standard" / "Large" / "Largest" (checkmark on current); "Set Up Again…"; divider; "Quit OpenSurround" ⌘Q. |
 
 #### 3.2.1 Status line copy
 
@@ -232,9 +232,9 @@ are replaced by:
 │ (hifispeaker.2.fill 32 pt)               │
 │ Set up your speakers                     │
 │ It takes about two minutes.              │
-│                     [Set Up Surround]    │
+│                     [Set Up OpenSurround]    │
 ```
-`[Set Up Surround]` is `.borderedProminent`, opens the Room window.
+`[Set Up OpenSurround]` is `.borderedProminent`, opens the Room window.
 
 ### 3.3 Room window
 
@@ -295,7 +295,7 @@ Scale of the sketch: 1 character ≈ 10 pt.
 - A disconnected speaker uses its saved `name` (new field) and glyph `speaker.slash.fill`; its
   checkbox stays ticked; its row is at 60 % opacity.
 - When 8 speakers are ticked, the other checkboxes are disabled with
-  `.help("Surround can play on up to 8 speakers. Untick one to add another.")`.
+  `.help("OpenSurround can play on up to 8 speakers. Untick one to add another.")`.
 - Context menu on a row: "Show Details" (selects it, opens inspector), "Stop Using" (unticks).
 
 #### 3.3.3 Room plan (the hero)
@@ -391,7 +391,7 @@ Width 300 (min 280, max 360). `Form` with `.formStyle(.grouped)`. Sections:
 - `Toggle("Wired speakers only")` → `settings.wiredOnly`. Helper: "Pauses Bluetooth speakers so
   sound is less late. Good for games."
 - `Toggle("Match speaker tone")` → `settings.matchTone`. Helper: "Makes your speakers sound alike.
-  Surround measures each one when you line them up."
+  OpenSurround measures each one when you line them up."
 - If the Task 12 real-5.1 switch exists: `Toggle("Real 5.1 from apps")`, helper "Uses true
   surround when an app sends it. Needs the Mac’s output set up first." Otherwise nothing.
 
@@ -436,11 +436,11 @@ Width 300 (min 280, max 360). `Form` with `.formStyle(.grouped)`. Sections:
 │  ▌  ▌     ▌        ▌  ▌  ▌            │  10 bars hanging down
 │  ▌        ▌           ▌               │
 │ Low                         High      │
-│ How much Surround turns each pitch    │
+│ How much OpenSurround turns each pitch    │
 │ down so this speaker sounds like the  │
 │ others. Longer bar = turned down more.│
 ├ DROPOUTS ─────────────────────────────┤
-│ 0 since Surround started              │
+│ 0 since OpenSurround started              │
 │ A dropout is a short gap in the sound.│
 └───────────────────────────────────────┘
 ```
@@ -458,7 +458,7 @@ Width 300 (min 280, max 360). `Form` with `.formStyle(.grouped)`. Sections:
 | Width | `speakers[uid].width` 0…3 step 0.1 | Value "0.5 m". |
 | Plays deep bass | `speakers[uid].hasBass` | Checkbox. |
 | Tone | `speakers[uid].eqDb` | `ToneBars` (§4.7). When `eqDb == nil`: text "Not measured yet. Line up your speakers to match their tone." When `matchTone` is off: bars at 40 % opacity + "Tone matching is off." |
-| Dropouts | `model.underruns[uid]` | "\(n) since Surround started"; when stuttering: "\(n) since Surround started · \(m) in the last minute". Off: "—". |
+| Dropouts | `model.underruns[uid]` | "\(n) since OpenSurround started"; when stuttering: "\(n) since OpenSurround started · \(m) in the last minute". Off: "—". |
 
 The whole inspector is disabled (40 % opacity, not hidden) for a disconnected speaker, except the
 header switch.
@@ -478,7 +478,7 @@ From the listener: dx = speaker.x − listener.x, dy = speaker.y − listener.y,
 
 Shown inside the Room window while `settings.onboarded == false`. The window is resized to
 **760 × 620 pt** and not resizable below that. No sidebar, no inspector, no toolbar items except
-the title "Set Up Surround".
+the title "Set Up OpenSurround".
 
 Layout of every step (scale 1 char ≈ 10 pt):
 ```
@@ -506,12 +506,12 @@ Target timing from first launch: hear sound at about 80 s (welcome 10 s, permiss
 
 **Step 1 — Welcome and sound capture**
 - Symbol `hifispeaker.2.fill`. Title "Play your Mac on all your speakers".
-- Body: "Surround sends your Mac’s sound to several speakers at once, lines them up in time, and
+- Body: "OpenSurround sends your Mac’s sound to several speakers at once, lines them up in time, and
   spreads the sound around you."
-- Content: a card with `waveform` 20 pt and "First, Surround needs permission to hear what your Mac
+- Content: a card with `waveform` 20 pt and "First, OpenSurround needs permission to hear what your Mac
   plays. macOS will ask you. The sound never leaves this Mac."
 - Primary "Allow Sound Capture" → `model.askForCapture()` (new, §6.2), then go to step 2 when it
-  returns (macOS gives no answer Surround can read; step 4 finds out). Secondary (borderless)
+  returns (macOS gives no answer OpenSurround can read; step 4 finds out). Secondary (borderless)
   "Skip Set-Up" → sets `onboarded = true` and shows the room.
 - Helper under the card: "If you click Don’t Allow, you can change it later in System Settings."
 
@@ -550,10 +550,10 @@ Target timing from first launch: hear sound at about 80 s (welcome 10 s, permiss
   - `model.showsCaptureHint` (5 s of silence while running): the **capture-blocked card** replaces
     the status line:
     ```
-    ⛔ Surround can’t hear your Mac
-       If something is playing and the meters stay still, allow Surround in
+    ⛔ OpenSurround can’t hear your Mac
+       If something is playing and the meters stay still, allow OpenSurround in
        System Settings › Privacy & Security › Screen & System Audio Recording.
-       Then click Try Again. If it still stays silent, quit and reopen Surround.
+       Then click Try Again. If it still stays silent, quit and reopen OpenSurround.
        [Open System Settings]  [Try Again]
     ```
     Error glyph `exclamationmark.octagon.fill` multicolor. "Try Again" sets running off then on.
@@ -561,7 +561,7 @@ Target timing from first launch: hear sound at about 80 s (welcome 10 s, permiss
 
 **Step 5 — Line up**
 - Symbol `waveform.badge.mic`. Title "Line up your speakers".
-- Body: "Surround plays a short sound from each speaker and listens with a microphone. Then every
+- Body: "OpenSurround plays a short sound from each speaker and listens with a microphone. Then every
   speaker plays at exactly the same moment."
 - Content: the `LineUpPanel` (§3.5) in its prepare / running / results states, without its own
   title and buttons; Primary is "Start" (prepare), "Stop" (running) or "Continue" (results).
@@ -574,7 +574,7 @@ Target timing from first launch: hear sound at about 80 s (welcome 10 s, permiss
 - Symbol `checkmark.circle` (accent, hierarchical). Title "You’re all set".
 - Body built from state: "\(n) speakers · Lined up · Sound is \(ms) ms late." (or "… · Timing is
   the Mac’s guess …").
-- Content: two tip rows: `hifispeaker.2` + "Open Surround any time from the menu bar." and
+- Content: two tip rows: `hifispeaker.2` + "Open OpenSurround any time from the menu bar." and
   `film` + "Pick Film, Music, Game or Night for one-click settings."
 - Primary "Finish" → `settings.onboarded = true`; the window becomes the Room (animated per §4.8),
   resized to 1120 × 720.
@@ -592,7 +592,7 @@ right-aligned, 8 pt apart.
 ```
 ┌──────────────────────────────────────────────────────┐
 │ Line Up Speakers                                     │
-│ Surround plays a short sound from each speaker, one  │
+│ OpenSurround plays a short sound from each speaker, one  │
 │ at a time, and listens with a microphone. Then it    │
 │ sets each speaker’s delay, loudness and tone.        │
 │                                                      │
@@ -645,7 +645,7 @@ right-aligned, 8 pt apart.
 #### 3.5.4 Sync check (inside results)
 
 Check Sync → `model.checkSync()` (new). While running the results block is replaced by
-"Checking sync… Surround plays 8 clicks from each speaker." + indeterminate `ProgressView`.
+"Checking sync… OpenSurround plays 8 clicks from each speaker." + indeterminate `ProgressView`.
 Outcome line replaces it (and is also shown in the Room inspector):
 - Pass: `checkmark` + **"In sync."** + " All speakers arrive within \(max) ms of each other.
   Checked at 14:05."
@@ -660,7 +660,7 @@ Pass threshold: `SelfTestReport.passed` (≤ 5 ms, no dropouts). `x` = that spea
 
 | Cause | Glyph | Title | Body | Action |
 |---|---|---|---|---|
-| Microphone not allowed (`showsMicHint` before the run) | `mic.slash.fill` | "Surround can’t use the microphone" | "It needs the microphone only while lining up speakers. Allow it in System Settings › Privacy & Security › Microphone." | [Open System Settings] |
+| Microphone not allowed (`showsMicHint` before the run) | `mic.slash.fill` | "OpenSurround can’t use the microphone" | "It needs the microphone only while lining up speakers. Allow it in System Settings › Privacy & Security › Microphone." | [Open System Settings] |
 | `CalibrationError.silentMicrophone` | `mic.slash.fill` | "The microphone heard only silence" | "Check it’s allowed in System Settings › Privacy & Security › Microphone, or choose another microphone." | [Open System Settings] |
 | `.droppedAudio` | warning | "The microphone missed some sound" | "Try again. If it keeps happening, choose another microphone." | [Try Again] |
 | `.noUsableAudio` | warning | "The microphone gave no usable sound" | "Choose another microphone and try again." | [Try Again] |
@@ -697,7 +697,7 @@ aspect-fit on black):
   does not exist yet; `.help("Jumping to a point isn’t available yet.")`.
 - Channel badge: capsule, `Style.caption` semibold, 6 × 2 pt padding, 1 pt `Style.outline` stroke,
   text "5.1" or "Stereo". `.help`: "5.1: real surround from the file. Each sound comes from where
-  the film-maker put it." / "Stereo: Surround spreads it using your Surround setting (3D,
+  the film-maker put it." / "Stereo: OpenSurround spreads it using your Surround setting (3D,
   Ambience or Stereo)."
 - Starting (before the picture starts, up to the total delay): play button replaced by a small
   `ProgressView`; elapsed shows "Starting…".
@@ -727,7 +727,7 @@ Title/artist/artwork from the asset's common metadata; title falls back to the f
 - `exclamationmark.triangle.fill` multicolor 32 pt, title, body, `[Choose Another File…]`.
 - Unreadable: "Can’t play “\(name)”" / "macOS can’t open this kind of file. MP4, MOV and M4A files
   work. MKV files don’t yet."
-- Protected: "“\(name)” is copy-protected" / "Surround can’t play protected films or music."
+- Protected: "“\(name)” is copy-protected" / "OpenSurround can’t play protected films or music."
 - No sound: "“\(name)” has no sound" / "Choose a file with sound."
 
 ### 3.7 Source chooser (popover, inline)
@@ -778,15 +778,15 @@ Copy (title / body / buttons). `\(name)` is the device's name; lists of names us
 
 | Case | Title | Body | Buttons |
 |---|---|---|---|
-| startFailed | "Surround couldn’t start" | the model's message (rewritten strings, §6.5) | [Try Again] |
+| startFailed | "OpenSurround couldn’t start" | the model's message (rewritten strings, §6.5) | [Try Again] |
 | noSpeaker | "No speakers chosen" | popover: "Tick at least one speaker in the Room window." window: "Tick at least one speaker in the list." | popover: [Open Room…] |
-| captureSilent | "No sound is reaching Surround" | "Play something. If it stays silent, allow Surround in System Settings › Privacy & Security › Screen & System Audio Recording." | [Open System Settings] |
+| captureSilent | "No sound is reaching OpenSurround" | "Play something. If it stays silent, allow OpenSurround in System Settings › Privacy & Security › Screen & System Audio Recording." | [Open System Settings] |
 | lost | "\(name) disconnected" | "The other speakers keep playing. It rejoins by itself when it’s back." | [OK] (dismiss) |
 | stuttering, Bluetooth | "\(name) is stuttering" | "It had \(n) dropouts in the last minute. Move it closer to the Mac, or play only through wired speakers for now." | [Wired Speakers Only] |
 | stuttering, wired | "\(name) is stuttering" | "It had \(n) dropouts in the last minute. Your Mac may be busy. Closing heavy apps can help." | — |
 | notHeard, one | "Couldn’t hear \(name)" | "Turn it up, or move the microphone closer, then line up again. It keeps its old timing." | [Line Up Again] |
 | notHeard, several | "Couldn’t hear \(n) speakers" | "\(names). Turn them up, or move the microphone closer, then line up again. They keep their old timing." | [Line Up Again] |
-| micBlocked | "Surround can’t use the microphone" | "It needs the microphone only while lining up speakers. Allow it in System Settings › Privacy & Security › Microphone." | [Open System Settings] |
+| micBlocked | "OpenSurround can’t use the microphone" | "It needs the microphone only while lining up speakers. Allow it in System Settings › Privacy & Security › Microphone." | [Open System Settings] |
 | moved | "Line up again after moving speakers" | "You moved \(names) since lining up. Lining up again keeps the loudness balanced." | [Line Up Again] |
 | noRear | "No speakers behind you" | "Surround effects are off. Drag a speaker behind the arrow to turn them on." | — |
 | guessing | "Timing is the Mac’s guess" | "Line up your speakers so they play at exactly the same moment." | [Line Up Speakers…] |
@@ -988,7 +988,7 @@ zero-size, `opacity(0)`, `accessibilityHidden(true)` button in the toolbar's bac
 | Popover | ⌘1 ⌘2 ⌘3 ⌘4 | Film, Music, Game, Night |
 | Popover | ⌘R | Open Room… |
 | Popover | ⌘O | Play File… |
-| Popover | ⌘Q | Quit Surround |
+| Popover | ⌘Q | Quit OpenSurround |
 | Room | ⌘1 … ⌘4 | scenes |
 | Room | ⌘L | Line Up Speakers… |
 | Room | ⌘O | Play File… |
@@ -1042,7 +1042,7 @@ milliseconds say "milliseconds"; metres say "metres".
 | App row | `\(app)` | `chosen` / `not chosen` | — |
 | Delay | `Sound is 309 milliseconds late` | — | — |
 | Copy | `Copy delay` | — | `Copies 309 for your video player’s audio delay setting.` |
-| Play File… | `Play a file` | — | `Opens a film or music file in Surround’s player.` |
+| Play File… | `Play a file` | — | `Opens a film or music file in OpenSurround’s player.` |
 | Open Room… | `Open Room window` | — | — |
 | More | `More` | — | `Text size, set-up and quit.` |
 | Now-playing pause/play | `Pause` / `Play` | — | — |
@@ -1082,7 +1082,7 @@ milliseconds say "milliseconds"; metres say "metres".
 | Width | `Width of \(name)` | `0.5 metres` | `The space between its left and right sides.` |
 | Plays deep bass | `\(name) plays deep bass` | `on` / `off` | — |
 | Tone bars | `Tone match for \(name)` | `Turned down most in \(band name of the most-cut band), by \(n) decibels.` or `Not measured yet` | — |
-| Dropouts | `Dropouts` | `0 since Surround started` | `A dropout is a short gap in the sound.` |
+| Dropouts | `Dropouts` | `0 since OpenSurround started` | `A dropout is a short gap in the sound.` |
 | Banner | container label `Problem: \(title)` | body text | — |
 | Banner close | `Dismiss` | — | — |
 
@@ -1225,8 +1225,8 @@ Replace these user-facing strings (text only, logic unchanged):
 | `AppModel.noSpeakerMessage` | "Tick at least one speaker in the room window." | "Tick at least one speaker in the Room window." |
 | `AppModel.captureHint` | (current) | body of `.captureSilent` (§3.9) |
 | `AppModel.micHint` | (current) | body of `.micBlocked` |
-| `start()` rate failure | "Surround cannot use the capture rate of \(rate) Hz." | "Surround can’t work with your Mac’s current sound settings. Try another output in System Settings › Sound, then try again." |
-| `AudioError.tooManySpeakers` | "Surround can play on at most 8 speakers." | "Surround can play on up to 8 speakers. Untick one to add another." |
+| `start()` rate failure | "Surround cannot use the capture rate of \(rate) Hz." | "OpenSurround can’t work with your Mac’s current sound settings. Try another output in System Settings › Sound, then try again." |
+| `AudioError.tooManySpeakers` | "OpenSurround can play on at most 8 speakers." | "OpenSurround can play on up to 8 speakers. Untick one to add another." |
 | `AudioError.deviceGone` | (current) | "\(name) isn’t connected." |
 | `AudioError.osStatus` | (current) | "\(name) couldn’t start. Try switching it off and on." (keep the code in the log, not the text) |
 | `CalibrationError.*` | (current) | bodies from §3.5.5 |

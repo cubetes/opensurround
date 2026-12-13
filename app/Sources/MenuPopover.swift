@@ -388,7 +388,7 @@ struct MenuPopover: View {
             Button { if model.openFile() { openWindow(id: "player") } } label: { Text("Play File…").textStyle(.body).hitTarget() }
                 .keyboardShortcut("o")
                 .accessibilityLabel("Play a file").accessibilityInputLabels(["Play File", "Play a file"])
-                .accessibilityHint("Opens a film or music file in Surround’s player.")
+                .accessibilityHint("Opens a film or music file in OpenSurround’s player.")
             Button { openRoom() } label: { Text("Open Room…").textStyle(.body).hitTarget() }
                 .keyboardShortcut("r")
                 .accessibilityLabel("Open Room window")
@@ -407,7 +407,7 @@ struct MenuPopover: View {
                     openRoom()
                 }
                 Divider()
-                Button("Quit Surround") { NSApp.terminate(nil) }   // ⌘Q lives on the hidden button in the popover's background
+                Button("Quit OpenSurround") { NSApp.terminate(nil) }   // ⌘Q lives on the hidden button in the popover's background
             } label: {
                 Image(systemName: "ellipsis.circle").frame(minWidth: 24, minHeight: 24)
             }

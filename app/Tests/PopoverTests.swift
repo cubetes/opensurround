@@ -20,12 +20,12 @@ struct PopoverTests {
     }
 
     @Test func menuBarLabelSaysOffOnOrWhatNeedsAttention() {
-        #expect(Problems.menuBarLabel(running: false, playing: 4, attention: "x") == "Surround, off")
-        #expect(Problems.menuBarLabel(running: true, playing: 4, attention: nil) == "Surround, on, playing on 4 speakers")
-        #expect(Problems.menuBarLabel(running: true, playing: 1, attention: nil) == "Surround, on, playing on 1 speaker")
-        #expect(Problems.menuBarLabel(running: true, playing: 0, attention: nil) == "Surround, on")
+        #expect(Problems.menuBarLabel(running: false, playing: 4, attention: "x") == "OpenSurround, off")
+        #expect(Problems.menuBarLabel(running: true, playing: 4, attention: nil) == "OpenSurround, on, playing on 4 speakers")
+        #expect(Problems.menuBarLabel(running: true, playing: 1, attention: nil) == "OpenSurround, on, playing on 1 speaker")
+        #expect(Problems.menuBarLabel(running: true, playing: 0, attention: nil) == "OpenSurround, on")
         #expect(Problems.menuBarLabel(running: true, playing: 4, attention: "HK Onyx Studio is stuttering")
-                == "Surround, needs attention: HK Onyx Studio is stuttering")
+                == "OpenSurround, needs attention: HK Onyx Studio is stuttering")
     }
 
     @Test func soundFromValueNamesTheFirstAppAndCountsTheRest() {
@@ -132,7 +132,7 @@ struct PopoverTests {
     @Test func theStatusLineAndIconLabelComeFromTheModel() {
         let m = AppModel(sample: UISnapshots.sample())
         #expect(m.statusLine == "Playing on 4 speakers · Lined up")
-        #expect(m.menuBarLabel == "Surround, needs attention: HK Onyx Studio is stuttering")
+        #expect(m.menuBarLabel == "OpenSurround, needs attention: HK Onyx Studio is stuttering")
         var s = UISnapshots.sample()
         s.settings.speakers["onyx"]?.measuredLatencyMs = nil
         #expect(AppModel(sample: s).statusLine == "Playing on 4 speakers · Timing is the Mac’s guess")

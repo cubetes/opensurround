@@ -264,7 +264,7 @@ struct RoomWindow: View {
                 .keyboardShortcut("o")
                 .help("Play File…")
                 .accessibilityLabel("Play a file")
-                .accessibilityHint("Opens a film or music file in Surround’s player.")
+                .accessibilityHint("Opens a film or music file in OpenSurround’s player.")
         }
         ToolbarItem(placement: .primaryAction) {
             Button { inspectorShown.toggle() } label: { Label("Inspector", systemImage: "sidebar.right") }
@@ -350,7 +350,7 @@ struct RoomWindow: View {
             Toggle("Use \(r.name)", isOn: Binding(get: { on }, set: { model.setUsed(r.uid, $0) }))
                 .toggleStyle(.checkbox).labelsHidden()
                 .disabled(!canTick)
-                .help(canTick ? "" : "Surround can play on up to 8 speakers. Untick one to add another.")
+                .help(canTick ? "" : "OpenSurround can play on up to 8 speakers. Untick one to add another.")
                 .accessibilityLabel("Use \(r.name)")
                 .accessibilityValue(on ? "on" : "off")
             DeviceGlyph(transport: r.transport, connected: r.connected, column: 22)

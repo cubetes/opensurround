@@ -230,14 +230,14 @@ struct PlayerView: View {
 
     static func badgeHelp(channels: Int) -> String {
         channels == 6 ? "5.1: real surround from the file. Each sound comes from where the film-maker put it."
-                      : "Stereo: Surround spreads it using your Surround setting (3D, Ambience or Stereo)."
+                      : "Stereo: OpenSurround spreads it using your Surround setting (3D, Ambience or Stereo)."
     }
 
     /// Title and body of the error page (design §3.6).
     static func errorCopy(_ e: AppModel.OpenError) -> (title: String, body: String) {
         switch e.kind {
         case .unreadable: ("Can’t play “\(e.fileName)”", "macOS can’t open this kind of file. MP4, MOV and M4A files work. MKV files don’t yet.")
-        case .protected: ("“\(e.fileName)” is copy-protected", "Surround can’t play protected films or music.")
+        case .protected: ("“\(e.fileName)” is copy-protected", "OpenSurround can’t play protected films or music.")
         case .noSound: ("“\(e.fileName)” has no sound", "Choose a file with sound.")
         }
     }

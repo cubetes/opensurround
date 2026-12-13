@@ -98,7 +98,7 @@ final class AppModel {
     /// The rate used while no tap exists yet (chosen apps not playing); a tap with another rate restarts the engine.
     // lean: the tap-only aggregate ran at 48 kHz on this Mac whatever the output's rate; read it if a Mac differs.
     nonisolated static let waitingRate = 48000.0
-    nonisolated static let captureHint = "Play something. If it stays silent, allow Surround in System Settings › Privacy & Security › Screen & System Audio Recording."
+    nonisolated static let captureHint = "Play something. If it stays silent, allow OpenSurround in System Settings › Privacy & Security › Screen & System Audio Recording."
     nonisolated static let micHint = "It needs the microphone only while lining up speakers. Allow it in System Settings › Privacy & Security › Microphone."
 
     @ObservationIgnored private lazy var audio = AudioDevices()   // lazy: the snapshot model never touches Core Audio
@@ -679,7 +679,7 @@ final class AppModel {
 
     nonisolated static func finishedText(_ fileName: String) -> String { "Finished playing \(fileName)" }
 
-    nonisolated static let readFailedMessage = "Surround stopped the file: part of it could not be read."
+    nonisolated static let readFailedMessage = "OpenSurround stopped the file: part of it could not be read."
 
     /// Asks for a film or music file and plays it. Returns whether the Player window has something to show (a file opening, or why it would not open).
     @discardableResult func openFile() -> Bool {

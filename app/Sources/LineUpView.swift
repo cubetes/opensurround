@@ -174,7 +174,7 @@ struct LineUpPanel: View {
         VStack(alignment: .leading, spacing: 16) {
             title("Line Up Speakers")
             if !embedded {   // the set-up step's own text says this
-                Text("Surround plays a short sound from each speaker, one at a time, and listens with a microphone. Then it sets each speaker’s delay, loudness and tone.")
+                Text("OpenSurround plays a short sound from each speaker, one at a time, and listens with a microphone. Then it sets each speaker’s delay, loudness and tone.")
                     .fixedSize(horizontal: false, vertical: true)
             }
             micPicker
@@ -334,7 +334,7 @@ struct SyncBlock: View {
         if model.checkingSync {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Checking sync…").textStyle(.headline)
-                Text("Surround plays 8 clicks from each speaker.").textStyle(.callout).foregroundStyle(Style.helper)
+                Text("OpenSurround plays 8 clicks from each speaker.").textStyle(.callout).foregroundStyle(Style.helper)
                 ProgressView().progressViewStyle(.linear).accessibilityLabel("Checking sync")
             }
         } else if let failure = model.syncFailure {

@@ -9,7 +9,7 @@ enum AudioError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .deviceGone(let name): return "\(name) isn’t connected."
-        case .tooManySpeakers: return "Surround can play on up to 8 speakers. Untick one to add another."
+        case .tooManySpeakers: return "OpenSurround can play on up to 8 speakers. Untick one to add another."
         case .nothingPlaying: return "None of the chosen apps is playing."
         case .osStatus(_, let what): return what
         }
@@ -22,12 +22,12 @@ enum AudioError: LocalizedError {
     }
 
     // Texts the user can read (design §6.5): plain words, the speaker's or microphone's name where there is one, a full stop.
-    static let listenFailed = "Surround couldn’t listen to your Mac’s sound. Try again."
-    static let soundSettings = "Surround can’t work with your Mac’s current sound settings. Try another output in System Settings › Sound, then try again."
+    static let listenFailed = "OpenSurround couldn’t listen to your Mac’s sound. Try again."
+    static let soundSettings = "OpenSurround can’t work with your Mac’s current sound settings. Try another output in System Settings › Sound, then try again."
     static func speakerStart(_ name: String) -> String { "\(name) couldn’t start. Try switching it off and on." }
     static func speakerFormat(_ name: String) -> String { "\(name) can’t play this way. Try another speaker." }
     static func micFormat(_ name: String) -> String { "\(name) can’t be used as a microphone. Try another one." }
-    static func micOpen(_ name: String) -> String { "Surround couldn’t open \(name). Try another microphone." }
+    static func micOpen(_ name: String) -> String { "OpenSurround couldn’t open \(name). Try another microphone." }
     static func micStart(_ name: String) -> String { "\(name) couldn’t start. Try another microphone." }
     static func micStop(_ name: String) -> String { "\(name) didn’t stop cleanly. Try again." }
     /// Every text above and the fixed ones, for a test that checks their form.

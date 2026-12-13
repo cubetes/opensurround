@@ -83,7 +83,7 @@ struct LineUpTests {
     @Test func everyErrorPageHasTheDesignsGlyphTitleBodyAndButton() {
         typealias F = CalibrationFailure
         let rows: [(F, String, String, String, ProblemButton?)] = [
-            (.micNotAllowed, "mic.slash.fill", "Surround can’t use the microphone", AppModel.micHint, .openMicSettings),
+            (.micNotAllowed, "mic.slash.fill", "OpenSurround can’t use the microphone", AppModel.micHint, .openMicSettings),
             (.silentMicrophone, "mic.slash.fill", "The microphone heard only silence",
              "Check it’s allowed in System Settings › Privacy & Security › Microphone, or choose another microphone.", .openMicSettings),
             (.droppedAudio, "exclamationmark.triangle.fill", "The microphone missed some sound",

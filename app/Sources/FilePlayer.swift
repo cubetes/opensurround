@@ -11,7 +11,7 @@ extension FilePlayerError: LocalizedError {
         switch self {
         case .noAudioTrack: "This file has no sound."
         case .protected: "This file is copy-protected and cannot be played here."
-        case .unreadable: "Surround could not open this file."
+        case .unreadable: "OpenSurround could not open this file."
         }
     }
 }
