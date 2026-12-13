@@ -178,6 +178,28 @@ struct LineUpTests {
         #expect(UISnapshots.shot(named: "35")?.textSize == "largest" && step(model(35)) == .results)
     }
 
+    @Test func aSyncCheckWaitsLongEnoughThatItsOwnHandOversAreNotDropouts() {
+        // Final review I-3. The engine counts a source that comes back within 0.5 s of running dry as a dropout,
+        // and a speaker still playing when the next source's stamps jump as one too.
+        let ahead = Double(FilePlayer.pushAheadNs) / 1e6, lead = Double(FilePlayer.startLeadNs) / 1e6
+        for total in [nil, 0, 60, 81, 400, 1560] as [Double?] {
+            let wait = AppModel.syncHandOverMs(totalDelayMs: total), t = total ?? engine_base_ms()
+            #expect(wait >= t + ahead + 20, "\(String(describing: total))")   // every speaker heard the last block pushed and faded out (20 ms)
+            #expect(wait + lead > 500, "\(String(describing: total))")        // start: the first click block, stamped `lead` ahead, comes over 0.5 s after the Mac's last
+            #expect(wait - ahead > 500, "\(String(describing: total))")       // end: the Mac's first block comes over 0.5 s after the check's last, pushed `ahead` early
+        }
+    }
+
+    @Test func tryAgainDuringALineUpLeavesTheEngineAlone() {
+        // Final review R-1: "Try Again" must not stop everything (and free the engine) under a running line-up or sync check.
+        var s = UISnapshots.sample()
+        s.calibrating = true
+        let m = AppModel(sample: s)
+        let playing = m.playing
+        m.tryAgain()
+        #expect(!playing.isEmpty && m.playing == playing)
+    }
+
     @Test func theSheetCannotCloseWhileSomethingMakesSound() {
         #expect(LineUp.canDismiss(calibrating: false, checkingSync: false))
         #expect(!LineUp.canDismiss(calibrating: true, checkingSync: false))

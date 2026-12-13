@@ -86,7 +86,7 @@ enum LineUp {
     /// Start needs Surround on with a speaker playing, and no file in the way.
     static func canStart(running: Bool, playing: Set<String>, refusal: String?) -> Bool { running && !playing.isEmpty && refusal == nil }
 
-    /// The sheet may close (Done, Esc) only while no line-up or sync check is making sound.
+    /// The sheet may close (Done, Esc) only while no line-up or sync check is making sound; while one is, Esc is its Stop.
     static func canDismiss(calibrating: Bool, checkingSync: Bool) -> Bool { !calibrating && !checkingSync }
 
     /// Spoken when the line-up ends (design §5.6).
@@ -298,10 +298,14 @@ struct LineUpPanel: View {
                 Spacer()
                 Button { model.stopLineUp() } label: { Text("Stop").textStyle(.body) }.keyboardShortcut(.cancelAction)
             case .results:
-                Button { model.checkSync() } label: { Text("Check Sync").textStyle(.body) }
-                    .disabled(!model.canCheckSync)
-                    .accessibilityLabel("Check sync")
-                    .accessibilityHint(model.canCheckSync ? "Plays clicks from every speaker and checks they arrive together." : "Line up every speaker first.")
+                if model.checkingSync {
+                    Button { model.stopLineUp() } label: { Text("Stop").textStyle(.body) }.keyboardShortcut(.cancelAction)
+                } else {
+                    Button { model.checkSync() } label: { Text("Check Sync").textStyle(.body) }
+                        .disabled(!model.canCheckSync)
+                        .accessibilityLabel("Check sync")
+                        .accessibilityHint(model.canCheckSync ? "Plays clicks from every speaker and checks they arrive together." : "Line up every speaker first.")
+                }
                 Spacer()
                 Button { model.calibrate() } label: { Text("Line Up Again").textStyle(.body) }.disabled(model.checkingSync || !canStart)
                 Button { dismiss() } label: { Text("Done").textStyle(.body) }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)

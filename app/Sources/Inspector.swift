@@ -305,11 +305,16 @@ struct RoomInspector: View {
                     .disabled(!lineUpReady)
                     .accessibilityLabel("Line up speakers")
                     .accessibilityHint(lineUpReady ? "Plays a short sound from each speaker and measures it with a microphone." : "Turn Surround on first.")
-                Button { model.checkSync() } label: { Text("Check Sync").frame(maxWidth: .infinity).hitTarget() }
-                    .buttonStyle(.bordered).controlSize(s.textScale >= 1.4 ? .large : .regular)
-                    .disabled(!model.canCheckSync)
-                    .accessibilityLabel("Check sync")
-                    .accessibilityHint(model.canCheckSync ? "Plays clicks from every speaker and checks they arrive together." : "Line up every speaker first.")
+                if model.checkingSync {
+                    Button { model.stopLineUp() } label: { Text("Stop").frame(maxWidth: .infinity).hitTarget() }
+                        .buttonStyle(.bordered).controlSize(s.textScale >= 1.4 ? .large : .regular)
+                } else {
+                    Button { model.checkSync() } label: { Text("Check Sync").frame(maxWidth: .infinity).hitTarget() }
+                        .buttonStyle(.bordered).controlSize(s.textScale >= 1.4 ? .large : .regular)
+                        .disabled(!model.canCheckSync)
+                        .accessibilityLabel("Check sync")
+                        .accessibilityHint(model.canCheckSync ? "Plays clicks from every speaker and checks they arrive together." : "Line up every speaker first.")
+                }
                 SyncBlock(model: model)
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: "iphone").font(.system(size: 14)).foregroundStyle(Style.helper).accessibilityHidden(true)

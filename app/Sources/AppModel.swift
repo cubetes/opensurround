@@ -503,7 +503,7 @@ final class AppModel {
         uids.filter { settings.speakers[$0]?.measuredLatencyMs == nil }.sorted()
     }
 
-    /// Stop button of the line-up sheet: the run ends through its normal cancellation path and keeps every old value.
+    /// Stop button of a line-up or a sync check: the run ends through its normal cancellation path and keeps every old value.
     func stopLineUp() { calibrationTask?.cancel() }
 
     /// The sheet closed: the next one starts at its first page. The sync result stays; the Room inspector shows it too.
@@ -543,6 +543,9 @@ final class AppModel {
         try? await Task.sleep(for: .milliseconds(50))
         tap?.stop()
         tap = nil
+        let testTotalMs = Self.delays(latenciesMs: speakers.map(\.latencyMs), nudgesMs: speakers.map { _ in 0 }).totalMs
+        let handOver = Duration.milliseconds(Int(Self.syncHandOverMs(totalDelayMs: max(totalDelayMs ?? 0, testTotalMs)).rounded()))
+        try? await Task.sleep(for: handOver)   // the Mac's sound plays out first, so the switch to the clicks is not counted as a dropout
         // The clicks go through the stereo push, which master scales and the 3D mode moves to the centre: set up as the command-line self-test does.
         engine_set_upmix_mode(engine, UInt32(Self.syncCheckSetup.upmixMode))
         engine_set_master(engine, Self.syncCheckSetup.master)
@@ -556,6 +559,7 @@ final class AppModel {
             calibrationStatus = error.localizedDescription
             syncFailure = CalibrationFailure(error, name: speakerName, microphone: mic.name)
         }
+        await Task { try? await Task.sleep(for: handOver) }.value   // the clicks play out before capture resumes, after a Stop too (not cancelled with the run)
         checkingSync = false
         finishCalibration(engine: engine)
     }
@@ -789,7 +793,16 @@ final class AppModel {
 
     /// Long enough for every block already pushed (up to the start lead ahead) to be heard and fade out, so the next
     /// source's first block never cuts into sound still playing.
-    private var playOutMs: Double { (totalDelayMs ?? engine_base_ms()) + Double(FilePlayer.startLeadNs) / 1e6 }
+    private var playOutMs: Double { Self.playOutMs(totalDelayMs: totalDelayMs) }
+
+    nonisolated static func playOutMs(totalDelayMs: Double?) -> Double { (totalDelayMs ?? engine_base_ms()) + Double(FilePlayer.startLeadNs) / 1e6 }
+
+    /// The wait at each end of a sync check, between one source stopping and the next starting: every speaker plays out, and
+    /// the next source's first block is stamped over 0.5 s (the engine's underrun window) after the last one, even when that
+    /// one was pushed early (the test feeder pushes `FilePlayer.pushAheadNs` ahead, as files do). Neither hand-over is a dropout.
+    nonisolated static func syncHandOverMs(totalDelayMs: Double?) -> Double {
+        max(playOutMs(totalDelayMs: totalDelayMs), 500 + Double(FilePlayer.pushAheadNs) / 1e6 + 50)
+    }
 
     private var pictureDelayMs: Double {
         FilePlayer.pictureDelayMs(mixTotalMs: mixTotalMs, channels: filePlayer?.channels ?? 2, upmixMode: settings.upmixMode,
@@ -1066,6 +1079,7 @@ final class AppModel {
     /// Bring the running audio in line with `settings` and `devices`.
     /// The tap mutes the Mac while it runs, so it runs only while at least one output plays.
     private func apply() {
+        guard !calibrating else { return }   // a running line-up or sync check still uses the engine; its end calls this again
         guard settings.running, !isUnitTestHost else {
             clearFailure()
             stopAll()
