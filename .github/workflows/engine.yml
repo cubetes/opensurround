@@ -1,0 +1,8 @@
+name: engine
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: macos-latest # Apple silicon, the only target the app builds for
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release --manifest-path engine/Cargo.toml
