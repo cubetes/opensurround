@@ -80,6 +80,8 @@ struct InterfaceModelTests {
         #expect(Problems.roles(matrix: m, hasBass: false) == [0, 2, 4])
         #expect(Problems.roles(matrix: m, hasBass: true) == [0, 3, 2, 4])
         #expect(Problems.roles(matrix: [1, 2, 3], hasBass: true).isEmpty)
+        // A snapped channel is split 0.7071 on each driver: it still comes before a panned one louder on one driver only.
+        #expect(Problems.roles(matrix: [0.7071, 0, 0, 0, 0, 0,   0.7071, 0, 0.86, 0, 0, 0], hasBass: false) == [0, 2])
     }
 
     @Test func rolesComeFromDirectionAlone() {

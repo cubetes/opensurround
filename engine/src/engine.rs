@@ -2,6 +2,7 @@
 //! Threads: one control thread (add/remove/set_*), one capture thread (push_*), and one audio
 //! thread per slot (render). Everything reachable from push_* and render is allocation- and
 //! lock-free; each side's private state is guarded by a try-flag that never waits.
+// lean: one control thread only (add/remove/set_* from two threads at once can race on a slot); guard them if a second caller appears
 use crate::dynamics::{Dialogue, NightMode};
 use crate::eq::{Eq, EQ_BANDS, EQ_WORDS};
 use crate::resample::Resampler;
@@ -16,6 +17,7 @@ use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
 const CHUNK: usize = 4096; // push scratch, frames
 const MARGIN: f64 = 8192.0; // frames kept clear of the ring's overwrite point: > one chunk + one fade
+// lean: MARGIN assumes at most 8,192 frames per render call; raise it (and the ring) if a device ever asks for larger buffers
 const FADE_S: f64 = 0.020;
 const KEEP_S: f64 = 0.010; // starvation threshold: source that must remain ahead of pos
 const REALIGN_S: f64 = 0.005; // |smoothed error| above this re-aligns

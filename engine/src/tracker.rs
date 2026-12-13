@@ -36,6 +36,7 @@ const LIMIT: f64 = 0.005; // ±0.5 % rate range
 // PI gains for a loop at WN rad/s, critically damped. The plant is d(error)/dt = 48,000 × rate offset,
 // so gains are per frame: KP = 2·WN/48k, KI = WN²/48k. WN well below 1/SMOOTH_S keeps the low-pass lag small.
 const WN: f64 = 0.1;
+// lean: the gains assume a 48 kHz capture rate (the plant scales with it); derive them from the rate if a tap ever runs at another rate
 const KP: f64 = 2.0 * WN / 48_000.0;
 const KI: f64 = WN * WN / 48_000.0;
 

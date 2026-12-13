@@ -257,12 +257,13 @@ enum Problems {
     }
 
     /// Bed channels a speaker mainly carries from its steering matrix (12 floats: left driver's six bed gains, then the right's):
-    /// those with gain of 0.35 or more on either driver, strongest first. The bass channel (3) only for a speaker with bass.
+    /// those with gain of 0.35 or more on either driver, strongest (most power on the speaker) first. The bass channel (3) only for a
+    /// speaker with bass. Power, not one driver's gain: a channel the steering snaps to a speaker is split 0.7071 on each driver.
     static func roles(matrix m: [Float], hasBass: Bool) -> [Int] {
         guard m.count == 12 else { return [] }
-        return (0..<6).map { (c: $0, g: max(m[$0], m[6 + $0])) }
+        return (0..<6).map { (c: $0, g: max(m[$0], m[6 + $0]), p: hypot(m[$0], m[6 + $0])) }
             .filter { $0.g >= 0.35 && ($0.c != 3 || hasBass) }
-            .sorted { ($1.g, $0.c) < ($0.g, $1.c) }.map(\.c)
+            .sorted { ($1.p, $0.c) < ($0.p, $1.c) }.map(\.c)
     }
 
     /// "A", "A and B", "A, B and C".

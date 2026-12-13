@@ -982,6 +982,7 @@ final class AppModel {
     }
 
     /// Apps start and stop in bursts: handle them once, 0.3 s after the last, like devices.
+    // lean: each settled burst rescans every audio process (refreshApps and syncCapture each list them); cache one list if rescans ever show in a profile
     private func processesSettling() {
         guard !isUnitTestHost else { return }
         processDebounce?.cancel()
@@ -1114,6 +1115,8 @@ final class AppModel {
     }
 
     /// Remembers the failure, and while a wanted speaker is present wakes `apply` again in 5 s, up to 6 times.
+    // lean: the retry clock is Date (a wall-clock change can retry early or late) and a failed tap is retried only on the next app or
+    // device change, not by time; use a monotonic clock and a timed tap retry if either is ever seen
     private func recordFailure(_ attempt: StartAttempt) {
         failedRetries = failedStart == attempt ? failedRetries + 1 : 0
         failedStart = attempt

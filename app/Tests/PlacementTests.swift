@@ -55,12 +55,21 @@ struct PlacementTests {
     @Test func theRearSpeakerGetsNoSpotWhenThereIsNoRoomBehind() {
         for ly in [Float(-1.9), -1.6] {   // against the back wall, and on a couch
             let r = Placement.place(roomWidth: 4, roomDepth: 4, listenerX: 0, listenerY: ly, speakers: crowd(6))
-            #expect(r.spots.count == 5 && !r.spots.contains { $0.angle == 180 } && r.noSpot.map(\.behind) == [true], "ly \(ly)")
+            #expect(r.spots.count == 5 && !r.spots.contains { $0.angle == 180 } && r.noSpot.map(\.side) == [.behind], "ly \(ly)")
         }
-        #expect(Placement.noSpotText(name: "Onyx", behind: true) == "Onyx has no good spot behind you. Leave it where it is.")
-        #expect(Placement.noSpotText(name: "Onyx", behind: false) == "Onyx has no good spot in front of you. Leave it where it is.")
+        #expect(Placement.noSpotText(name: "Onyx", side: .behind) == "Onyx has no good spot behind you. Leave it where it is.")
+        #expect(Placement.noSpotText(name: "Onyx", side: .ahead) == "Onyx has no good spot in front of you. Leave it where it is.")
         let roomy = Placement.place(roomWidth: 6, roomDepth: 6, listenerX: 0, listenerY: 0, speakers: crowd(6))
         #expect(roomy.spots.count == 6 && roomy.noSpot.isEmpty)
+    }
+
+    @Test func aSpotNextToACornerSeatIsNoAdvice() {
+        // Final review R-5: a listener in a corner got "move it 0.28 m from you". Any spot under 0.5 m from the listener now gets the no-spot row.
+        let (lx, ly): (Float, Float) = (1.9, -1.9)
+        let r = Placement.place(roomWidth: 4, roomDepth: 4, listenerX: lx, listenerY: ly, speakers: crowd(4))
+        #expect(r.spots.allSatisfy { hypot($0.x - lx, $0.y - ly) >= 0.5 }, "\(r.spots)")
+        #expect(r.spots.count + r.noSpot.count == 4 && r.noSpot.contains { $0.side == .near })
+        #expect(Placement.noSpotText(name: "Onyx", side: .near) == "Onyx has no good spot near you. Leave it where it is.")
     }
 
     @Test func rowsKeepTheirDistancesTogetherAndAreSpokenInMetres() {

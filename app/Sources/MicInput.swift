@@ -78,6 +78,7 @@ final class MicInput: @unchecked Sendable {
         var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioObjectPropertyScopeInput,
                                                  mElement: kAudioObjectPropertyElementMain)
         var size: UInt32 = 0
+        // lean: trusts the nominal rate; measure the real one against host time if a microphone's clock ever blurs the timing
         guard let rate = audioProperty(device.id, kAudioDevicePropertyNominalSampleRate, as: Float64.self), rate > 0,
               AudioObjectGetPropertyDataSize(device.id, &address, 0, nil, &size) == noErr, size > 0 else {
             throw AudioError.deviceGone(device.name)

@@ -130,7 +130,7 @@ final class AudioDevices {
                 stream = get(first, kAudioStreamPropertyLatency) ?? 0
             }
         }
-        return Double(device + safety + stream) / rate * 1000
+        return (Double(device) + Double(safety) + Double(stream)) / rate * 1000   // as Double: a UInt32 sum of absurd values would trap
     }
 
     private func channels(_ id: AudioDeviceID, _ scope: AudioObjectPropertyScope) -> Int {

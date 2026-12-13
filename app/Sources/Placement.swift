@@ -26,9 +26,12 @@ enum Placement {
         place(roomWidth: roomWidth, roomDepth: roomDepth, listenerX: listenerX, listenerY: listenerY, speakers: speakers).spots
     }
 
-    /// The spots, plus the speakers that get none because straight behind (or ahead) has no room: `behind` says which.
+    /// Why a speaker gets no spot: straight behind or ahead has no room, or its spot ended next to the listener.
+    enum Side: Equatable { case behind, ahead, near }
+
+    /// The spots, plus the speakers that get none: `side` says why.
     static func place(roomWidth: Float, roomDepth: Float, listenerX: Float, listenerY: Float, speakers: [Speaker])
-        -> (spots: [Spot], noSpot: [(uid: String, behind: Bool)]) {
+        -> (spots: [Spot], noSpot: [(uid: String, side: Side)]) {
         let ranked = speakers.prefix(8).enumerated().sorted { a, b in   // best first; ties keep the device order
             let (p, q) = (a.element, b.element)
             if p.hasBass != q.hasBass { return p.hasBass }
@@ -54,7 +57,7 @@ enum Placement {
         let want = nearest + 0.01   // a little over the floor, so rounding to centimetres cannot fall under it
 
         var spots: [Spot] = []
-        var noSpot: [(uid: String, behind: Bool)] = []
+        var noSpot: [(uid: String, side: Side)] = []
         var next = 0
         for group in groups {
             var who = Array(ranked[next..<next + group.count])
@@ -63,7 +66,7 @@ enum Placement {
             for (s, a) in zip(who, group) {
                 let (sx, cy) = (sin(a * .pi / 180), cos(a * .pi / 180))
                 let straight = abs(sx) < 1e-6
-                if straight, (cy > 0 ? hiY - listenerY : listenerY - loY) < apart { noSpot.append((s.uid, cy < 0)); continue }
+                if straight, (cy > 0 ? hiY - listenerY : listenerY - loY) < apart { noSpot.append((s.uid, cy < 0 ? .behind : .ahead)); continue }
                 let (rx, ry) = (listenerX + radius * sx, listenerY + radius * cy)
                 var (x, y) = inBox(rx, ry)
                 if !straight, hypot(x - listenerX, y - listenerY) < nearest {
@@ -93,11 +96,16 @@ enum Placement {
             // lean: 60 passes of a simple push; a room too small to fit every spot apart ends close to it, not exact
         }
         func cm(_ v: Float) -> Float { (v * 100).rounded() / 100 }
-        return (spots.map { Spot(uid: $0.uid, x: cm($0.x), y: cm($0.y), angle: $0.angle) }, noSpot)
+        let rounded = spots.map { Spot(uid: $0.uid, x: cm($0.x), y: cm($0.y), angle: $0.angle) }
+        // a spot pushed this close to the listener (a seat in a corner) is no advice: that speaker gets none
+        let near = { (p: Spot) in hypot(p.x - listenerX, p.y - listenerY) < apart }
+        return (rounded.filter { !near($0) }, noSpot + rounded.filter(near).map { ($0.uid, Side.near) })
     }
 
     /// The advice row for a speaker with no good spot.
-    static func noSpotText(name: String, behind: Bool) -> String { "\(name) has no good spot \(behind ? "behind" : "in front of") you. Leave it where it is." }
+    static func noSpotText(name: String, side: Side) -> String {
+        "\(name) has no good spot \(side == .behind ? "behind" : side == .ahead ? "in front of" : "near") you. Leave it where it is."
+    }
 
     /// A row's distances never split across lines ("1.3" and "m" stay together).
     static func unbroken(_ text: String) -> String { text.replacingOccurrences(of: " m ", with: "\u{00A0}m ") }
@@ -117,7 +125,7 @@ enum Placement {
 
 extension AppModel {
     /// The suggestion for the speakers that are connected and ticked, in the sidebar's order, and who gets no spot.
-    func placement() -> (spots: [Placement.Spot], noSpot: [(uid: String, behind: Bool)]) {
+    func placement() -> (spots: [Placement.Spot], noSpot: [(uid: String, side: Placement.Side)]) {
         let s = settings
         return Placement.place(roomWidth: s.roomWidth, roomDepth: s.roomDepth, listenerX: s.listenerX, listenerY: s.listenerY, speakers: placementSpeakers())
     }

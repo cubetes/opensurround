@@ -223,13 +223,13 @@ struct RoomInspector: View {
     @AccessibilityFocusState private var axFocus: Target?
 
     /// The placement helper (plan task 17b): the button, then the advice with Use These Positions and Done.
-    @ViewBuilder private func placement(_ plan: (spots: [Placement.Spot], noSpot: [(uid: String, behind: Bool)])) -> some View {
+    @ViewBuilder private func placement(_ plan: (spots: [Placement.Spot], noSpot: [(uid: String, side: Placement.Side)])) -> some View {
         let s = model.settings
         let spots = plan.spots
         let empty = spots.isEmpty && plan.noSpot.isEmpty
         let now = Dictionary(uniqueKeysWithValues: model.placementSpeakers().map { ($0.uid, $0) })
         let rows = spots.compactMap { spot in now[spot.uid].map { (spot.uid, Placement.advice(for: spot, name: model.speakerName(spot.uid), from: $0, listenerX: s.listenerX, listenerY: s.listenerY)) } }
-            + plan.noSpot.map { ($0.uid, Placement.noSpotText(name: model.speakerName($0.uid), behind: $0.behind)) }
+            + plan.noSpot.map { ($0.uid, Placement.noSpotText(name: model.speakerName($0.uid), side: $0.side)) }
         let toMove = spots.filter { sp in now[sp.uid].map { hypot($0.x - sp.x, $0.y - sp.y) > Placement.wellPlaced } ?? false }.count
         if suggesting && !empty {
             VStack(alignment: .leading, spacing: 4) {
