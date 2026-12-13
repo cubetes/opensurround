@@ -43,7 +43,7 @@ final class OutputContext {
 private func outputProc(_: AudioObjectID, _: UnsafePointer<AudioTimeStamp>, _: UnsafePointer<AudioBufferList>,
                         _: UnsafePointer<AudioTimeStamp>, outData: UnsafeMutablePointer<AudioBufferList>,
                         outTime: UnsafePointer<AudioTimeStamp>, client: UnsafeMutableRawPointer?) -> OSStatus {
-    let list = UnsafeMutableAudioBufferListPointer(outData)
+    let list = audioBuffers(outData)
     var channels = 0
     for b in 0..<list.count { channels += Int(list[b].mNumberChannels) }
     let frames = list.count > 0 ? Int(list[0].mDataByteSize) / (4 * max(Int(list[0].mNumberChannels), 1)) : 0
@@ -53,51 +53,52 @@ private func outputProc(_: AudioObjectID, _: UnsafePointer<AudioTimeStamp>, _: U
         for b in 0..<list.count { if let p = list[b].mData { memset(p, 0, Int(list[b].mDataByteSize)) } }
         return noErr
     }
-    // Unretained: the owner holds a retain until the IOProc is stopped and destroyed.
-    let ctx = Unmanaged<OutputContext>.fromOpaque(client).takeUnretainedValue()
-    let s = ctx.scratch
-    let outNs = hostNanos(outTime.pointee.mHostTime)
-    engine_render(ctx.engine, ctx.slot, s, frames, outNs)
+    // Guaranteed, not retained per call: the owner holds a retain until the IOProc is stopped and destroyed.
+    return Unmanaged<OutputContext>.fromOpaque(client)._withUnsafeGuaranteedRef { ctx in
+        let s = ctx.scratch
+        let outNs = hostNanos(outTime.pointee.mHostTime)
+        engine_render(ctx.engine, ctx.slot, s, frames, outNs)
 
-    var peak: Float = 0
-    for i in 0..<(frames * 2) {
-        let v = abs(s[i])
-        if v > peak { peak = v }
-    }
-    ctx.level.store(peak.bitPattern, ordering: .relaxed)
-    if peak > ctx.stats.pointee.peak { ctx.stats.pointee.peak = peak }
-    ctx.stats.pointee.callbacks += 1
-    let origin = ctx.peakOriginNs.load(ordering: .relaxed)
-    if origin != 0 {   // each frame into the second it plays in, so a block across a boundary does not blur two seconds
-        let from = Double(Int64(bitPattern: outNs &- origin))
-        for f in 0..<frames {
-            let t = from + Double(f) * ctx.nsPerFrame
-            guard t >= 0 else { continue }
-            let second = Int(t / 1e9)
-            guard second < ctx.peakSeconds else { break }
-            let v = max(abs(s[2 * f]), abs(s[2 * f + 1]))
-            if v > ctx.secondPeaks[second] { ctx.secondPeaks[second] = v }
+        var peak: Float = 0
+        for i in 0..<(frames * 2) {
+            let v = abs(s[i])
+            if v > peak { peak = v }
         }
-    }
-
-    // Device channels in buffer order: 1 channel gets the average, else L, R, then zeros.
-    var first = 0
-    for b in 0..<list.count {
-        let n = Int(list[b].mNumberChannels)
-        defer { first += n }
-        guard n > 0, let p = list[b].mData?.assumingMemoryBound(to: Float.self) else { continue }
-        let bufferFrames = Int(list[b].mDataByteSize) / (4 * n)
-        let count = min(frames, bufferFrames)
-        if count < bufferFrames { memset(p + count * n, 0, (bufferFrames - count) * n * 4) }
-        for f in 0..<count {
-            let l = s[2 * f], r = s[2 * f + 1]
-            for k in 0..<n {
-                let c = first + k
-                p[f * n + k] = channels == 1 ? 0.5 * (l + r) : c == 0 ? l : c == 1 ? r : 0
+        ctx.level.store(peak.bitPattern, ordering: .relaxed)
+        if peak > ctx.stats.pointee.peak { ctx.stats.pointee.peak = peak }
+        ctx.stats.pointee.callbacks += 1
+        let origin = ctx.peakOriginNs.load(ordering: .relaxed)
+        if origin != 0 {   // each frame into the second it plays in, so a block across a boundary does not blur two seconds
+            let from = Double(Int64(bitPattern: outNs &- origin))
+            for f in 0..<frames {
+                let t = from + Double(f) * ctx.nsPerFrame
+                guard t >= 0 else { continue }
+                let second = Int(t / 1e9)
+                guard second < ctx.peakSeconds else { break }
+                let v = max(abs(s[2 * f]), abs(s[2 * f + 1]))
+                if v > ctx.secondPeaks[second] { ctx.secondPeaks[second] = v }
             }
         }
+
+        // Device channels in buffer order: 1 channel gets the average, else L, R, then zeros.
+        var first = 0
+        for b in 0..<list.count {
+            let n = Int(list[b].mNumberChannels)
+            defer { first += n }
+            guard n > 0, let p = list[b].mData?.assumingMemoryBound(to: Float.self) else { continue }
+            let bufferFrames = Int(list[b].mDataByteSize) / (4 * n)
+            let count = min(frames, bufferFrames)
+            if count < bufferFrames { memset(p + count * n, 0, (bufferFrames - count) * n * 4) }
+            for f in 0..<count {
+                let l = s[2 * f], r = s[2 * f + 1]
+                for k in 0..<n {
+                    let c = first + k
+                    p[f * n + k] = channels == 1 ? 0.5 * (l + r) : c == 0 ? l : c == 1 ? r : 0
+                }
+            }
+        }
+        return noErr
     }
-    return noErr
 }
 
 /// One output device fed by one engine slot. One-shot: `stop()` frees the slot for good.

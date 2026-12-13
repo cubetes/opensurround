@@ -58,6 +58,7 @@ final class AppModel {
     private(set) var audibleApps: [AudibleApp] = []   // apps with an audio process now, for the chooser
     private(set) var playing: Set<String> = []        // device UIDs with a running output
     private(set) var levels: [String: Float] = [:]    // live meter position 0...1 per playing speaker; filled while `watchLevels` is on
+    private(set) var sounding: Set<String> = []       // speakers whose meter is above 0: views that only say "playing" or "silent" read this, not every meter tick
     private(set) var dropoutsLastMinute: [String: Int] = [:]
     private(set) var stuttering: [String: Int] = [:]  // speakers past the stutter rule, with their dropouts in the last minute
     private(set) var roles: [String: [Int]] = [:]     // bed channels each playing speaker mainly carries, strongest first
@@ -199,7 +200,7 @@ final class AppModel {
     /// A model for snapshots: no audio, no devices, no saved settings (`isUnitTestHost` is on, so none is read or written).
     init(sample s: SampleState) {
         settings = s.settings; devices = s.devices; inputs = s.inputs; sampleRunning = s.running
-        playing = s.playing; levels = s.levels; dropoutsLastMinute = s.dropoutsLastMinute
+        playing = s.playing; show(levels: s.levels); dropoutsLastMinute = s.dropoutsLastMinute
         stuttering = Problems.stutterers(previous: [], counts: s.dropoutsLastMinute)
         underruns = s.underruns; totalDelayMs = s.totalDelayMs; message = s.message
         showsCaptureHint = s.showsCaptureHint; showsMicHint = s.showsMicHint; notHeard = s.notHeard
@@ -325,8 +326,13 @@ final class AppModel {
     /// Views showing meters call this with true on appear and false on disappear; polling runs while any is showing.
     func watchLevels(_ on: Bool) {
         levelWatchers = max(0, levelWatchers + (on ? 1 : -1))
+        pollLevels()
+    }
+
+    /// One 15 Hz poll for every meter, running only while a view shows meters and a speaker plays: with Surround off, nothing wakes.
+    private func pollLevels() {
         guard !isUnitTestHost else { return }
-        if levelWatchers == 0 { levelTask?.cancel(); levelTask = nil; levels = [:]; levelPeaks = [:]; return }
+        if levelWatchers == 0 || outputs.isEmpty { levelTask?.cancel(); levelTask = nil; show(levels: [:]); levelPeaks = [:]; return }
         guard levelTask == nil else { return }
         levelTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -335,9 +341,15 @@ final class AppModel {
                 self.levelPeaks = self.outputs.mapValues {
                     Problems.held(peak: $0.context.lastBlockPeak, previous: self.levelPeaks[$0.device.uid] ?? 0)
                 }
-                if let next = Self.changedLevels(peaks: self.levelPeaks, current: self.levels) { self.levels = next }
+                if let next = Self.changedLevels(peaks: self.levelPeaks, current: self.levels) { self.show(levels: next) }
             }
         }
+    }
+
+    /// Meter positions, and which speakers they show sound on (an equal write notifies nobody, so `sounding` rarely redraws).
+    private func show(levels next: [String: Float]) {
+        levels = next
+        sounding = Set(next.filter { $0.value > 0 }.keys)
     }
 
     func openCaptureSettings() {
@@ -1188,7 +1200,8 @@ final class AppModel {
         for output in outputs.values { output.stop() }
         outputs = [:]
         playing = []
-        levels = [:]; levelPeaks = [:]
+        show(levels: [:]); levelPeaks = [:]
+        pollLevels()   // stops the meter poll
         roles = [:]
         dropoutHistory = [:]
         dropoutsLastMinute = [:]
@@ -1258,6 +1271,7 @@ final class AppModel {
             catch { failure = Self.startFailureText(name: device.name, error: error); message = failure; startFailure = failure }
         }
         playing = Set(outputs.keys)
+        pollLevels()   // starts or stops the meter poll with the first or last speaker
         syncMixing()
         return failure
     }

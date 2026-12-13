@@ -11,7 +11,7 @@ struct WindowVisibility: NSViewRepresentable {
 
     final class Watcher: NSView {
         var onChange: (Bool) -> Void
-        private var token: NSObjectProtocol?
+        nonisolated(unsafe) private var token: NSObjectProtocol?   // nonisolated(unsafe): read once more by deinit, after the last main-thread use
         private var visible = false   // so every true is followed by one false
 
         init(_ onChange: @escaping (Bool) -> Void) {
@@ -19,6 +19,7 @@ struct WindowVisibility: NSViewRepresentable {
             super.init(frame: .zero)
         }
         required init?(coder: NSCoder) { nil }
+        deinit { token.map(NotificationCenter.default.removeObserver) }   // a view freed while still in its window must not leave its observer behind
 
         override func viewDidMoveToWindow() {
             token.map(NotificationCenter.default.removeObserver)
@@ -179,7 +180,7 @@ struct MenuPopover: View {
         let transport: UInt32
         let connected: Bool
         let state: Problems.SpeakerState
-        let level: Float
+        let silent: Bool
         let playing: Bool
         let showsMeter: Bool
         var id: String { uid }
@@ -189,7 +190,7 @@ struct MenuPopover: View {
         let s = model.settings
         return SidebarRows.split(speakers: s.speakers, devices: model.devices).inRoom.map { r in   // the sidebar's own list, in its order
             Row(uid: r.uid, name: r.name, transport: r.transport, connected: r.connected, state: model.speakerState(r.uid),
-                level: model.levels[r.uid] ?? 0, playing: model.playing.contains(r.uid),
+                silent: !model.sounding.contains(r.uid), playing: model.playing.contains(r.uid),
                 showsMeter: s.running && r.connected && !model.pausedByScene.contains(r.uid))
         }
     }
@@ -221,7 +222,7 @@ struct MenuPopover: View {
                         DeviceGlyph(transport: r.transport, connected: r.connected, column: 26)
                         Text(r.name).lineLimit(model.settings.textScale >= 1.4 ? 2 : 1).truncationMode(.tail).help(r.name)   // Largest wraps rather than cuts (§8 item 32)
                         Spacer(minLength: 8)
-                        if r.showsMeter { LevelMeter(level: r.level, kind: .bar(width: 44, height: 6)) }
+                        if r.showsMeter { LiveMeter(model: model, uid: r.uid, kind: .bar(width: 44, height: 6)) }
                         StatusLabel(state: r.state).frame(width: 20).help(r.state.words)
                     }
                     .frame(minHeight: 28)
@@ -230,7 +231,7 @@ struct MenuPopover: View {
                 .buttonStyle(.plain)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(r.name)
-                .accessibilityValue(Problems.rowValue(r.state, playing: r.playing, silent: r.level == 0))
+                .accessibilityValue(Problems.rowValue(r.state, playing: r.playing, silent: r.silent))
                 .accessibilityHint("Opens its details in the Room window.")
             }
         }

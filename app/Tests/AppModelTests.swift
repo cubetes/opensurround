@@ -810,4 +810,11 @@ struct SceneModelTests {
         #expect(next != nil)
         #expect(AppModel.changedLevels(peaks: peaks, current: next!) == nil)
     }
+
+    @Test func soundingIsTheSpeakersWhoseMeterIsAboveZero() {
+        var s = AppModel.SampleState()
+        s.levels = ["a": 0.4, "b": 0, "c": 0.01]
+        #expect(AppModel(sample: s).sounding == ["a", "c"])
+        #expect(AppModel(sample: AppModel.SampleState()).sounding.isEmpty)
+    }
 }

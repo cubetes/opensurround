@@ -92,13 +92,14 @@ private struct KeyWindowWatcher: NSViewRepresentable {
 
     final class Watcher: NSView {
         var owner: KeyWindowWatcher
-        private var token: NSObjectProtocol?
+        nonisolated(unsafe) private var token: NSObjectProtocol?   // nonisolated(unsafe): read once more by deinit, after the last main-thread use
 
         init(_ owner: KeyWindowWatcher) {
             self.owner = owner
             super.init(frame: .zero)
         }
         required init?(coder: NSCoder) { nil }
+        deinit { token.map(NotificationCenter.default.removeObserver) }   // a view freed while still in its window must not leave its observer behind
 
         override func viewDidMoveToWindow() {
             token.map(NotificationCenter.default.removeObserver)
@@ -565,15 +566,14 @@ struct RoomPlanView: View {
         let sp = s.speakers[uid] ?? SpeakerSettings()
         let state = model.speakerState(uid)
         let paused = model.pausedByScene.contains(uid)
-        let level = model.levels[uid] ?? 0
         let isDragging = drag?.id == uid
         let selected = selection == uid
         let place = Problems.whereText(dx: sp.x - s.listenerX, dy: sp.y - s.listenerY)
-        let levelWord = model.playing.contains(uid) ? (level > 0 ? "playing" : "silent") : nil
+        let levelWord = model.playing.contains(uid) ? (model.sounding.contains(uid) ? "playing" : "silent") : nil
         let at = screen(PlanSpot(x: sp.x, y: sp.y), size)
         return PuckView(transport: r.transport, connected: r.connected, selected: selected,
                         focused: gate.acts(on: uid, focus: focus), hovering: hover == uid, dragging: isDragging, paused: paused,
-                        level: !compact && s.running && r.connected && !paused ? level : nil, warning: state.isWarning)
+                        meter: !compact && s.running && r.connected && !paused ? uid : nil, model: model, warning: state.isWarning)
             .zIndex(isDragging ? 2 : selected ? 1 : 0)
             .gesture(gesture(uid, size))
             .simultaneousGesture(TapGesture(count: 2).onEnded { select(uid); showDetails() })
@@ -612,7 +612,8 @@ private struct PuckView: View {
     var hovering: Bool
     var dragging: Bool
     var paused: Bool
-    var level: Float?      // nil: no meter
+    var meter: String?     // the speaker whose live level the ring shows; nil: no meter
+    var model: AppModel
     var warning: Bool
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.colorScheme) private var scheme
@@ -622,7 +623,7 @@ private struct PuckView: View {
         let lit = hovering || dragging
         ZStack(alignment: .top) {
             ZStack {
-                if let level { LevelMeter(level: level, kind: .ring(48), tint: selected && connected ? .primary : .accentColor) }
+                if let meter { LiveMeter(model: model, uid: meter, kind: .ring(48), tint: selected && connected ? .primary : .accentColor) }
                 Group {
                     if !connected {
                         Circle().stroke(Style.outline, style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))

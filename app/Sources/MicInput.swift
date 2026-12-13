@@ -32,39 +32,40 @@ private func micProc(_: AudioObjectID, _: UnsafePointer<AudioTimeStamp>, inData:
                      inTime: UnsafePointer<AudioTimeStamp>, _: UnsafeMutablePointer<AudioBufferList>,
                      _: UnsafePointer<AudioTimeStamp>, client: UnsafeMutableRawPointer?) -> OSStatus {
     guard let client else { return noErr }
-    // Unretained: the owner holds a retain until the IOProc is stopped and destroyed.
-    let ctx = Unmanaged<MicContext>.fromOpaque(client).takeUnretainedValue()
-    let st = ctx.state
-    let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
-    var channels = 0
-    for b in 0..<list.count { channels += Int(list[b].mNumberChannels) }
-    guard channels > 0 else { return noErr }
-    let frames = Int(list[0].mDataByteSize) / (4 * max(Int(list[0].mNumberChannels), 1))
-    let n = min(frames, ctx.capacity - st.pointee.count)   // a full buffer stops writing
-    guard n > 0 else { return noErr }
-    let time = inTime.pointee
-    let sampleTimeValid = time.mFlags.contains(.sampleTimeValid)
-    if st.pointee.count == 0 {
-        guard time.mFlags.contains(.hostTimeValid), sampleTimeValid else { return noErr }
-        st.pointee.startHostNs = hostNanos(time.mHostTime)
-    } else if !sampleTimeValid || abs(time.mSampleTime - st.pointee.nextSampleTime) > 0.5 {
-        st.pointee.gaps += 1
-    }
-    st.pointee.nextSampleTime = time.mSampleTime + Double(frames)
-    let out = ctx.buffer + st.pointee.count
-    for f in 0..<n { out[f] = 0 }
-    for b in 0..<list.count {
-        let c = Int(list[b].mNumberChannels)
-        guard c > 0, let p = list[b].mData?.assumingMemoryBound(to: Float.self) else { continue }
-        let count = min(n, Int(list[b].mDataByteSize) / (4 * c))
-        for f in 0..<count {
-            for k in 0..<c { out[f] += p[f * c + k] }
+    // Guaranteed, not retained per call: the owner holds a retain until the IOProc is stopped and destroyed.
+    return Unmanaged<MicContext>.fromOpaque(client)._withUnsafeGuaranteedRef { ctx in
+        let st = ctx.state
+        let list = audioBuffers(inData)
+        var channels = 0
+        for b in 0..<list.count { channels += Int(list[b].mNumberChannels) }
+        guard channels > 0 else { return noErr }
+        let frames = Int(list[0].mDataByteSize) / (4 * max(Int(list[0].mNumberChannels), 1))
+        let n = min(frames, ctx.capacity - st.pointee.count)   // a full buffer stops writing
+        guard n > 0 else { return noErr }
+        let time = inTime.pointee
+        let sampleTimeValid = time.mFlags.contains(.sampleTimeValid)
+        if st.pointee.count == 0 {
+            guard time.mFlags.contains(.hostTimeValid), sampleTimeValid else { return noErr }
+            st.pointee.startHostNs = hostNanos(time.mHostTime)
+        } else if !sampleTimeValid || abs(time.mSampleTime - st.pointee.nextSampleTime) > 0.5 {
+            st.pointee.gaps += 1
         }
+        st.pointee.nextSampleTime = time.mSampleTime + Double(frames)
+        let out = ctx.buffer + st.pointee.count
+        for f in 0..<n { out[f] = 0 }
+        for b in 0..<list.count {
+            let c = Int(list[b].mNumberChannels)
+            guard c > 0, let p = list[b].mData?.assumingMemoryBound(to: Float.self) else { continue }
+            let count = min(n, Int(list[b].mDataByteSize) / (4 * c))
+            for f in 0..<count {
+                for k in 0..<c { out[f] += p[f * c + k] }
+            }
+        }
+        let scale = 1 / Float(channels)
+        for f in 0..<n { out[f] *= scale }
+        st.pointee.count += n
+        return noErr
     }
-    let scale = 1 / Float(channels)
-    for f in 0..<n { out[f] *= scale }
-    st.pointee.count += n
-    return noErr
 }
 
 /// Records one input device, mono. Never touches the default input, its rate or its volume.

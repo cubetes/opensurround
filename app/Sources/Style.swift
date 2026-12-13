@@ -161,6 +161,16 @@ struct LevelMeter: View {
     }
 }
 
+/// A `LevelMeter` that reads the speaker's live level itself, so a 15 Hz meter tick redraws only the meter, not the view around it.
+struct LiveMeter: View {
+    let model: AppModel
+    let uid: String
+    var kind: LevelMeter.Kind
+    var tint = Color.accentColor
+
+    var body: some View { LevelMeter(level: model.levels[uid] ?? 0, kind: kind, tint: tint) }
+}
+
 /// A speaker's state as a glyph, and with `words` also as words (design §3.2.3). Only the two warnings are drawn in colour.
 struct StatusLabel: View {
     var state: Problems.SpeakerState

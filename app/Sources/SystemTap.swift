@@ -41,6 +41,13 @@ enum AudioError: LocalizedError {
 // lean: 8,192-frame cap; raise it if a device ever asks for bigger IO buffers (none does at default settings).
 let maxCallbackFrames = 8192
 
+/// An `AudioBufferList`'s buffers, read from its memory. Callbacks use this, not `UnsafeMutableAudioBufferListPointer`:
+/// that overlay type is resilient, so each count and subscript is a call into the CoreAudio overlay (seen in the Release build).
+@inline(__always) func audioBuffers(_ list: UnsafePointer<AudioBufferList>) -> UnsafeBufferPointer<AudioBuffer> {
+    let first = UnsafeRawPointer(list) + MemoryLayout<AudioBufferList>.offset(of: \.mBuffers)!
+    return UnsafeBufferPointer(start: first.assumingMemoryBound(to: AudioBuffer.self), count: Int(list.pointee.mNumberBuffers))
+}
+
 /// Reads one fixed-size Core Audio property. Control thread only.
 func audioProperty<T: BitwiseCopyable>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
                                        _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
@@ -87,60 +94,61 @@ private func captureProc(_: AudioObjectID, _: UnsafePointer<AudioTimeStamp>, inD
                          inTime: UnsafePointer<AudioTimeStamp>, _: UnsafeMutablePointer<AudioBufferList>,
                          _: UnsafePointer<AudioTimeStamp>, client: UnsafeMutableRawPointer?) -> OSStatus {
     guard let client, inTime.pointee.mFlags.contains(.hostTimeValid) else { return noErr }
-    // Unretained: the owner holds a retain until the IOProc is stopped and destroyed.
-    let ctx = Unmanaged<CaptureContext>.fromOpaque(client).takeUnretainedValue()
-    let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
+    // Guaranteed, not retained per call: the owner holds a retain until the IOProc is stopped and destroyed.
+    return Unmanaged<CaptureContext>.fromOpaque(client)._withUnsafeGuaranteedRef { ctx in
+        let list = audioBuffers(inData)
 
-    let stereo: UnsafePointer<Float>
-    let frames: Int
-    if list.count == 1, list[0].mNumberChannels == 2, let p = list[0].mData {
-        frames = Int(list[0].mDataByteSize) / 8
-        stereo = UnsafePointer(p.assumingMemoryBound(to: Float.self))
-    } else if list.count == 2, list[0].mNumberChannels == 1, list[1].mNumberChannels == 1,
-              let l = list[0].mData?.assumingMemoryBound(to: Float.self),
-              let r = list[1].mData?.assumingMemoryBound(to: Float.self) {
-        frames = Int(min(list[0].mDataByteSize, list[1].mDataByteSize)) / 4
-        guard frames <= maxCallbackFrames else { return noErr }
-        let s = ctx.scratch
-        for i in 0..<frames {
-            s[2 * i] = l[i]
-            s[2 * i + 1] = r[i]
-        }
-        stereo = UnsafePointer(s)
-    } else {
-        return noErr   // lean: other layouts are skipped; the tap is created stereo, so only add one if a tap reports it.
-    }
-    guard frames > 0 else { return noErr }
-
-    let ns = hostNanos(inTime.pointee.mHostTime)
-    engine_push_stereo(ctx.engine, stereo, frames, ns)
-
-    var peak: Float = 0
-    for i in 0..<(frames * 2) {
-        let v = abs(stereo[i])
-        if v > peak { peak = v }
-    }
-    if peak > 0 { ctx.lastSoundNs.store(ns, ordering: .relaxed) }
-
-    let st = ctx.stats
-    if st.pointee.blocks > 0, ns > st.pointee.lastHostNs, ns - st.pointee.lastHostNs < 500_000_000 {
-        let error = Double(ns - st.pointee.lastHostNs) - Double(st.pointee.lastFrames) * ctx.nsPerFrame
-        if st.pointee.steps == 0 {
-            st.pointee.minStepErrorNs = error
-            st.pointee.maxStepErrorNs = error
+        let stereo: UnsafePointer<Float>
+        let frames: Int
+        if list.count == 1, list[0].mNumberChannels == 2, let p = list[0].mData {
+            frames = Int(list[0].mDataByteSize) / 8
+            stereo = UnsafePointer(p.assumingMemoryBound(to: Float.self))
+        } else if list.count == 2, list[0].mNumberChannels == 1, list[1].mNumberChannels == 1,
+                  let l = list[0].mData?.assumingMemoryBound(to: Float.self),
+                  let r = list[1].mData?.assumingMemoryBound(to: Float.self) {
+            frames = Int(min(list[0].mDataByteSize, list[1].mDataByteSize)) / 4
+            guard frames <= maxCallbackFrames else { return noErr }
+            let s = ctx.scratch
+            for i in 0..<frames {
+                s[2 * i] = l[i]
+                s[2 * i + 1] = r[i]
+            }
+            stereo = UnsafePointer(s)
         } else {
-            if error < st.pointee.minStepErrorNs { st.pointee.minStepErrorNs = error }
-            if error > st.pointee.maxStepErrorNs { st.pointee.maxStepErrorNs = error }
+            return noErr   // lean: other layouts are skipped; the tap is created stereo, so only add one if a tap reports it.
         }
-        st.pointee.sumStepErrorNs += error
-        st.pointee.sumSqStepErrorNs += error * error
-        st.pointee.steps += 1
+        guard frames > 0 else { return noErr }
+
+        let ns = hostNanos(inTime.pointee.mHostTime)
+        engine_push_stereo(ctx.engine, stereo, frames, ns)
+
+        var peak: Float = 0
+        for i in 0..<(frames * 2) {
+            let v = abs(stereo[i])
+            if v > peak { peak = v }
+        }
+        if peak > 0 { ctx.lastSoundNs.store(ns, ordering: .relaxed) }
+
+        let st = ctx.stats
+        if st.pointee.blocks > 0, ns > st.pointee.lastHostNs, ns - st.pointee.lastHostNs < 500_000_000 {
+            let error = Double(ns - st.pointee.lastHostNs) - Double(st.pointee.lastFrames) * ctx.nsPerFrame
+            if st.pointee.steps == 0 {
+                st.pointee.minStepErrorNs = error
+                st.pointee.maxStepErrorNs = error
+            } else {
+                if error < st.pointee.minStepErrorNs { st.pointee.minStepErrorNs = error }
+                if error > st.pointee.maxStepErrorNs { st.pointee.maxStepErrorNs = error }
+            }
+            st.pointee.sumStepErrorNs += error
+            st.pointee.sumSqStepErrorNs += error * error
+            st.pointee.steps += 1
+        }
+        st.pointee.blocks += 1
+        st.pointee.lastHostNs = ns
+        st.pointee.lastFrames = frames
+        if peak > st.pointee.peak { st.pointee.peak = peak }
+        return noErr
     }
-    st.pointee.blocks += 1
-    st.pointee.lastHostNs = ns
-    st.pointee.lastFrames = frames
-    if peak > st.pointee.peak { st.pointee.peak = peak }
-    return noErr
 }
 
 /// One audio process object (an app, a helper or a daemon that has opened audio).
