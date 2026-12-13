@@ -134,3 +134,20 @@ and on off/quit/crash restore the default first, then destroy the device.
 Open risks: needs 3 stereo outputs at the same rate (only 2 here); a public device left behind after a
 hard crash (needs a restore-on-launch step); no volume keys while active; running apps jump devices
 when the default changes; LFE/C handling by real players (not afplay) unknown; mutedWhenTapped not checked by ear.
+
+## Two Bluetooth outputs: IOProc timestamps (task 19, 2026-12-13) — NOT MEASURED
+
+Probe: `probes/btclock.swift` (`swiftc -O probes/btclock.swift -o <scratch>/btclock`; `btclock --list`, then
+`btclock --seconds 150 --out <dir>` for every Bluetooth output at once, or `--only <name>` for one). Silent: writes
+zeros; per callback it records host now, output mHostTime, mSampleTime, mRateScalar, frames and inNow into
+preallocated arrays, CSV after stop. No device setting is written; inputs are turned off for its own IOProc only.
+
+- Two-speaker run: not possible. At 01:29 only HK Onyx Studio was connected (Creative Stage Air V2 paired, not connected).
+- One-speaker control: no data. Every IOProc started from the agent shell got **0 callbacks** (HK Onyx and MacBook
+  speakers; a 10-line probe; a signed .app bundle; `open`; outside the sandbox; and Surround's own `--run-seconds`).
+  coreaudiod ran the IO context (sample time advanced, TCC allowed). Earlier in the session the headless app did get
+  callbacks; the owner had been idle about 10 minutes. Re-run with the owner active at the Mac.
+- From the coreaudiod log instead (22:00–24:00, 2026-12-12): with two links, runs at x1.1 last median 0.86 s
+  (max 1.70), runs at x0.9 median 0.68 s (max 1.15); off nominal 41 % of the time; largest swing of the summed
+  (m−1)·dt within 3 s: 135 ms (film), 195 ms (whole). Summed over 67 min the x1.1 runs win by 19.4 s (+0.48 %), which
+  a bounded queue cannot do if the multiplier were the HAL-visible clock: what reaches our timestamps is still unknown.

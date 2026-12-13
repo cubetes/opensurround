@@ -50,7 +50,8 @@ void     engine_set_night(Engine*, float amount);
 // source with upmix mode 0 (stereo) or 1 (ambience; only spatial fills C), where it only makes everything
 // quieter. A change ramps over 200 ms. Adds no latency.
 void     engine_set_dialogue(Engine*, float amount);
-// control
+// control. Dropouts heard on that speaker: a starvation that recovers within 0.5 s, a hard re-align
+// (timing error past 5 ms, or the reader overrun) and a stall cut (error past 100 ms). Not a re-align for a delay change.
 uint64_t engine_underruns(Engine*, uint32_t id);
 // any thread
 double   engine_base_ms(void);

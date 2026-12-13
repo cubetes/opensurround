@@ -597,17 +597,23 @@ impl Engine {
             (st.eq, st.eq_fade) = (Eq::from_words(&st.eq_words), 0);
         }
         let error = st.rs.pos - target;
+        // A stall cut and a hard re-align are gaps the listener hears: both count as dropouts. A re-align
+        // caused by a delay change is the user's own doing and does not.
         if error.abs() > STALL_S * cr && delay == st.delay && !st.realign {
+            s.underruns.fetch_add(1, Relaxed);
             st.playing = false; // `out` is already silent; start over at the right place
             return;
         }
         let secs = frames as f64 / dr;
         st.smoothed += (error - st.smoothed) * (1.0 - (-secs / SMOOTH_S).exp());
         if delay != st.delay || st.smoothed.abs() > REALIGN_S * cr || st.rs.pos < safe {
-            st.delay = delay;
             if !st.realign {
+                if delay == st.delay {
+                    s.underruns.fetch_add(1, Relaxed);
+                }
                 (st.realign, st.step) = (true, -fade);
             }
+            st.delay = delay;
         }
         let ratio = if st.realign { ratio0 } else { ratio0 * st.tracker.update(error, secs) };
         let avail = written - 3.0 - st.rs.pos;
@@ -931,6 +937,28 @@ mod tests {
         }
         let step = max_step(l.into_iter());
         assert!(step <= 1.5 * sine_step(200.0, 0.5), "step {step}");
+        assert_eq!(s.e.underruns(0), 0, "a re-align for a delay change is not a dropout");
+    }
+
+    #[test]
+    fn clock_jump_realigns_are_counted() {
+        // A Bluetooth output whose clock runs 10 % fast for 0.86 s: coreaudiod's "audio delivery speed … multiplier
+        // 1.100000", median run length in the 2026-12-12 film log (crackle-diagnosis.md, task-19-report.md). The tracker
+        // (±0.5 %) cannot follow, so the slot re-aligns: a fade out and in that the listener hears, so "Dropouts" counts it.
+        let mut s = sim(&[(48e3, 48e3, 0.0), (44_100.0, 44_100.0, 1.7)]);
+        let mut src = stereo(sine(200.0, 0.5));
+        s.run(2000.0, &mut src);
+        let mark = s.devs[1].rec.len() / 2;
+        s.devs[1].rate = 44_100.0 * 1.1;
+        s.run(2860.0, &mut src);
+        s.devs[1].rate = 44_100.0;
+        s.run(5000.0, &mut src);
+        let l: Vec<f32> = s.devs[1].left().collect();
+        let dips = l[mark..].chunks(100).filter(|w| peak(w.iter().copied()) < 0.03).count();
+        eprintln!("clock jump: slot 1 underruns {}, quiet 100-frame windows {dips}", s.e.underruns(1));
+        assert!(dips > 0, "no re-align was heard");
+        assert!(s.e.underruns(1) >= 1, "a heard re-align was not counted");
+        assert_eq!(s.e.underruns(0), 0, "the steady slot");
     }
 
     #[test]
@@ -1087,6 +1115,7 @@ mod tests {
         let p = peak(l.iter().copied());
         assert!(p < 0.35, "peak {p}: the stale marker was heard");
         assert!((peak(l[l.len() - 9600..].iter().copied()) - 0.3).abs() < 0.003);
+        assert_eq!(s.e.underruns(0), 1, "the stall cut is a dropout");
     }
 
     #[test]
