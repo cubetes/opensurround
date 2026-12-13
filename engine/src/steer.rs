@@ -20,11 +20,20 @@ pub const SNAP_DEG: f32 = 15.0;
 const MIN_DIST: f32 = 0.05;
 const HALF_POWER: f32 = 0.7071;
 
-/// One place sound can come from: its angle, which speaker, and its gain onto that speaker's drivers.
+/// One place sound can come from: its angle, which speaker and that speaker's centre angle, and its gain onto
+/// that speaker's drivers.
 struct Point {
     angle: f32,
+    centre: f32,
     spk: usize,
     drivers: [f32; 2],
+}
+
+/// Where `share` puts a channel: the points at an angle, or every point of the speakers centred at an angle.
+#[derive(Clone, Copy)]
+enum At {
+    Angle(f32),
+    Centre(f32),
 }
 
 fn angle_of(dx: f32, dy: f32) -> f32 {
@@ -38,13 +47,14 @@ fn points(listener: Pos, speakers: &[SpeakerGeom]) -> Vec<Point> {
         let dist = dx.hypot(dy);
         if s.width == 0.0 || dist < MIN_DIST {
             let angle = if dist < MIN_DIST { 0.0 } else { angle_of(dx, dy) };
-            out.push(Point { angle, spk, drivers: [HALF_POWER; 2] });
+            out.push(Point { angle, centre: angle, spk, drivers: [HALF_POWER; 2] });
             continue;
         }
         // Left of the listener when facing the speaker: (-dy, dx) / dist.
         let (lx, ly) = (-dy / dist * s.width / 2.0, dx / dist * s.width / 2.0);
-        out.push(Point { angle: angle_of(dx + lx, dy + ly), spk, drivers: [1.0, 0.0] });
-        out.push(Point { angle: angle_of(dx - lx, dy - ly), spk, drivers: [0.0, 1.0] });
+        let centre = angle_of(dx, dy);
+        out.push(Point { angle: angle_of(dx + lx, dy + ly), centre, spk, drivers: [1.0, 0.0] });
+        out.push(Point { angle: angle_of(dx - lx, dy - ly), centre, spk, drivers: [0.0, 1.0] });
     }
     out
 }
@@ -55,27 +65,28 @@ fn sep(a: f32, b: f32) -> f32 {
     d.min(360.0 - d)
 }
 
-/// Amplitude per position angle for one channel at angle `a`.
-fn share(pts: &[Point], a: f32) -> [(f32, f32); 2] {
+/// Amplitude per position for one channel at angle `a`. A speaker centred within the snap angle takes the
+/// whole channel on both its drivers, so a narrow bar plays the centre from its middle, not from one end.
+fn share(pts: &[Point], a: f32) -> [(At, f32); 2] {
     let nearest = pts
         .iter()
         .enumerate()
-        .map(|(i, p)| (sep(p.angle, a), i))
+        .map(|(i, p)| (sep(p.centre, a), i))
         .filter(|(d, _)| *d <= SNAP_DEG)
         .min_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
     if let Some((_, i)) = nearest {
-        return [(pts[i].angle, 1.0), (0.0, 0.0)];
+        return [(At::Centre(pts[i].centre), 1.0), (At::Angle(0.0), 0.0)];
     }
     let cw = |p: &Point| (p.angle - a).rem_euclid(360.0);
     let ccw = |p: &Point| (a - p.angle).rem_euclid(360.0);
     let c = pts.iter().min_by(|x, y| cw(x).total_cmp(&cw(y))).unwrap();
     let k = pts.iter().min_by(|x, y| ccw(x).total_cmp(&ccw(y))).unwrap();
     if c.angle == k.angle {
-        return [(c.angle, 1.0), (0.0, 0.0)];
+        return [(At::Angle(c.angle), 1.0), (At::Angle(0.0), 0.0)];
     }
     let f = ccw(k) / (ccw(k) + cw(c));
     let (s, co) = (f * std::f32::consts::FRAC_PI_2).sin_cos();
-    [(k.angle, co), (c.angle, s)]
+    [(At::Angle(k.angle), co), (At::Angle(c.angle), s)]
 }
 
 pub fn steer(listener: Pos, speakers: &[SpeakerGeom]) -> Vec<Matrix> {
@@ -86,13 +97,17 @@ pub fn steer(listener: Pos, speakers: &[SpeakerGeom]) -> Vec<Matrix> {
     }
     for (ch, ang) in BED_ANGLES_DEG.iter().enumerate() {
         let Some(a) = *ang else { continue };
-        for (angle, amp) in share(&pts, a) {
+        for (at, amp) in share(&pts, a) {
             if amp == 0.0 {
                 continue;
             }
-            // Points at exactly the same angle are one position: split its power equally.
-            let n = pts.iter().filter(|p| p.angle == angle).count() as f32;
-            for p in pts.iter().filter(|p| p.angle == angle) {
+            // Points at exactly the same angle (or of speakers at exactly the same centre) are one position: split its power equally.
+            let on = |p: &&Point| match at {
+                At::Angle(x) => p.angle == x,
+                At::Centre(x) => p.centre == x,
+            };
+            let n = pts.iter().filter(on).count() as f32;
+            for p in pts.iter().filter(on) {
                 for d in 0..2 {
                     mats[p.spk][d][ch] += amp / n.sqrt() * p.drivers[d];
                 }
@@ -193,6 +208,23 @@ mod tests {
         let m = steer(L0, &[spk(Pos { x: 0.0, y: 2.0 }, 2.31)]);
         assert!(near(m[0][0][0], 1.0) && near(m[0][1][0], 0.0));
         assert!(near(m[0][1][1], 1.0) && near(m[0][0][1], 0.0));
+    }
+
+    #[test]
+    fn bar_in_front_plays_the_centre_from_its_middle() {
+        // Final review I-2: a 0.3 m bar 2 m ahead (drivers ±4.3°) used to put C on one driver, and a 5 cm nudge flipped it.
+        for x in [0.0, 0.05, -0.05] {
+            let m = steer(L0, &[spk(Pos { x, y: 2.0 }, 0.3), spk(at(180.0, 2.0), 0.0)]);
+            assert!(near(m[0][0][2], HALF_POWER) && near(m[0][1][2], HALF_POWER), "bar at x {x}: C {} / {}", m[0][0][2], m[0][1][2]);
+        }
+        // A 0.8 m bar in front with front-left, front-right and a rear speaker: C on both bar drivers, L and R not on the bar.
+        let m = steer(L0, &[spk(Pos { x: 0.0, y: 2.0 }, 0.8), spk(at(-30.0, 2.0), 0.0), spk(at(30.0, 2.0), 0.0), spk(at(180.0, 2.0), 0.0)]);
+        assert!(near(m[0][0][2], HALF_POWER) && near(m[0][1][2], HALF_POWER), "C {} / {}", m[0][0][2], m[0][1][2]);
+        assert!(near(m[0][0][0], 0.0) && near(m[0][1][1], 0.0));
+        // A narrow speaker at −40° plays L on both drivers.
+        let m = steer(L0, &[spk(at(-40.0, 2.0), 0.2), spk(at(40.0, 2.0), 0.2)]);
+        assert!(near(m[0][0][0], HALF_POWER) && near(m[0][1][0], HALF_POWER), "L {} / {}", m[0][0][0], m[0][1][0]);
+        assert!(near(m[1][0][0], 0.0) && near(m[1][1][0], 0.0));
     }
 
     fn random_layout(r: &mut Rng, min_r: f32) -> Vec<SpeakerGeom> {
