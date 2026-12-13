@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- macOS 15.0+ deployment target (raised from 14.2 on 2026-12-12 so the room window can stay closed at launch; the owner's Mac runs macOS 27). Built from Xcode tooling, signed with the owner's installed Apple Development identity, team F529M7U37T.
+- macOS 15.0+ deployment target (raised from 14.2 on 2026-12-12 so the room window can stay closed at launch; the owner's Mac runs macOS 27). Built from Xcode tooling, signed with the owner's installed Apple Development identity (team id in the git-ignored app/Local.xcconfig).
 - No driver, kernel or audio extension. Never change the Mac's default output device.
 - Audio callbacks, Rust or Swift: no allocation, no locks, no logging, no Objective-C messaging, no actor-isolated or class-dispatched Swift. Swift callbacks are `@convention(c)` free functions taking a context pointer; plain pointer loops over sample buffers are allowed.
 - Engine has zero third-party crates. App has zero Swift package dependencies.
